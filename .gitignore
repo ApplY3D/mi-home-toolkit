@@ -43,3 +43,7 @@ Thumbs.db
 
 # Network captures can contain account credentials and device tokens.
 *.har
+
+# Browser adapter output
+/wasm-adapter/pkg/
+/wasm-adapter/target/

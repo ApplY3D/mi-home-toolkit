@@ -31,7 +31,7 @@ jobs:
 
   wasm:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -39,9 +39,26 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: wasm32-unknown-unknown
+          components: clippy, rustfmt
       - name: Compile miio and its WASM transport test
         working-directory: src-tauri
         run: cargo build --locked -p miio --lib --tests --target wasm32-unknown-unknown
+      - name: Lint the portable protocol and browser adapter
+        run: |
+          cargo clippy --locked --manifest-path src-tauri/Cargo.toml -p miio --lib --tests --target wasm32-unknown-unknown -- -D warnings
+          cargo clippy --locked --manifest-path wasm-adapter/Cargo.toml --all-targets --target wasm32-unknown-unknown -- -D warnings
+          cargo fmt --manifest-path wasm-adapter/Cargo.toml --check
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 10
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: cargo install wasm-pack --version 0.14.0 --locked
+      - name: Build the browser app and run offline WASM and startup tests
+        run: pnpm test:browser
 
   rust:
     runs-on: ubuntu-24.04

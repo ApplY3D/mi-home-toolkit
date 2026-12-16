@@ -1,8 +1,11 @@
 import { computed, inject, Injectable, signal } from '@angular/core'
 import { Router } from '@angular/router'
 import { QueryClient } from '@tanstack/angular-query-experimental'
-import { Channel } from '@tauri-apps/api/core'
 import { command, CommandError } from './command'
+import { platform } from './platform/platform'
+import type { Answer, Attempt, Prompt } from './platform/types'
+
+export type { Prompt } from './platform/types'
 
 const saveWarning =
   'Signed in, but saved accounts could not be updated. Check your system credential store.'
@@ -21,20 +24,6 @@ type Startup = {
   restore: string | null
   warning: boolean
 }
-type Attempt = { frontend: number; sequence: number }
-type Delivery = 'Sms' | 'Email'
-export type Prompt = {
-  attempt: Attempt
-  id: number
-  challenge:
-    | { kind: 'Captcha'; image: string }
-    | { kind: 'ChooseDelivery'; options: Delivery[]; default: Delivery | null }
-    | { kind: 'Verification'; channel: Delivery; retry: boolean }
-}
-type Answer =
-  | { kind: 'Refresh' }
-  | { kind: 'Select'; channel: Delivery }
-  | { kind: 'Submit'; code: string }
 
 @Injectable({ providedIn: 'root' })
 export class AuthService {
@@ -48,6 +37,7 @@ export class AuthService {
   private active = signal<Attempt | null>(null)
 
   session = signal<Session | null>(null)
+  supportsSavedAccounts = platform.supportsSavedAccounts
   accounts = signal<Account[]>([])
   currentAccount = computed(() =>
     this.accounts().find((a) => a.id === this.session()?.account)
@@ -138,9 +128,8 @@ export class AuthService {
     remember: boolean
   }) {
     const attempt = this.begin()
-    // The native command owns this channel until it returns. No global
-    // listener and no mutation cache containing login credentials.
-    const prompts = new Channel<Prompt>((prompt) => {
+    // Keep credentials out of the mutation cache and scope prompts to this login.
+    const prompts = (prompt: Prompt) => {
       if (
         this.active() !== attempt ||
         prompt.attempt.frontend !== attempt.frontend ||
@@ -150,10 +139,10 @@ export class AuthService {
         return
       this.lastPrompt = prompt.id
       this.prompt.set(prompt)
-    })
+    }
     return this.signIn(
       attempt,
-      command<Session>('login', { ...credentials, attempt, prompts })
+      command<Session>('login', { ...credentials, attempt }, prompts)
     )
   }
 

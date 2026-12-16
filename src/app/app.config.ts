@@ -20,9 +20,6 @@ export const appConfig: ApplicationConfig = {
       }))
     ),
     provideAppInitializer(() => inject(AuthService).init()),
-    provideAppInitializer(() => {
-      const initializerFn = ConfigService.factory(inject(ConfigService))
-      return initializerFn()
-    }),
+    provideAppInitializer(() => inject(ConfigService).init()),
   ],
 }
