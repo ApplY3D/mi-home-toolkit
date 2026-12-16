@@ -203,6 +203,10 @@ async fn unsupported_or_missing_channel_stops_before_delivery() {
         let mut mi = client(responses);
         let err = login(&mut mi, USER, &[]).await.unwrap_err();
         assert_eq!(err.to_string(), expected);
+        assert!(matches!(
+            err.downcast_ref(),
+            Some(crate::LoginIssue::VerificationRequired)
+        ));
         assert_eq!(mi.transport.finish().len(), 4);
         assert!(mi.session.is_none());
     }
@@ -390,7 +394,11 @@ async fn untrusted_redirects_and_required_phone_confirmation_stop_cleanly() {
         responses.truncate(6);
         responses.extend([redirect(target), response(200, "")]);
         let mut mi = client(responses);
-        login(&mut mi, USER, &[EMAIL]).await.unwrap_err();
+        let err = login(&mut mi, USER, &[EMAIL]).await.unwrap_err();
+        assert!(matches!(
+            err.downcast_ref(),
+            Some(crate::LoginIssue::VerificationRequired)
+        ));
         assert_eq!(mi.transport.finish().len(), 8);
         assert!(mi.session.is_none());
     }
@@ -446,4 +454,109 @@ async fn repeated_tips_page_and_sts_redirects_are_bounded() {
     let err = mi.login(USER, PASSWORD).await.unwrap_err();
     assert!(err.to_string().contains("too many redirects"));
     assert_eq!(mi.transport.finish().len(), 8);
+}
+
+#[tokio::test]
+async fn choose_an_offered_delivery_method_before_sending_one_ticket() {
+    use crate::{Answer, Challenge, Delivery};
+    for (preferred, chosen, name, flag) in [
+        (Delivery::Email, Delivery::Sms, "Phone", "4"),
+        (Delivery::Sms, Delivery::Email, "Email", "8"),
+    ] {
+        let mut script = email_login();
+        let default_flag = if preferred == Delivery::Sms { 4 } else { 8 };
+        script[3] = response(
+            200,
+            &format!(r#"{{"flag":{default_flag},"options":[4,8,16]}}"#),
+        )
+        .set_cookie("identity_session=first; Path=/identity");
+        let mut mi = client(script);
+        mi.login_with_challenges(USER, PASSWORD, &|challenge, reply| {
+            let answer = match challenge {
+                Challenge::ChooseDelivery { default, options } => {
+                    assert_eq!(options, [Delivery::Sms, Delivery::Email]);
+                    assert_eq!(default, Some(preferred));
+                    Answer::Select { channel: chosen }
+                }
+                Challenge::Verification {
+                    channel,
+                    retry: false,
+                } => {
+                    assert_eq!(channel, chosen);
+                    Answer::Submit {
+                        code: "123456".into(),
+                    }
+                }
+                _ => panic!("unexpected prompt"),
+            };
+            assert!(reply.send(answer).is_ok());
+        })
+        .await
+        .unwrap();
+        let sent = mi.transport.finish();
+        assert_eq!(sent.len(), 9);
+        assert!(sent[4].url.ends_with(&format!("/send{name}Ticket")));
+        assert!(sent[5].url.ends_with(&format!("/verify{name}")));
+        assert_eq!(sent[4].form_field("_flag"), Some(flag));
+        assert_eq!(sent[5].form_field("_flag"), Some(flag));
+    }
+}
+
+#[tokio::test]
+async fn refresh_during_delivery_does_not_resend_until_solved() {
+    use crate::{Answer, Challenge};
+    let mut script = email_login();
+    script.splice(4..4, [challenge(), image("first"), image("replacement")]);
+    let mut mi = client(script);
+    let first = std::sync::atomic::AtomicBool::new(true);
+    mi.login_with_challenges(USER, PASSWORD, &|challenge, reply| {
+        let answer = match challenge {
+            Challenge::Captcha { .. }
+                if first.swap(false, std::sync::atomic::Ordering::Relaxed) =>
+            {
+                Answer::Refresh
+            }
+            Challenge::Captcha { .. } => Answer::Submit { code: "abc".into() },
+            Challenge::Verification { .. } => Answer::Submit {
+                code: "123456".into(),
+            },
+            _ => panic!("unexpected prompt"),
+        };
+        assert!(reply.send(answer).is_ok());
+    })
+    .await
+    .unwrap();
+    let sent = mi.transport.finish();
+    assert_eq!(sent[5].url, sent[6].url);
+    assert_eq!(sent[6].method, Get);
+    assert_eq!(sent[7].url, sent[4].url);
+    assert_eq!(sent[7].cookie("ick"), Some("replacement"));
+    assert_eq!(sent[7].form_field("icode"), Some("abc"));
+    assert_verification(&sent[8], "123456");
+}
+
+#[tokio::test]
+async fn unsupported_default_never_sends_to_an_unoffered_channel() {
+    use crate::{Answer, Challenge, Delivery};
+    let mut script = start(8);
+    script[3] = response(200, r#"{"flag":16,"options":[16,8]}"#)
+        .set_cookie("identity_session=first; Path=/identity");
+    let mut mi = client(script);
+    let err = mi
+        .login_with_challenges(USER, PASSWORD, &|prompt, reply| {
+            let Challenge::ChooseDelivery { options, default } = prompt else {
+                panic!("unexpected prompt")
+            };
+            assert_eq!(options, [Delivery::Email]);
+            assert_eq!(default, None);
+            assert!(reply
+                .send(Answer::Select {
+                    channel: Delivery::Sms
+                })
+                .is_ok());
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.to_string(), "Invalid verification channel");
+    assert_eq!(mi.transport.finish().len(), 4);
 }

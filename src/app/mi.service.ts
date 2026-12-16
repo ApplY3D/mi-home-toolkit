@@ -1,40 +1,46 @@
-import { computed, Injectable, resource } from '@angular/core'
-import { invoke } from '@tauri-apps/api/core'
+import { inject, Injectable } from '@angular/core'
+import { AuthService } from './auth.service'
+import { command, CommandError } from './command'
 import { GetDevicesResponse } from './types'
 
-@Injectable({
-  providedIn: 'root',
-})
+// Provided by the device list. A detached card, dialog or queued query must
+// never acquire a newer account or region when its work finally starts.
+@Injectable()
 export class MiService {
-  login(creds: { email: string; password: string }) {
-    return invoke('login', creds)
-  }
+  auth = inject(AuthService)
+  readonly sessionId = this.auth.session()!.id
 
-  setCountry(country: string) {
-    return invoke('set_country', { country })
-  }
-
-  countries = resource({ defaultValue: [], loader: () => this.getCountries() })
-  countryCodeToName = computed(() => new Map(this.countries.value()))
-  private getCountries() {
-    return invoke<[code: string, name: string][]>('get_countries')
+  private async request<T>(name: string, args: Record<string, unknown> = {}) {
+    const sessionId = this.sessionId
+    if (this.auth.session()?.id !== sessionId) throw new CommandError('StaleSession')
+    try {
+      const result = await command<T>(name, { ...args, sessionId })
+      if (this.auth.session()?.id !== sessionId) throw new CommandError('StaleSession')
+      return result
+    } catch (error) {
+      if (error instanceof CommandError && error.kind === 'SessionExpired') {
+        this.auth.expire(sessionId, error)
+      }
+      throw error
+    }
   }
 
   getDevices() {
-    return invoke<GetDevicesResponse>('get_devices')
+    return this.request<GetDevicesResponse>('get_devices')
   }
 
-  getDevice(did: string) {
-    return invoke<GetDevicesResponse>('get_device', { did }).then((res) =>
-      res.at(0)
-    )
+  async getDevice(did: string) {
+    const devices = await this.request<GetDevicesResponse>('get_device', { did })
+    return devices.at(0) ?? null
   }
 
   callDevice(data: { did: string; method: string; params?: string | null }) {
-    const { did, method } = data
-    let { params } = data
-    if ([null, ''].includes(params as '')) params = undefined
-    return invoke('call_device', { did, method, params })
+    const { did, method, params } = data
+    return this.request<unknown>('call_device', {
+      did,
+      method,
+      params: params || undefined,
+    })
   }
 
   getProp({ did, name }: { did: string; name: string | string[] }) {
@@ -42,7 +48,7 @@ export class MiService {
     return this.callDevice({ did, method: 'get_prop', params })
   }
 
-  setProp({ did, name, value }: { did: string; name: string; value: any }) {
+  setProp({ did, name, value }: { did: string; name: string; value: string }) {
     const params = JSON.stringify([name, value])
     return this.callDevice({ did, method: 'set_ps', params })
   }

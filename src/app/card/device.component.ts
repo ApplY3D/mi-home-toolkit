@@ -20,7 +20,9 @@ import { injectQuery } from '@tanstack/angular-query-experimental'
 @Component({
   selector: 'app-device',
   template: `
-    @if (deviceComputed(); as device) {
+    @if (unavailable()) {
+      <p role="alert" class="text-error">Device unavailable. Refresh the device list.</p>
+    } @else if (deviceComputed(); as device) {
       <div
         class="card min-[550px]:card-side bg-base-100 shadow-xl"
         [class.pointer-events-none]="deviceQuery.isFetching()"
@@ -64,6 +66,9 @@ import { injectQuery } from '@tanstack/angular-query-experimental'
               }
             </div>
           </h2>
+          @if ((source() === 'query' && deviceQuery.isError()) || lanModeError()) {
+            <p role="alert" class="text-error">Device request failed. Refresh to check its status.</p>
+          }
           <p>ID: {{ device.did }}</p>
           <p>IP: {{ device.localip }}</p>
           <p>MAC: {{ device.mac }}</p>
@@ -110,22 +115,30 @@ export class DeviceComponent {
   deviceQuery = injectQuery(() => {
     const device = this.device()
     return {
-      queryFn: () => this.miService.getDevice(device.did).then((d) => d!),
-      queryKey: ['device', device.did],
+      queryFn: () => this.miService.getDevice(device.did),
+      queryKey: ['device', this.miService.sessionId, device.did],
+      retry: false,
+      networkMode: 'always',
       initialData: device,
       enabled: false,
       structuralSharing: false,
     }
   })
-  private source = signal<'input' | 'query'>('input')
-  private inputSourceEffect = effect(
-    () => (this.device(), this.source.set('input'))
+  source = signal<'input' | 'query'>('input')
+  inputSourceEffect = effect(() => {
+    this.device()
+    this.source.set('input')
+  })
+  unavailable = computed(
+    () => this.source() === 'query' && this.deviceQuery.data() === null
   )
   deviceComputed = computed(() =>
-    this.source() === 'input' ? this.device() : this.deviceQuery.data()
+    this.source() === 'input' ? this.device() : this.deviceQuery.data() ?? this.device()
   )
-  refreshDevice() {
-    this.deviceQuery.refetch().then(() => this.source.set('query'))
+  async refreshDevice() {
+    const device = this.device()
+    await this.deviceQuery.refetch()
+    if (this.device() === device) this.source.set('query')
   }
 
   deviceImage = computed(() =>
@@ -135,9 +148,11 @@ export class DeviceComponent {
   lanMode = signal(false)
   lanModeAvailable = computed(
     () =>
+      !this.unavailable() &&
       this.deviceComputed().isOnline &&
       this.deviceComputed().model.startsWith('yeelink.light')
   )
+  lanModeError = signal(false)
   lanModeLoading = signal(false)
   lanModeEffect = effect(() => {
     const device = this.deviceComputed()
@@ -145,9 +160,11 @@ export class DeviceComponent {
     const lanModeAvailable = this.lanModeAvailable()
     if (lanModeAvailable && !lanModeLoading) {
       this.lanModeLoading.set(true)
+      this.lanModeError.set(false)
       this.miService
         .getProp({ did: device.did, name: ['lan_ctrl'] })
-        .then((res) => this.lanMode.set((res as any)[0] === '1'))
+        .then((res) => this.lanMode.set(Array.isArray(res) && res[0] === '1'))
+        .catch(() => this.lanModeError.set(true))
         .finally(() => this.lanModeLoading.set(false))
     }
   })
@@ -155,6 +172,7 @@ export class DeviceComponent {
     const lanModeLoading = this.lanModeLoading()
     if (lanModeLoading) return
     this.lanModeLoading.set(true)
+    this.lanModeError.set(false)
     const device = this.deviceComputed()
     const lanMode = this.lanMode()
     this.miService
@@ -164,6 +182,7 @@ export class DeviceComponent {
         value: lanMode ? '0' : '1',
       })
       .then(() => this.lanMode.set(!lanMode))
+      .catch(() => this.lanModeError.set(true))
       .finally(() => this.lanModeLoading.set(false))
   }
 }

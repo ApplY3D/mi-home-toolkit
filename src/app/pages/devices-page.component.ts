@@ -16,7 +16,20 @@ import { ExecuteCommandDialogComponent } from '../dialogs/execute-command-dialog
 import { Device } from '../types'
 
 @Component({
+  selector: 'app-device-list',
+  providers: [MiService],
   template: `
+    <div class="flex items-center justify-between p-4">
+      <button type="button" class="btn" (click)="changeCountryDialogVisible.set(true)">
+        Server location · {{ country() }}
+      </button>
+      <button type="button" class="btn" (click)="authService.logout()">Sign out</button>
+    </div>
+    @if (devicesQuery.isError()) {
+      <div role="alert" class="alert alert-error mx-4">
+        Unable to load devices. Check your connection and refresh.
+      </div>
+    }
     <div class="tooltip fixed right-4 bottom-4 z-1" data-tip="Refresh">
       <button
         class="btn btn-circle btn-outline"
@@ -46,16 +59,8 @@ import { Device } from '../types'
         <div class="text-center text-gray-500">
           @if (devicesQuery.isFetching()) {
             Loading...
-          } @else if (devicesQuery.isFetched()) {
+          } @else if (devicesQuery.isSuccess()) {
             No devices found for {{ country() }}.
-            <div>
-              <button
-                (click)="changeCountryDialogVisible.set(true)"
-                class="btn btn-link"
-              >
-                Change Server Location
-              </button>
-            </div>
           }
         </div>
       }
@@ -63,7 +68,6 @@ import { Device } from '../types'
 
     <app-set-country-dialog
       [(visible)]="changeCountryDialogVisible"
-      (countryChanged)="devicesQuery.refetch()"
     />
 
     <app-execute-command-dialog
@@ -80,7 +84,7 @@ import { Device } from '../types'
     ExecuteCommandDialogComponent,
   ],
 })
-export class DevicesPageComponent {
+class DeviceListComponent {
   executeCommandForDevice = signal<Device | null>(null)
   changeCountryDialogVisible = signal(false)
 
@@ -90,16 +94,17 @@ export class DevicesPageComponent {
   deviceComponents = viewChildren(DeviceComponent)
 
   devicesQuery = injectQuery(() => ({
-    queryKey: ['devices'],
+    queryKey: ['devices', this.miService.sessionId],
+    retry: false,
+    networkMode: 'always',
     queryFn: () => this.miService.getDevices(),
     staleTime: 1000 * 60 * 10,
     structuralSharing: false,
   }))
 
   country = computed(() => {
-    const user = this.authService.user()
-    if (!user?.country) return null
-    return this.miService.countryCodeToName().get(user.country)
+    const country = this.authService.session()?.country
+    return this.authService.countries().find(([id]) => id === country)?.[1]
   })
 
   invalidateDevice() {
@@ -110,4 +115,19 @@ export class DevicesPageComponent {
       this.deviceComponents().at(index)?.refreshDevice()
     }
   }
+}
+
+// Changing the session also tears down card state and any open RPC dialog.
+@Component({
+  imports: [DeviceListComponent],
+  template: `
+    @for (session of [auth.session()]; track session?.id) {
+      @if (session) {
+        <app-device-list />
+      }
+    }
+  `,
+})
+export class DevicesPageComponent {
+  auth = inject(AuthService)
 }

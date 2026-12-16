@@ -411,3 +411,97 @@ async fn network_failure_in_each_login_step_stops_the_attempt() {
         assert_eq!(mi.transport.finish().len(), index + 1);
     }
 }
+
+#[tokio::test]
+async fn refreshing_only_refetches_the_image_and_preserves_all_three_solves() {
+    use crate::{Answer, Challenge};
+    let mut mi = client(vec![
+        sign(),
+        challenge(),
+        image("original"),
+        image("fresh"),
+        challenge(),
+        image("second"),
+        challenge(),
+        image("third"),
+        direct(),
+        token(),
+    ]);
+    let answers = std::sync::Mutex::new([None, Some("a"), Some("b"), Some("c")].into_iter());
+    mi.login_with_challenges(USER, PASSWORD, &|challenge, reply| {
+        assert!(matches!(challenge, Challenge::Captcha { .. }));
+        let answer = match answers.lock().unwrap().next().unwrap() {
+            None => Answer::Refresh,
+            Some(code) => Answer::Submit { code: code.into() },
+        };
+        assert!(reply.send(answer).is_ok());
+    })
+    .await
+    .unwrap();
+    let sent = mi.transport.finish();
+    assert_eq!(sent[2].url, sent[3].url);
+    assert_eq!(sent[3].method, Get);
+    for (req, (ick, code)) in
+        sent[4..]
+            .iter()
+            .step_by(2)
+            .zip([("fresh", "a"), ("second", "b"), ("third", "c")])
+    {
+        assert_eq!(req.cookie("ick"), Some(ick));
+        assert_eq!(req.form_field("captCode"), Some(code));
+    }
+}
+
+#[tokio::test]
+async fn captcha_refresh_is_bounded_and_requires_a_new_cookie() {
+    let refresh = |_, reply: tokio::sync::oneshot::Sender<crate::Answer>| {
+        assert!(reply.send(crate::Answer::Refresh).is_ok());
+    };
+    let mut mi = client(vec![sign(), challenge(), image("old"), image_body(IMAGE)]);
+    let err = mi
+        .login_with_challenges(USER, PASSWORD, &refresh)
+        .await
+        .unwrap_err();
+    assert_eq!(err.to_string(), "Missing CAPTCHA cookie");
+    assert_eq!(mi.transport.finish().len(), 4);
+
+    let mut script = vec![sign(), challenge()];
+    script.extend((0..6).map(|n| image(&n.to_string())));
+    let mut mi = client(script);
+    let err = mi
+        .login_with_challenges(USER, PASSWORD, &refresh)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("Too many CAPTCHA refreshes"));
+    assert_eq!(mi.transport.finish().len(), 8);
+
+    let mut mi = client(vec![sign(), challenge(), image("first")]);
+    let err = login(&mut mi, USER, &[(IMAGE, "", Some(""))])
+        .await
+        .unwrap_err();
+    assert_eq!(err.to_string(), "Invalid CAPTCHA answer");
+    assert_eq!(mi.transport.finish().len(), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_abandoned_prompt_times_out_and_rejects_a_late_answer() {
+    let mut mi = client(vec![sign(), challenge(), image("first")]);
+    let held = std::sync::Mutex::new(None);
+    let err = mi
+        .login_with_challenges(USER, PASSWORD, &|_, reply| {
+            *held.lock().unwrap() = Some(reply);
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err.downcast_ref(),
+        Some(crate::LoginIssue::TimedOut)
+    ));
+    assert!(held
+        .into_inner()
+        .unwrap()
+        .unwrap()
+        .send(crate::Answer::Refresh)
+        .is_err());
+    assert_eq!(mi.transport.finish().len(), 3);
+}

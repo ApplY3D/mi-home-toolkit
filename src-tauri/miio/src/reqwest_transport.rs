@@ -20,6 +20,7 @@ impl CookieJar for Jar {
 
 /// One reusable client. The protocol inspects each redirect before deciding
 /// whether to make another GET, even when the response contains a Location.
+#[derive(Clone)]
 pub struct ReqwestTransport {
     client: Client,
 }

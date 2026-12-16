@@ -1,4 +1,4 @@
-import { ChangeDetectionStrategy, Component, inject, model, output } from '@angular/core'
+import { ChangeDetectionStrategy, Component, inject, model } from '@angular/core'
 import { injectMutation } from '@tanstack/angular-query-experimental'
 import { AuthService } from '../../auth.service'
 import { DialogDirective } from '../dialog.directive'
@@ -6,14 +6,14 @@ import { MiService } from '../../mi.service'
 
 @Component({
   selector: 'app-set-country-dialog',
-  template: ` <dialog class="modal" app-dialog [visible]="visible()">
+  template: ` <dialog class="modal" app-dialog [visible]="visible()" (onClose)="close()">
     <form
       class="modal-box"
       (submit)="$event.preventDefault(); setCountry(select.value)"
     >
       <button
         type="button"
-        (click)="visible.set(false)"
+        (click)="close()"
         [disabled]="countryMutation.isPending()"
         class="btn btn-sm btn-circle btn-ghost absolute right-2 top-2"
       >
@@ -26,7 +26,7 @@ import { MiService } from '../../mi.service'
         <select #select [disabled]="countryMutation.isPending()" class="select">
           <option disabled>Server Location</option>
           @for (country of countries(); track country[0]) {
-            <option [value]="country[0]">
+            <option [value]="country[0]" [selected]="country[0] === authService.session()?.country">
               {{ country[1] }}
             </option>
           }
@@ -41,6 +41,9 @@ import { MiService } from '../../mi.service'
           Submit
         </button>
       </div>
+      @if (countryMutation.isError()) {
+        <p role="alert" class="text-error">Could not change server location.</p>
+      }
     </form>
   </dialog>`,
   styles: [``],
@@ -49,16 +52,23 @@ import { MiService } from '../../mi.service'
 })
 export class SetCountryDialogComponent {
   visible = model(false)
-  countryChanged = output()
 
   authService = inject(AuthService)
   miService = inject(MiService)
-  countries = this.miService.countries.value
+  countries = this.authService.countries
 
   countryMutation = injectMutation(() => ({
-    mutationFn: (country: string) => this.authService.setCountry(country),
-    onSuccess: () => (this.visible.set(false), this.countryChanged.emit()),
+    retry: false,
+    networkMode: 'always',
+    mutationFn: (country: string) => this.authService.setCountry(this.miService.sessionId, country),
+    onSuccess: () => this.visible.set(false),
   }))
+
+  close() {
+    if (this.countryMutation.isPending()) return
+    this.countryMutation.reset()
+    this.visible.set(false)
+  }
 
   setCountry(country: string) {
     if (!country || this.countryMutation.isPending()) return

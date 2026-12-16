@@ -1,0 +1,39 @@
+import { invoke } from '@tauri-apps/api/core'
+
+const messages = {
+  Cancelled: 'Sign-in cancelled.',
+  StaleChallenge: 'This prompt has expired. Sign in again.',
+  StaleSession: 'This session has changed. Refresh the device list.',
+  SessionExpired: 'Your Xiaomi session expired. Sign in again.',
+  InvalidCountry: 'Choose a supported server location.',
+  InvalidParams: 'Enter valid JSON for the command parameters.',
+  LoginFailed: 'Sign-in failed. Check your credentials and connection, then try again.',
+  VerificationRequired:
+    'Complete verification in your Xiaomi Account, then sign in here again.',
+  RateLimited: 'Too many verification codes requested. Try again tomorrow.',
+  TimedOut: 'Verification timed out. Sign in again.',
+  TooManyAnswers: 'Verification limit reached. Start a new sign-in.',
+  RequestFailed: 'Request failed. Check your connection and try again.',
+}
+
+export class CommandError extends Error {
+  constructor(readonly kind: keyof typeof messages) {
+    super(messages[kind])
+  }
+}
+
+// Reject with a local message even when IPC fails before command dispatch.
+export function command<T>(name: string, args?: Record<string, unknown>): Promise<T> {
+  return invoke<T>(name, args).catch((error: unknown) => {
+    if (
+      error &&
+      typeof error === 'object' &&
+      'kind' in error &&
+      typeof error.kind === 'string' &&
+      Object.hasOwn(messages, error.kind)
+    ) {
+      throw new CommandError(error.kind as keyof typeof messages)
+    }
+    throw new CommandError('RequestFailed')
+  })
+}
