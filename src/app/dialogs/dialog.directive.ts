@@ -3,7 +3,6 @@ import {
   Directive,
   ElementRef,
   EventEmitter,
-  NgZone,
   Output,
   effect,
   inject,
@@ -22,7 +21,6 @@ import { fromEvent, map, merge } from 'rxjs'
 export class DialogDirective {
   visible = input(false)
   dr = inject(DestroyRef)
-  zone = inject(NgZone)
   elementRef = inject<ElementRef<HTMLDialogElement>>(ElementRef)
 
   @Output() onBackdropClick = new EventEmitter<void>()
@@ -41,18 +39,16 @@ export class DialogDirective {
       isVisible ? dialog.showModal() : dialog.close()
     })
 
-    this.zone.runOutsideAngular(() => {
-      fromEvent(this.elementRef.nativeElement, 'click')
-        .pipe(takeUntilDestroyed(this.dr))
-        .subscribe((e) => {
-          const dialogElement = e.currentTarget
-          const isClickedOnBackDrop = e.target === dialogElement
-          if (isClickedOnBackDrop) this.onBackdropClick.next()
-        })
+    fromEvent(this.elementRef.nativeElement, 'click')
+      .pipe(takeUntilDestroyed(this.dr))
+      .subscribe((e) => {
+        const dialogElement = e.currentTarget
+        const isClickedOnBackDrop = e.target === dialogElement
+        if (isClickedOnBackDrop) this.onBackdropClick.next()
+      })
 
-      fromEvent(this.elementRef.nativeElement, 'cancel')
-        .pipe(takeUntilDestroyed(this.dr))
-        .subscribe((e) => (e.preventDefault(), this.onEscapeClick.next()))
-    })
+    fromEvent(this.elementRef.nativeElement, 'cancel')
+      .pipe(takeUntilDestroyed(this.dr))
+      .subscribe((e) => (e.preventDefault(), this.onEscapeClick.next()))
   }
 }

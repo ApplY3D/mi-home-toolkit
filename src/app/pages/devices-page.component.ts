@@ -1,5 +1,5 @@
-import { CommonModule } from '@angular/common'
 import {
+  ChangeDetectionStrategy,
   Component,
   computed,
   inject,
@@ -72,8 +72,8 @@ import { Device } from '../types'
     />
   `,
   styles: [``],
+  changeDetection: ChangeDetectionStrategy.Eager,
   imports: [
-    CommonModule,
     DeviceComponent,
     IconComponent,
     SetCountryDialogComponent,

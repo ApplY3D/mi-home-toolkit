@@ -1,4 +1,4 @@
-import { Component, inject } from '@angular/core'
+import { ChangeDetectionStrategy, Component, inject } from '@angular/core'
 import { RouterModule } from '@angular/router'
 import { ConfigService } from './config.service'
 
@@ -9,6 +9,7 @@ import { ConfigService } from './config.service'
       display: block;
     }
   `,
+  changeDetection: ChangeDetectionStrategy.Eager,
   imports: [RouterModule],
   templateUrl: './app.component.html',
 })

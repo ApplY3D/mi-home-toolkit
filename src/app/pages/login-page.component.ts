@@ -1,5 +1,6 @@
 import { CommonModule } from '@angular/common'
 import {
+  ChangeDetectionStrategy,
   Component,
   computed,
   effect,
@@ -41,15 +42,20 @@ import { MiService } from '../mi.service'
 
       <select class="select" [formControlName]="'country'">
         <option disabled>Server location</option>
-        <option *ngFor="let country of countries()" [value]="country[0]">
-          {{ country[1] }}
-        </option>
+        @for (country of countries(); track country[0]) {
+          <option [value]="country[0]">
+            {{ country[1] }}
+          </option>
+        }
         <option disabled>If not listed, try matching from above</option>
       </select>
 
       <button [disabled]="form.invalid || loading()" type="submit" class="btn w-full">
-        <app-icon *ngIf="!loading()" icon="login" class="w-4 h-4" />
-        <span *ngIf="loading()" class="loading loading-spinner loading-xs"></span>
+        @if (loading()) {
+          <span class="loading loading-spinner loading-xs"></span>
+        } @else {
+          <app-icon icon="login" class="w-4 h-4" />
+        }
         Login
       </button>
 
@@ -146,7 +152,7 @@ import { MiService } from '../mi.service'
               />
             </label>
             @if (twoFactorError(); as twoFactorErrorValue) {
-              <p class="validator-hint text-(--color-error)">
+              <p class="mt-2 text-sm text-(--color-error)">
                 {{ twoFactorErrorValue }}
               </p>
             }
@@ -169,6 +175,7 @@ import { MiService } from '../mi.service'
       }
     }
   `,
+  changeDetection: ChangeDetectionStrategy.Eager,
   imports: [
     CommonModule,
     IconComponent,
