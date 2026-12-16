@@ -40,3 +40,6 @@ testem.log
 # System files
 .DS_Store
 Thumbs.db
+
+# Network captures can contain account credentials and device tokens.
+*.har
