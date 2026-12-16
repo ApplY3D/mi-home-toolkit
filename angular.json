@@ -42,6 +42,16 @@
               "optimization": false,
               "extractLicenses": false,
               "sourceMap": true
+            },
+            "browser": {
+              "outputPath": "dist/mi-home-toolkit-web",
+              "fileReplacements": [
+                {
+                  "replace": "src/app/platform/platform.ts",
+                  "with": "src/app/platform/platform.browser.ts"
+                }
+              ],
+              "loader": { ".wasm": "file" }
             }
           },
           "defaultConfiguration": "production"
@@ -60,6 +70,9 @@
             },
             "development": {
               "buildTarget": "mi-home-toolkit:build:development"
+            },
+            "browser": {
+              "buildTarget": "mi-home-toolkit:build:development,browser"
             }
           },
           "defaultConfiguration": "development"

@@ -1,0 +1,20 @@
+// Angular replaces this module with platform.browser.ts for browser builds.
+import { Channel, invoke } from '@tauri-apps/api/core'
+import { getCurrentWindow } from '@tauri-apps/api/window'
+import type { Platform } from './types'
+
+export const platform: Platform = {
+  supportsSavedAccounts: true,
+
+  async dispatch(name, args, prompts) {
+    // The native command owns this channel until it returns.
+    return invoke(name, prompts ? { ...args, prompts: new Channel(prompts) } : args)
+  },
+
+  async observeTheme(update) {
+    const current = getCurrentWindow()
+    await current.onThemeChanged(({ payload }) => payload && update(payload))
+    const theme = await current.theme()
+    if (theme) update(theme)
+  },
+}

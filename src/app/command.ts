@@ -1,4 +1,5 @@
-import { invoke } from '@tauri-apps/api/core'
+import { platform } from './platform/platform'
+import type { Prompt } from './platform/types'
 
 const messages = {
   Cancelled: 'Sign-in cancelled.',
@@ -27,8 +28,12 @@ export class CommandError extends Error {
 }
 
 // Reject with a local message even when IPC fails before command dispatch.
-export function command<T>(name: string, args?: Record<string, unknown>): Promise<T> {
-  return invoke<T>(name, args).catch((error: unknown) => {
+export function command<T>(
+  name: string,
+  args?: Record<string, unknown>,
+  prompts?: (prompt: Prompt) => void
+): Promise<T> {
+  return platform.dispatch<T>(name, args, prompts).catch((error: unknown) => {
     if (
       error &&
       typeof error === 'object' &&

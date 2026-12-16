@@ -8,7 +8,7 @@ import { IconComponent } from '../icon/icon.component'
 @Component({
   template: `
     <form class="flex flex-col gap-2 w-80" (ngSubmit)="login()" [formGroup]="form">
-      @if (auth.accounts().length) {
+      @if (auth.supportsSavedAccounts && auth.accounts().length) {
         <fieldset
           class="flex flex-col gap-2"
           [disabled]="auth.loading() || !!auth.forgetting()"
@@ -89,14 +89,16 @@ import { IconComponent } from '../icon/icon.component'
           <option disabled>If not listed, try matching from above</option>
         </select>
 
-        <label class="label my-1">
-          <input
-            class="checkbox checkbox-sm"
-            type="checkbox"
-            formControlName="remember"
-          />
-          Remember me on this computer
-        </label>
+        @if (auth.supportsSavedAccounts) {
+          <label class="label my-1">
+            <input
+              class="checkbox checkbox-sm"
+              type="checkbox"
+              formControlName="remember"
+            />
+            Remember me on this computer
+          </label>
+        }
 
         <button
           [disabled]="form.invalid || auth.loading()"
