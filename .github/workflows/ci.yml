@@ -29,6 +29,20 @@ jobs:
       - run: pnpm test --watch=false
       - run: pnpm build
 
+  wasm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: wasm32-unknown-unknown
+      - name: Compile miio and its WASM transport test
+        working-directory: src-tauri
+        run: cargo build --locked -p miio --lib --tests --target wasm32-unknown-unknown
+
   rust:
     runs-on: ubuntu-24.04
     timeout-minutes: 30

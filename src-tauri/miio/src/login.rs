@@ -8,7 +8,7 @@ use crate::{
 };
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use base64::Engine;
-use crypto_hash::{hex_digest, Algorithm};
+use md5::{Digest, Md5};
 use serde_json::Value;
 use url::Url;
 
@@ -98,10 +98,13 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
     /// Authenticate a Xiaomi account with an email address or phone number and password.
     /// Use [Self::login_with_challenges] for interactive verification.
     ///
+    /// This example uses the desktop transport. On wasm32, supply your own [`HttpTransport`].
+    ///
     /// ```no_run
+    /// # #[cfg(not(target_arch = "wasm32"))]
+    /// # async fn example(username: &str, password: &str) -> anyhow::Result<()> {
     /// use miio::{MiCloudProtocol, ReqwestTransport};
     ///
-    /// # async fn example(username: &str, password: &str) -> anyhow::Result<()> {
     /// let mut client = MiCloudProtocol::new(ReqwestTransport::new()?);
     /// client.login(username, password).await?;
     /// # Ok(())
@@ -364,7 +367,8 @@ impl<'a, T: HttpTransport> Login<'a, T> {
         let mut remaining = MAX_CAPTCHAS;
         let (mut sign, _) = self.sign(&mut remaining).await?;
         let url = account_url("/pass/serviceLoginAuth2")?;
-        let hash = hex_digest(Algorithm::MD5, password.as_bytes()).to_uppercase();
+        // Xiaomi's legacy login form requires the MD5 digest in uppercase hex.
+        let hash = format!("{:X}", Md5::digest(password.as_bytes()));
         let mut answer: Option<String> = None;
         loop {
             let mut fields = vec![

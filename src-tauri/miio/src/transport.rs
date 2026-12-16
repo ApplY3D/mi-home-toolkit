@@ -3,6 +3,18 @@
 use std::future::Future;
 use url::Url;
 
+#[cfg(not(target_arch = "wasm32"))]
+use std::marker::{Send as MaybeSend, Sync as MaybeSync};
+#[cfg(target_arch = "wasm32")]
+mod local {
+    pub trait MaybeSend {}
+    pub trait MaybeSync {}
+    impl<T: ?Sized> MaybeSend for T {}
+    impl<T: ?Sized> MaybeSync for T {}
+}
+#[cfg(target_arch = "wasm32")]
+use local::{MaybeSend, MaybeSync};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HttpMethod {
     Get,
@@ -97,7 +109,7 @@ impl HttpResponse {
     }
 }
 
-pub trait CookieJar: Default + Send + Sync {
+pub trait CookieJar: Default + MaybeSend + MaybeSync {
     fn add_cookie(&self, cookie: &str, url: &Url);
     fn cookie_header(&self, url: &Url) -> String;
 
@@ -110,14 +122,16 @@ pub trait CookieJar: Default + Send + Sync {
     }
 }
 
-pub trait HttpTransport: Send + Sync {
+/// Native transports and jars must be `Send + Sync`. The `execute` future must be `Send`.
+/// On wasm32 these bounds are empty so JS handles can stay on the event loop.
+pub trait HttpTransport: MaybeSend + MaybeSync {
     type Jar: CookieJar;
 
     /// Never automatically follow redirects or resend a request after an error.
     fn execute(
         &self,
         request: HttpRequest,
-    ) -> impl Future<Output = Result<HttpResponse, TransportError>> + Send;
+    ) -> impl Future<Output = Result<HttpResponse, TransportError>> + MaybeSend;
 }
 
 /// Safe categories that can cross the protocol boundary. Other transport

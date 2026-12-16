@@ -3,8 +3,10 @@ use crate::{
     transport::HttpMethod::{Get, Post},
     HttpRequest, HttpResponse,
 };
-use crypto_hash::{hex_digest, Algorithm};
 use serde_json::json;
+
+// Known wire value for the dummy password, independent of the hash implementation.
+const PASSWORD_HASH: &str = "36DFECB836CE4FF2F8AAEAC4DD9C036A";
 
 pub(super) const WRONG_PASSWORD: &str = r#"&&&START&&&{"code":70016,"result":"error","_sign":"USER_SIGN","captchaUrl":null,"location":""}"#;
 
@@ -30,12 +32,11 @@ pub(super) fn assert_password_login(sent: &[HttpRequest]) {
     );
     assert_account_request(&sent[1]);
     assert_eq!(sent[1].form_field("captCode"), None);
-    let hash = hex_digest(Algorithm::MD5, PASSWORD.as_bytes()).to_uppercase();
     for (key, value) in [("sid", "xiaomiio"), ("_json", "true"), ("_locale", "en_US")] {
         assert!(sent[0].query.contains(&(key.into(), value.into())));
     }
     for (key, value) in [
-        ("hash", hash.as_str()),
+        ("hash", PASSWORD_HASH),
         ("user", USER),
         ("_json", "true"),
         ("sid", "xiaomiio"),
@@ -338,10 +339,7 @@ async fn failed_end_request_after_wrong_password_is_a_separate_attempt() {
     let sent = mi.transport.finish();
     assert_eq!(sent.len(), 11);
     assert_eq!(sent[10].url, END);
-    assert_eq!(
-        sent[4].form_field("hash").unwrap(),
-        hex_digest(Algorithm::MD5, PASSWORD.as_bytes()).to_uppercase()
-    );
+    assert_eq!(sent[4].form_field("hash"), Some(PASSWORD_HASH));
     assert_ne!(sent[1].form_field("hash"), sent[4].form_field("hash"));
 }
 
@@ -487,12 +485,14 @@ async fn captcha_refresh_is_bounded_and_requires_a_new_cookie() {
 async fn an_abandoned_prompt_times_out_and_rejects_a_late_answer() {
     let mut mi = client(vec![sign(), challenge(), image("first")]);
     let held = std::sync::Mutex::new(None);
+    let started = tokio::time::Instant::now();
     let err = mi
         .login_with_challenges(USER, PASSWORD, &|_, reply| {
             *held.lock().unwrap() = Some(reply);
         })
         .await
         .unwrap_err();
+    assert_eq!(started.elapsed().as_secs(), 180);
     assert!(matches!(
         err.downcast_ref(),
         Some(crate::LoginIssue::TimedOut)
