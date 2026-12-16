@@ -8,7 +8,59 @@ import { IconComponent } from '../icon/icon.component'
 @Component({
   template: `
     <form class="flex flex-col gap-2 w-80" (ngSubmit)="login()" [formGroup]="form">
-      <fieldset class="flex flex-col gap-2" [disabled]="auth.loading()">
+      @if (auth.accounts().length) {
+        <fieldset
+          class="flex flex-col gap-2"
+          [disabled]="auth.loading() || !!auth.forgetting()"
+        >
+          <legend class="font-semibold mb-2">Saved accounts</legend>
+          @for (account of auth.accounts(); track account.id) {
+            @let active = account.id === auth.session()?.account;
+            <div class="flex items-center gap-2">
+              <button
+                type="button"
+                class="btn flex-1 justify-between"
+                [disabled]="account.status !== 'Ready' || active"
+                (click)="auth.restore(account.id)"
+              >
+                <span>
+                  ••••{{ account.suffix }} · {{ auth.countryName(account.country) }}
+                </span>
+                @if (auth.restoring() === account.id) {
+                  <span class="loading loading-spinner loading-xs"></span>
+                } @else if (account.status === 'Expired') {
+                  Expired
+                } @else if (account.status === 'Removing') {
+                  Unavailable
+                } @else if (active) {
+                  Current
+                } @else if (auth.retry() === account.id) {
+                  Retry
+                } @else {
+                  Sign in
+                }
+              </button>
+              <button
+                type="button"
+                class="btn btn-ghost btn-sm"
+                [disabled]="active"
+                (click)="auth.forget(account.id)"
+              >
+                {{ auth.forgetting() === account.id ? 'Forgetting…' : 'Forget' }}
+              </button>
+            </div>
+          }
+          <p class="text-xs opacity-75">
+            Sign out stops automatic sign-in. Forget removes a saved session from this
+            computer.
+          </p>
+        </fieldset>
+        <div class="divider text-sm">Sign in with a password</div>
+      }
+      <fieldset
+        class="flex flex-col gap-2"
+        [disabled]="auth.loading() || !!auth.forgetting()"
+      >
         <label class="input flex items-center gap-2">
           <span class="label"><app-icon icon="email" class="w-4 h-4" /></span>
           <input
@@ -37,12 +89,21 @@ import { IconComponent } from '../icon/icon.component'
           <option disabled>If not listed, try matching from above</option>
         </select>
 
+        <label class="label my-1">
+          <input
+            class="checkbox checkbox-sm"
+            type="checkbox"
+            formControlName="remember"
+          />
+          Remember me on this computer
+        </label>
+
         <button
           [disabled]="form.invalid || auth.loading()"
           type="submit"
           class="btn w-full"
         >
-          @if (auth.loading()) {
+          @if (auth.loading() && !auth.restoring()) {
             <span class="loading loading-spinner loading-xs"></span>
           } @else {
             <app-icon icon="login" class="w-4 h-4" />
@@ -51,6 +112,9 @@ import { IconComponent } from '../icon/icon.component'
         </button>
       </fieldset>
       @if (auth.loading()) {
+        @if (auth.restoring()) {
+          <p role="status" class="text-sm text-center">Checking saved session…</p>
+        }
         <button type="button" class="btn" (click)="auth.cancel()">Cancel sign-in</button>
       } @else if (auth.session()) {
         <a routerLink="/devices" class="btn btn-link">Return to devices</a>
@@ -174,13 +238,14 @@ export class LoginPageComponent implements OnDestroy {
     email: ['', Validators.required],
     password: ['', Validators.required],
     country: ['cn', Validators.required],
+    remember: false,
   })
 
   login() {
-    if (this.form.invalid || this.auth.loading()) return
+    if (this.form.invalid || this.auth.loading() || this.auth.forgetting()) return
     const credentials = this.form.getRawValue()
     this.form.controls.password.reset()
-    void this.auth.login(credentials)
+    return this.auth.login(credentials)
   }
 
   ngOnDestroy() {

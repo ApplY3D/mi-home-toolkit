@@ -6,6 +6,7 @@ import {
   signal,
   viewChildren,
 } from '@angular/core'
+import { RouterLink } from '@angular/router'
 import { DeviceComponent } from '../card/device.component'
 import { MiService } from '../mi.service'
 import { IconComponent } from '../icon/icon.component'
@@ -23,8 +24,28 @@ import { Device } from '../types'
       <button type="button" class="btn" (click)="changeCountryDialogVisible.set(true)">
         Server location · {{ country() }}
       </button>
-      <button type="button" class="btn" (click)="authService.logout()">Sign out</button>
+      <div class="flex gap-2">
+        <a routerLink="/login" class="btn btn-ghost">
+          @if (authService.currentAccount(); as account) {
+            <span>••••{{ account.suffix }}</span>
+          }
+          Switch account
+        </a>
+        <button type="button" class="btn" (click)="authService.logout()">Sign out</button>
+      </div>
     </div>
+    @if (authService.notice(); as notice) {
+      <div role="alert" class="alert alert-warning mx-4">
+        {{ notice }}
+        <button
+          type="button"
+          class="btn btn-sm btn-ghost"
+          (click)="authService.notice.set('')"
+        >
+          Dismiss
+        </button>
+      </div>
+    }
     @if (devicesQuery.isError()) {
       <div role="alert" class="alert alert-error mx-4">
         Unable to load devices. Check your connection and refresh.
@@ -78,6 +99,7 @@ import { Device } from '../types'
   styles: [``],
   changeDetection: ChangeDetectionStrategy.Eager,
   imports: [
+    RouterLink,
     DeviceComponent,
     IconComponent,
     SetCountryDialogComponent,
