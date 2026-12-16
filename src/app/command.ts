@@ -13,6 +13,10 @@ const messages = {
   RateLimited: 'Too many verification codes requested. Try again tomorrow.',
   TimedOut: 'Verification timed out. Sign in again.',
   TooManyAnswers: 'Verification limit reached. Start a new sign-in.',
+  StorageUnavailable:
+    'Cannot open this saved account. Unlock your system credential store or sign in with your password.',
+  RestoreFailed:
+    'Could not verify this account. Check your connection and retry, or sign in with your password.',
   RequestFailed: 'Request failed. Check your connection and try again.',
 }
 

@@ -22,7 +22,7 @@ function pending<T>() {
 
 type Session = { id: number; country: string }
 type Login = { attempt: Prompt['attempt']; prompts: Channel<Prompt> }
-const credentials = { email: 'sample@example.invalid', password: 'dummy', country: 'cn' }
+const credentials = { email: 'sample@example.invalid', password: 'dummy', country: 'cn', remember: false }
 const first = { id: 1, country: 'cn' }
 const second = { id: 2, country: 'us' }
 
@@ -42,7 +42,7 @@ describe('desktop sign-in and devices', () => {
     auth = TestBed.inject(AuthService)
     ipc = vi.fn()
     mockIPC((command, args) => {
-      if (command === 'frontend_ready') return { frontend: 7, session: null }
+      if (command === 'frontend_ready') return { frontend: 7, session: null, accounts: [] }
       if (command === 'get_countries')
         return [
           ['cn', 'China'],
@@ -66,7 +66,7 @@ describe('desktop sign-in and devices', () => {
     const router = TestBed.inject(Router)
     expect(guard('login')).toEqual(router.parseUrl('/login'))
     expect(guard('welcome')).toEqual(router.parseUrl('/welcome'))
-    mockIPC((command) => (command === 'frontend_ready' ? { frontend: 8, session: first } : []))
+    mockIPC((command) => (command === 'frontend_ready' ? { frontend: 8, session: first, accounts: [] } : []))
     await auth.init()
     expect(guard('login')).toBe(true)
     expect(navigate).not.toHaveBeenCalled()
@@ -431,6 +431,293 @@ describe('desktop sign-in and devices', () => {
       expect(auth.notice()).toContain('expired')
       expect(queries.getQueryData(['devices', 1])).toBeUndefined()
       expect(navigate).toHaveBeenCalledWith('/login')
+    })
+  }
+
+  const saved = {
+    id: 'opaque-id',
+    suffix: '1234',
+    country: 'us',
+    status: 'Ready',
+  } as const
+  const verified = { ...second, account: saved.id, warning: false }
+
+  function boot(restore: string | null = saved.id) {
+    mockIPC((name, args) => {
+      if (name === 'frontend_ready')
+        return { frontend: 8, session: null, accounts: [saved], restore, warning: false }
+      if (name === 'get_countries') return [['us', 'USA']]
+      if (name === 'saved_accounts') return [saved]
+      return ipc(name, args)
+    })
+    return auth.init()
+  }
+
+  function button(page: HTMLElement, text: string) {
+    return Array.from(page.querySelectorAll('button')).find((b) =>
+      b.textContent.includes(text)
+    )!
+  }
+
+  for (const remember of [false, true]) {
+    it('submits an explicit Remember me choice of ' + remember, async () => {
+      ipc.mockImplementation((cmd) => {
+        if (cmd === 'saved_accounts') return [saved]
+        return remember ? verified : first
+      })
+      const fixture = TestBed.createComponent(LoginPageComponent)
+      const page: HTMLElement = fixture.nativeElement
+      await fixture.whenStable()
+      fixture.componentInstance.form.setValue(credentials)
+      const checkbox = page.querySelector<HTMLInputElement>('input[type=checkbox]')!
+      expect(checkbox.checked).toBe(false)
+      if (remember) checkbox.click()
+      await fixture.componentInstance.login()
+      expect(ipc).toHaveBeenCalledWith('login', expect.objectContaining({ remember }))
+      expect(auth.accounts()).toEqual(remember ? [saved] : [])
+      expect(fixture.componentInstance.form.controls.password.value).toBe('')
+      expect(navigate).toHaveBeenCalledExactlyOnceWith('/devices')
+    })
+  }
+
+  it('waits for verified startup, shows masked metadata and accepts an empty account', async () => {
+    const restore = pending<Session>()
+    ipc.mockReturnValueOnce(restore.promise).mockResolvedValue([])
+    await boot()
+    const fixture = TestBed.createComponent(LoginPageComponent)
+    const page: HTMLElement = fixture.nativeElement
+    await fixture.whenStable()
+    expect(auth.session()).toBeNull()
+    expect(page.textContent).toContain('••••1234 · USA')
+    expect(page.textContent).toContain('Checking saved session')
+    expect(page.textContent).not.toContain(saved.id)
+    expect(ipc).toHaveBeenCalledExactlyOnceWith('restore_account', {
+      attempt: { frontend: 8, sequence: 1 },
+      accountId: saved.id,
+    })
+    restore.resolve(verified)
+    await expect.poll(() => auth.session()).toEqual(verified)
+    expect(navigate).toHaveBeenCalledExactlyOnceWith('/devices')
+    const devices: HTMLElement =
+      TestBed.createComponent(DevicesPageComponent).nativeElement
+    await expect.poll(() => devices.textContent).toContain('No devices found for USA')
+    expect(devices.querySelector('a')?.getAttribute('href')).toBe('/login')
+    expect(ipc.mock.calls.map(([cmd]) => cmd)).toEqual(['restore_account', 'get_devices'])
+    button(devices, 'Sign out').click()
+    await fixture.whenStable()
+    expect(auth.session()).toBeNull()
+    expect(auth.accounts()).toEqual([saved])
+    expect(ipc).toHaveBeenLastCalledWith('logout', {
+      attempt: { frontend: 8, sequence: 2 },
+    })
+  })
+
+  for (const error of ['RestoreFailed', 'StorageUnavailable']) {
+    it('keeps the saved account for retry after ' + error, async () => {
+      ipc
+        .mockRejectedValueOnce({ kind: error, detail: 'SECRET' })
+        .mockResolvedValueOnce(verified)
+      await boot()
+      const fixture = TestBed.createComponent(LoginPageComponent)
+      const page: HTMLElement = fixture.nativeElement
+      await expect.poll(() => page.textContent).toContain('Retry')
+      expect(page.textContent).toContain(
+        error === 'RestoreFailed' ? 'connection' : 'credential store'
+      )
+      expect(page.textContent).not.toContain('SECRET')
+      expect(auth.accounts()).toEqual([saved])
+      expect(auth.session()).toBeNull()
+      expect(page.querySelector<HTMLInputElement>('[type=password]')).toBeTruthy()
+      button(page, 'Retry').click()
+      await expect.poll(() => auth.session()).toEqual(verified)
+      expect(ipc.mock.calls.map(([cmd]) => cmd)).toEqual([
+        'restore_account',
+        'restore_account',
+      ])
+    })
+  }
+
+  it('offers password sign-in after expiry and keeps forget available after deletion fails', async () => {
+    ipc.mockRejectedValueOnce({ kind: 'SessionExpired' })
+    await boot(null)
+    const fixture = TestBed.createComponent(LoginPageComponent)
+    const page: HTMLElement = fixture.nativeElement
+    await fixture.whenStable()
+    expect(ipc).not.toHaveBeenCalled()
+    button(page, '••••1234').click()
+    await expect.poll(() => page.textContent).toContain('Sign in again')
+    expect(button(page, 'Expired').disabled).toBe(true)
+    mockIPC((cmd, args) => {
+      if (cmd === 'saved_accounts') return [{ ...saved, status: 'Removing' }]
+      return ipc(cmd, args)
+    })
+    ipc
+      .mockRejectedValueOnce({ kind: 'StorageUnavailable', message: 'SECRET' })
+      .mockResolvedValueOnce([])
+    button(page, 'Forget').click()
+    await expect.poll(() => page.textContent).toContain('Could not forget')
+    expect(page.textContent).not.toContain('SECRET')
+    expect(button(page, 'Unavailable').disabled).toBe(true)
+    await auth.forget(saved.id)
+    await fixture.whenStable()
+    expect(auth.accounts()).toEqual([])
+    expect(page.textContent).not.toContain('••••1234')
+    expect(ipc).toHaveBeenLastCalledWith('forget_account', {
+      attempt: { frontend: 8, sequence: 3 },
+      accountId: saved.id,
+    })
+  })
+
+  it('shows useful guidance when the account index is unavailable', async () => {
+    mockIPC((cmd) =>
+      cmd === 'frontend_ready'
+        ? { frontend: 8, session: null, accounts: [], warning: true }
+        : []
+    )
+    await auth.init()
+    const fixture = TestBed.createComponent(LoginPageComponent)
+    await fixture.whenStable()
+    const page: HTMLElement = fixture.nativeElement
+    expect(page.textContent).toContain('Could not load saved accounts')
+    expect(page.querySelector('input[type=password]')).toBeTruthy()
+  })
+
+  for (const failure of [false, true]) {
+    it(
+      'reconciles ' + (failure ? 'denied' : 'successful') + ' forget after sign-out',
+      async () => {
+        const other = { ...saved, id: 'other', suffix: '9999' }
+        const deletion = pending<(typeof saved)[]>()
+        const remaining = failure ? [saved, { ...other, status: 'Removing' }] : [saved]
+        mockIPC((cmd) => {
+          if (cmd === 'frontend_ready')
+            return { frontend: 8, session: verified, accounts: [saved, other] }
+          if (cmd === 'get_countries') return [['us', 'USA']]
+          if (cmd === 'forget_account') return deletion.promise
+          if (cmd === 'saved_accounts') return remaining
+          if (cmd === 'logout') return
+          throw new Error('Unexpected command')
+        })
+        await auth.init()
+        const fixture = TestBed.createComponent(LoginPageComponent)
+        const page: HTMLElement = fixture.nativeElement
+        await fixture.whenStable()
+        const forgetting = auth.forget(other.id)
+        await fixture.whenStable()
+        button(page, 'Sign out').click()
+        expect(auth.session()).toBeNull()
+        if (failure) deletion.reject({ kind: 'StorageUnavailable' })
+        else deletion.resolve([saved])
+        await forgetting
+        await fixture.whenStable()
+        expect(auth.accounts()).toEqual(remaining)
+        expect(auth.notice()).toBe('')
+        if (failure) expect(button(page, '••••9999').disabled).toBe(true)
+        else expect(page.textContent).not.toContain('••••9999')
+      }
+    )
+  }
+
+  it('keeps the storage warning if cancel races with a completed sign-in', async () => {
+    const login = pending<Session>()
+    ipc
+      .mockReturnValueOnce(login.promise)
+      .mockResolvedValueOnce({ ...first, warning: true, account: null })
+      .mockResolvedValueOnce([])
+    const signingIn = auth.login({ ...credentials, remember: true })
+    await auth.cancel()
+    login.resolve(first)
+    await signingIn
+    expect(auth.notice()).toContain('saved accounts could not be updated')
+  })
+
+  it('refreshes the picker when cleanup finishes after late cancellation', async () => {
+    const login = pending<Session>()
+    ipc
+      .mockReturnValueOnce(login.promise)
+      .mockResolvedValueOnce(verified)
+      .mockResolvedValueOnce([saved, { ...saved, id: 'obsolete', status: 'Removing' }])
+      .mockResolvedValueOnce([saved])
+    const signingIn = auth.login({ ...credentials, remember: true })
+    await auth.cancel()
+    login.resolve(verified)
+    await signingIn
+    expect(auth.accounts()).toEqual([saved])
+    expect(navigate).not.toHaveBeenCalled()
+  })
+
+  it('keeps devices usable and clearly warns when saving fails', async () => {
+    ipc
+      .mockResolvedValueOnce({ ...first, account: null, warning: true })
+      .mockResolvedValue([])
+    await auth.login({ ...credentials, remember: true })
+    const page: HTMLElement = TestBed.createComponent(DevicesPageComponent).nativeElement
+    await expect.poll(() => page.textContent).toContain('No devices found for China')
+    expect(page.textContent).toContain('saved accounts could not be updated')
+    expect(auth.accounts()).toEqual([])
+    expect(page.textContent).not.toContain(credentials.email)
+    expect(page.textContent).not.toContain(credentials.password)
+    ipc.mockRejectedValueOnce({ kind: 'StorageUnavailable' })
+    await auth.logout()
+    expect(auth.session()).toBeNull()
+    expect(auth.notice()).toContain('Automatic sign-in may still be enabled')
+  })
+
+  it('switches accounts only on success and invalidates old queries and delayed device reads', async () => {
+    await boot(null)
+    const delayed = pending<unknown[]>()
+    ipc
+      .mockResolvedValueOnce(first)
+      .mockReturnValueOnce(delayed.promise)
+      .mockRejectedValueOnce({ kind: 'RestoreFailed' })
+      .mockResolvedValueOnce(verified)
+    await auth.login(credentials)
+    queries.setQueryData(['devices', first.id], ['old'])
+    const old = TestBed.inject(MiService).getDevices()
+    await auth.restore(saved.id)
+    expect(auth.session()).toEqual(first)
+    expect(queries.getQueryData(['devices', first.id])).toEqual(['old'])
+    await auth.restore(saved.id)
+    expect(auth.session()).toEqual(verified)
+    expect(queries.getQueryData(['devices', first.id])).toBeUndefined()
+    delayed.resolve([{ did: '1', name: 'old' }])
+    await expect(old).rejects.toMatchObject({ kind: 'StaleSession' })
+    expect(auth.session()).toEqual(verified)
+  })
+
+  it('does not start a deferred startup restore after logout', async () => {
+    const countries = pending<[string, string][]>()
+    mockIPC((name, args) => {
+      if (name === 'frontend_ready')
+        return { frontend: 8, session: null, accounts: [saved], restore: saved.id }
+      if (name === 'get_countries') return countries.promise
+      return ipc(name, args)
+    })
+    const startup = auth.init()
+    await expect.poll(() => auth.accounts()).toEqual([saved])
+    await auth.logout()
+    countries.resolve([['us', 'USA']])
+    await startup
+    expect(ipc.mock.calls.map(([name]) => name)).toEqual(['logout'])
+    expect(auth.session()).toBeNull()
+  })
+
+  for (const action of ['logout', 'login', 'cancel']) {
+    it('ignores a late restore after ' + action, async () => {
+      await boot(null)
+      const delayed = pending<Session>()
+      ipc
+        .mockReturnValueOnce(delayed.promise)
+        .mockResolvedValueOnce(action === 'login' ? first : null)
+      const restore = auth.restore(saved.id)
+      if (action === 'cancel') await auth.cancel()
+      if (action === 'logout') await auth.logout()
+      if (action === 'login') await auth.login(credentials)
+      delayed.resolve(verified)
+      await restore
+      expect(auth.session()).toEqual(action === 'login' ? first : null)
+      expect(navigate).toHaveBeenCalledTimes(action === 'cancel' ? 0 : 1)
+      expect(auth.loading()).toBe(false)
     })
   }
 })

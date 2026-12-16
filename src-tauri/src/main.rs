@@ -1,17 +1,21 @@
 // Prevents additional console window on Windows in release, DO NOT REMOVE!!
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod accounts;
 mod state;
 
-use miio::{Answer, Device, ReqwestTransport};
+use accounts::DesktopStore;
+use miio::{accounts::Account, Answer, Device, ReqwestTransport};
 use serde_json::Value;
 use state::{AppState, AttemptId, CommandError, Prompt, SessionInfo, Startup};
-use tauri::{ipc::Channel, State};
+use std::sync::Arc;
+use tauri::{ipc::Channel, Manager, State};
 use tauri_plugin_log::{Builder, Target, TargetKind};
+use uuid::Uuid;
 
 #[tauri::command]
-fn frontend_ready(state: State<'_, AppState>) -> Startup {
-    state.frontend_ready()
+async fn frontend_ready(state: State<'_, AppState>) -> Result<Startup, CommandError> {
+    state.frontend_ready().await
 }
 
 #[tauri::command]
@@ -21,22 +25,46 @@ async fn login(
     email: String,
     password: String,
     country: String,
+    remember: bool,
     prompts: Channel<Prompt>,
 ) -> Result<SessionInfo, CommandError> {
     state
-        .login(attempt, &email, &password, country, |prompt| {
+        .login(attempt, &email, &password, country, remember, |prompt| {
             prompts.send(prompt).is_ok()
         })
         .await
 }
 
 #[tauri::command]
-fn cancel_login(
+fn saved_accounts(state: State<'_, AppState>) -> Vec<Account> {
+    state.saved_accounts()
+}
+
+#[tauri::command]
+async fn restore_account(
+    state: State<'_, AppState>,
+    attempt: AttemptId,
+    account_id: Uuid,
+) -> Result<SessionInfo, CommandError> {
+    state.restore(attempt, account_id).await
+}
+
+#[tauri::command]
+async fn forget_account(
+    state: State<'_, AppState>,
+    attempt: AttemptId,
+    account_id: Uuid,
+) -> Result<Vec<Account>, CommandError> {
+    state.forget(attempt, account_id).await
+}
+
+#[tauri::command]
+async fn cancel_login(
     state: State<'_, AppState>,
     attempt: AttemptId,
     prompt_id: Option<u64>,
 ) -> Result<Option<SessionInfo>, CommandError> {
-    state.cancel(attempt, prompt_id)
+    state.cancel_login(attempt, prompt_id).await
 }
 
 #[tauri::command]
@@ -50,8 +78,8 @@ fn answer_challenge(
 }
 
 #[tauri::command]
-fn logout(state: State<'_, AppState>, attempt: AttemptId) -> Result<(), CommandError> {
-    state.logout(attempt)
+async fn logout(state: State<'_, AppState>, attempt: AttemptId) -> Result<(), CommandError> {
+    state.logout(attempt).await
 }
 
 #[tauri::command]
@@ -60,12 +88,12 @@ fn get_countries() -> &'static [(&'static str, &'static str)] {
 }
 
 #[tauri::command]
-fn set_country(
+async fn set_country(
     state: State<'_, AppState>,
     session_id: u64,
     country: String,
 ) -> Result<SessionInfo, CommandError> {
-    state.set_country(session_id, country)
+    state.set_country(session_id, country).await
 }
 
 #[tauri::command]
@@ -102,7 +130,13 @@ fn main() {
     tauri::Builder::default()
         .plugin(
             Builder::new()
-                .filter(miio::reqwest_transport::filter_http_logs)
+                .filter(|metadata| {
+                    miio::reqwest_transport::filter_http_logs(metadata)
+                        && !matches!(
+                            metadata.target().split("::").next(),
+                            Some("keyring" | "dbus_secret_service" | "dbus")
+                        )
+                })
                 .targets([
                     Target::new(TargetKind::Stdout),
                     Target::new(TargetKind::LogDir { file_name: None }),
@@ -112,11 +146,18 @@ fn main() {
         )
         .plugin(tauri_plugin_http::init())
         .plugin(tauri_plugin_shell::init())
-        .manage(AppState::new(
-            ReqwestTransport::new().expect("Failed to initialize HTTP client"),
-        ))
+        .setup(|app| {
+            app.manage(tauri::async_runtime::block_on(AppState::new(
+                ReqwestTransport::new()?,
+                Arc::new(DesktopStore(app.path().app_local_data_dir().ok())),
+            )));
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             frontend_ready,
+            saved_accounts,
+            restore_account,
+            forget_account,
             login,
             cancel_login,
             answer_challenge,

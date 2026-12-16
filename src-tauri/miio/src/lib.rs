@@ -9,6 +9,11 @@ use std::iter;
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
+pub mod accounts;
+mod session;
+pub use session::SavedSession;
+use session::{AGENT_PREFIX, AGENT_SUFFIX};
+
 mod login;
 pub use login::{Answer, Challenge, Delivery, LoginIssue};
 
@@ -28,6 +33,8 @@ impl std::fmt::Display for SessionExpired {
 }
 impl std::error::Error for SessionExpired {}
 
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Session {
     user_id: String,
     service_token: String,
@@ -141,10 +148,7 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
             transport,
             session: None,
             country: "cn".to_string(),
-            user_agent: format!(
-                "Android-7.1.1-1.0.0-ONEPLUS A3010-136-{} APP/xiaomi.smarthome APPV/62830",
-                agent_id
-            ),
+            user_agent: format!("{AGENT_PREFIX}{agent_id}{AGENT_SUFFIX}"),
             client_id,
             locale: "en",
         }
