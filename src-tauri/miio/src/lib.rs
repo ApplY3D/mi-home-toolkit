@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Number, Value};
 use sha2::{Digest, Sha256};
 use std::iter;
-use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
+use web_time::{SystemTime, UNIX_EPOCH};
 
 pub mod accounts;
 mod session;
@@ -20,7 +20,9 @@ pub use login::{Answer, Challenge, Delivery, LoginIssue};
 pub mod transport;
 pub use transport::{CookieJar, HttpRequest, HttpResponse, HttpTransport, TransportError};
 
+#[cfg(not(target_arch = "wasm32"))]
 pub mod reqwest_transport;
+#[cfg(not(target_arch = "wasm32"))]
 pub use reqwest_transport::ReqwestTransport;
 
 /// The cloud explicitly rejected the service token. HTTP status alone is insufficient.
@@ -343,5 +345,7 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
+#[cfg(all(test, target_arch = "wasm32"))]
+mod wasm_tests;
