@@ -2135,7 +2135,6 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "crypto-hash",
- "hex 0.4.3",
  "hmac",
  "log",
  "rand 0.8.5",
@@ -2145,6 +2144,7 @@ dependencies = [
  "serde_json",
  "sha2 0.9.9",
  "tokio",
+ "url",
  "urlencoding",
  "uuid",
 ]

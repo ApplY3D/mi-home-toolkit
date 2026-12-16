@@ -5,14 +5,15 @@ extern crate anyhow;
 extern crate miio;
 extern crate serde_json;
 
-use miio::{Device, MiCloudProtocol};
+use miio::{Device, MiCloudProtocol, ReqwestTransport};
 use serde_json::Value;
 use std::{cell::UnsafeCell, mem::MaybeUninit, str::FromStr, sync::Once};
 use tauri::{Emitter, Listener};
 use tauri_plugin_log::{Builder, Target, TargetKind};
 
-pub static mut MI_CLOUD_PROTOCOL_UNSAFE: MaybeUninit<UnsafeCell<MiCloudProtocol>> =
-    MaybeUninit::uninit();
+pub static mut MI_CLOUD_PROTOCOL_UNSAFE: MaybeUninit<
+    UnsafeCell<MiCloudProtocol<ReqwestTransport>>,
+> = MaybeUninit::uninit();
 static ONCE: Once = Once::new();
 
 //TODO: rm .map_err(|_| ()) https://tauri.app/v1/guides/features/command/#error-handling
@@ -82,6 +83,7 @@ fn main() {
     tauri::Builder::default()
         .plugin(
             Builder::new()
+                .filter(miio::reqwest_transport::filter_http_logs)
                 .targets([
                     Target::new(TargetKind::Stdout),
                     Target::new(TargetKind::LogDir { file_name: None }),
@@ -100,8 +102,9 @@ fn main() {
             call_device
         ])
         .setup(|app| {
+            let transport = ReqwestTransport::new()?;
             ONCE.call_once(|| unsafe {
-                MI_CLOUD_PROTOCOL_UNSAFE.write(UnsafeCell::new(MiCloudProtocol::new()));
+                MI_CLOUD_PROTOCOL_UNSAFE.write(UnsafeCell::new(MiCloudProtocol::new(transport)));
             });
 
             let app_handle = app.handle();
