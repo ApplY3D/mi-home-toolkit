@@ -1,4 +1,5 @@
 import {
+  ChangeDetectionStrategy,
   Component,
   computed,
   effect,
@@ -32,12 +33,11 @@ import { injectQuery } from '@tanstack/angular-query-experimental'
             [src]="deviceImage()"
           />
           <div class="absolute left-4 top-4 w-6! h-6!">
-            <app-icon *ngIf="device.isOnline" icon="wifi" class="w-6 h-6" />
-            <app-icon
-              *ngIf="!device.isOnline"
-              icon="wifi_off"
-              class="w-6 h-6"
-            />
+            @if (device.isOnline) {
+              <app-icon icon="wifi" class="w-6 h-6" />
+            } @else {
+              <app-icon icon="wifi_off" class="w-6 h-6" />
+            }
           </div>
         </figure>
         <div class="card-body">
@@ -54,13 +54,14 @@ import { injectQuery } from '@tanstack/angular-query-experimental'
             </div>
 
             <div class="tooltip self-start" data-tip="Execute command">
-              <button
-                *ngIf="device.isOnline"
-                (click)="executeCommand.emit()"
-                class="btn btn-sm btn-circle btn-outline"
-              >
-                <app-icon class="w-5 h-5" icon="terminal" />
-              </button>
+              @if (device.isOnline) {
+                <button
+                  (click)="executeCommand.emit()"
+                  class="btn btn-sm btn-circle btn-outline"
+                >
+                  <app-icon class="w-5 h-5" icon="terminal" />
+                </button>
+              }
             </div>
           </h2>
           <p>ID: {{ device.did }}</p>
@@ -69,24 +70,25 @@ import { injectQuery } from '@tanstack/angular-query-experimental'
           <p>Model: {{ device.model }}</p>
           <p>Token: {{ device.token }}</p>
 
-          <label
-            class="label cursor-pointer justify-start text-inherit"
-            *ngIf="lanModeAvailable()"
-            (click)="lanModeChange()"
-          >
-            LAN Mode
+          @if (lanModeAvailable()) {
+            <label
+              class="label cursor-pointer justify-start text-inherit"
+              (click)="lanModeChange()"
+            >
+              LAN Mode
 
-            @if (lanModeLoading()) {
-              <span class="loading loading-spinner loading-md"></span>
-            } @else {
-              <input
-                [ngModel]="lanMode()"
-                type="checkbox"
-                checked="checked"
-                class="toggle"
-              />
-            }
-          </label>
+              @if (lanModeLoading()) {
+                <span class="loading loading-spinner loading-md"></span>
+              } @else {
+                <input
+                  [ngModel]="lanMode()"
+                  type="checkbox"
+                  checked="checked"
+                  class="toggle"
+                />
+              }
+            </label>
+          }
         </div>
       </div>
     }
@@ -96,6 +98,7 @@ import { injectQuery } from '@tanstack/angular-query-experimental'
       display: block;
     }
   `,
+  changeDetection: ChangeDetectionStrategy.Eager,
   imports: [CommonModule, IconComponent, FormsModule],
 })
 export class DeviceComponent {

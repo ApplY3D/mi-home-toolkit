@@ -9,45 +9,42 @@
     "tauri": "tauri"
   },
   "engines": {
-    "node": ">=18.19.1",
-    "pnpm": ">=9"
+    "node": "^22.22.3 || ^24.15.0",
+    "pnpm": "^10.26.0 || ^11.0.0"
   },
   "private": true,
   "dependencies": {
-    "@angular/animations": "^19.2.8",
-    "@angular/common": "^19.2.8",
-    "@angular/compiler": "^19.2.8",
-    "@angular/core": "^19.2.8",
-    "@angular/forms": "^19.2.8",
-    "@angular/platform-browser": "^19.2.8",
-    "@angular/platform-browser-dynamic": "^19.2.8",
-    "@angular/router": "^19.2.8",
+    "@angular/common": "^22.3.3",
+    "@angular/compiler": "^22.3.3",
+    "@angular/core": "^22.3.3",
+    "@angular/forms": "^22.3.3",
+    "@angular/platform-browser": "^22.3.3",
+    "@angular/router": "^22.3.3",
     "@tanstack/angular-query-experimental": "^5.74.6",
-    "@tauri-apps/api": "^2.5.0",
-    "@tauri-apps/plugin-http": "2.0.0-beta.2",
-    "@tauri-apps/plugin-log": "2.0.0-beta.3",
-    "@tauri-apps/plugin-shell": ">=2.0.0-beta.0",
+    "@tauri-apps/api": "2.13.0",
+    "@tauri-apps/plugin-http": "2.5.8",
+    "@tauri-apps/plugin-log": "2.8.0",
+    "@tauri-apps/plugin-shell": "2.3.5",
     "rxjs": "~7.8.0",
-    "tslib": "^2.3.0",
-    "zone.js": "~0.15.0"
+    "tslib": "^2.3.0"
   },
   "devDependencies": {
-    "@angular/build": "^19.2.9",
-    "@angular/cli": "^19.2.9",
-    "@angular/compiler-cli": "^19.2.8",
+    "@angular/build": "^22.3.1",
+    "@angular/cli": "^22.3.1",
+    "@angular/compiler-cli": "^22.3.3",
     "@tailwindcss/postcss": "^4.1.4",
-    "@tauri-apps/cli": "2.5.0",
+    "@tauri-apps/cli": "2.13.1",
     "@types/jasmine": "~5.1.0",
-    "daisyui": "^5.0.28",
+    "daisyui": "5.5.19",
     "jasmine-core": "~5.1.0",
     "karma": "~6.4.0",
     "karma-chrome-launcher": "~3.2.0",
     "karma-coverage": "~2.2.0",
     "karma-jasmine": "~5.1.0",
     "karma-jasmine-html-reporter": "~2.1.0",
-    "postcss": "^8.5.3",
+    "postcss": "^8.5.35",
     "prettier": "3.3.3",
     "tailwindcss": "^4.1.4",
-    "typescript": "~5.5.4"
+    "typescript": "~6.0.3"
   }
 }

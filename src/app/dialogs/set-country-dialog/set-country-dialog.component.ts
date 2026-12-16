@@ -1,5 +1,4 @@
-import { CommonModule } from '@angular/common'
-import { Component, inject, model, output } from '@angular/core'
+import { ChangeDetectionStrategy, Component, inject, model, output } from '@angular/core'
 import { injectMutation } from '@tanstack/angular-query-experimental'
 import { AuthService } from '../../auth.service'
 import { DialogDirective } from '../dialog.directive'
@@ -26,9 +25,11 @@ import { MiService } from '../../mi.service'
       <div class="flex justify-around">
         <select #select [disabled]="countryMutation.isPending()" class="select">
           <option disabled>Server Location</option>
-          <option *ngFor="let country of countries()" [value]="country[0]">
-            {{ country[1] }}
-          </option>
+          @for (country of countries(); track country[0]) {
+            <option [value]="country[0]">
+              {{ country[1] }}
+            </option>
+          }
           <option disabled>If not listed, try matching from above</option>
         </select>
 
@@ -43,7 +44,8 @@ import { MiService } from '../../mi.service'
     </form>
   </dialog>`,
   styles: [``],
-  imports: [CommonModule, DialogDirective],
+  changeDetection: ChangeDetectionStrategy.Eager,
+  imports: [DialogDirective],
 })
 export class SetCountryDialogComponent {
   visible = model(false)

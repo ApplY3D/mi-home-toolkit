@@ -1,4 +1,5 @@
 import {
+  ChangeDetectionStrategy,
   Component,
   computed,
   effect,
@@ -75,6 +76,7 @@ import { FormBuilder, FormsModule, ReactiveFormsModule } from '@angular/forms'
     </form>
   </dialog>`,
   styles: [``],
+  changeDetection: ChangeDetectionStrategy.Eager,
   imports: [CommonModule, DialogDirective, FormsModule, ReactiveFormsModule],
 })
 export class ExecuteCommandDialogComponent {
