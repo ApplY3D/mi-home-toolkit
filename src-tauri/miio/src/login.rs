@@ -2,7 +2,6 @@
 //! any requested verification. Both direct and two-factor logins use the STS
 //! redirect to obtain a service token before publishing the session.
 
-use crate::async_challenge::ChallengeSolution;
 use crate::{
     parse_response_json, CookieJar, HttpRequest, HttpResponse, HttpTransport, MiCloudProtocol,
     Session, BASE64,
@@ -13,7 +12,31 @@ use crypto_hash::{hex_digest, Algorithm};
 use serde_json::Value;
 use url::Url;
 
+mod challenge;
 mod two_factor;
+pub use challenge::{Answer, Challenge, Delivery};
+
+/// Reasons a caller can act on without inspecting server text.
+#[derive(Debug)]
+pub enum LoginIssue {
+    VerificationRequired,
+    RateLimited,
+    TimedOut,
+    TooManyAnswers,
+}
+
+impl std::fmt::Display for LoginIssue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::VerificationRequired => "Account verification required",
+            Self::RateLimited => "Sent too many codes. Try again tomorrow.",
+            Self::TimedOut => "Verification timed out",
+            Self::TooManyAnswers => "Verification attempt limit reached",
+        })
+    }
+}
+
+impl std::error::Error for LoginIssue {}
 
 /// Response codes from Xiaomi login API
 ///
@@ -47,13 +70,9 @@ mod login_codes {
             PACKAGE_NAME_DENIED => {
                 Some("Login failed: Application not authorized. Please update the app.")
             }
-            NEED_VERIFICATION => Some(
-                "Login failed: Account verification required. Please check your Xiaomi account.",
-            ),
             INVALID_CAPTCHA_CODE | INVALID_CREDENTIAL_WITH_CAPTCHA => {
                 Some("Login failed: Possibly incorrect password or account issue.")
             }
-            SENT_TOO_MANY_CODES => Some("Sent too many codes. Try again tomorrow."),
             _ => None,
         }
     }
@@ -63,6 +82,7 @@ const ACCOUNT: &str = "https://account.xiaomi.com/";
 const STS: &str = "https://sts.api.io.mi.com/sts";
 // Signing and password submission share one limit. 2FA delivery gets its own.
 const MAX_CAPTCHAS: usize = 3;
+const MAX_REFRESHES: usize = 5;
 const MAX_REDIRECTS: usize = 5;
 
 /// All login material is local to one attempt. In particular, a typed phone
@@ -71,11 +91,12 @@ struct Login<'a, T: HttpTransport> {
     client: &'a MiCloudProtocol<T>,
     jar: T::Jar,
     username: &'a str,
+    handler: Option<&'a challenge::Handler<'a>>,
 }
 
 impl<T: HttpTransport> MiCloudProtocol<T> {
     /// Authenticate a Xiaomi account with an email address or phone number and password.
-    /// The optional CAPTCHA and two-factor handlers receive interactive challenges.
+    /// Use [Self::login_with_challenges] for interactive verification.
     ///
     /// ```no_run
     /// use miio::{MiCloudProtocol, ReqwestTransport};
@@ -91,7 +112,27 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
     ///
     /// A failed or cancelled attempt leaves the previous session unchanged.
     pub async fn login(&mut self, username: &str, password: &str) -> Result<()> {
-        let login = Login::new(self, username)?;
+        self.authenticate(username, password, None).await
+    }
+
+    /// Each sender belongs to one prompt. Drop it to cancel, or drop the whole
+    /// login future to interrupt an in-flight exchange. No handler is retained.
+    pub async fn login_with_challenges(
+        &mut self,
+        username: &str,
+        password: &str,
+        handler: &challenge::Handler<'_>,
+    ) -> Result<()> {
+        self.authenticate(username, password, Some(handler)).await
+    }
+
+    async fn authenticate(
+        &mut self,
+        username: &str,
+        password: &str,
+        handler: Option<&challenge::Handler<'_>>,
+    ) -> Result<()> {
+        let login = Login::new(self, username, handler)?;
         self.session = Some(login.authenticate(password).await?);
         Ok(())
     }
@@ -171,6 +212,15 @@ fn field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
 
 fn code_error(stage: &str, response: &Value) -> anyhow::Error {
     match response["code"].as_i64() {
+        Some(code @ (login_codes::SENT_TOO_MANY_CODES | login_codes::NEED_VERIFICATION)) => {
+            let issue = if code == login_codes::SENT_TOO_MANY_CODES {
+                LoginIssue::RateLimited
+            } else {
+                LoginIssue::VerificationRequired
+            };
+            let message = format!("{stage} ({code}): {issue}");
+            anyhow!(issue).context(message)
+        }
         Some(code) => match login_codes::error_message(code) {
             Some(message) => anyhow!("{stage} ({code}): {message}"),
             None => anyhow!("{stage}: Xiaomi error {code}"),
@@ -203,7 +253,11 @@ fn account_id(data: &Value, cookie_header: &str) -> Result<String> {
 }
 
 impl<'a, T: HttpTransport> Login<'a, T> {
-    fn new(client: &'a MiCloudProtocol<T>, username: &'a str) -> Result<Self> {
+    fn new(
+        client: &'a MiCloudProtocol<T>,
+        username: &'a str,
+        handler: Option<&'a challenge::Handler<'a>>,
+    ) -> Result<Self> {
         ensure!(
             !username.is_empty() && !username.contains([';', '\r', '\n']),
             "Invalid username"
@@ -217,6 +271,7 @@ impl<'a, T: HttpTransport> Login<'a, T> {
             client,
             jar,
             username,
+            handler,
         })
     }
 
@@ -245,15 +300,31 @@ impl<'a, T: HttpTransport> Login<'a, T> {
     }
 
     async fn captcha(&self, path: &str, submit_to: &Url, remaining: &mut usize) -> Result<String> {
-        ensure!(*remaining > 0, "Too many CAPTCHA challenges");
-        *remaining -= 1;
+        if *remaining == 0 {
+            return Err(LoginIssue::TooManyAnswers).context("Too many CAPTCHA challenges");
+        }
         let url = account_url(path)?;
+        for _ in 0..=MAX_REFRESHES {
+            let image = self.captcha_image(&url, submit_to).await?;
+            match self.ask(Challenge::Captcha { image }).await? {
+                Answer::Refresh => continue,
+                Answer::Submit { code } if !code.trim().is_empty() => {
+                    *remaining -= 1;
+                    return Ok(code);
+                }
+                _ => bail!("Invalid CAPTCHA answer"),
+            }
+        }
+        Err(LoginIssue::TooManyAnswers).context("Too many CAPTCHA refreshes")
+    }
+
+    async fn captcha_image(&self, url: &Url, submit_to: &Url) -> Result<String> {
         let response = self.send(HttpRequest::get(url.as_str()), "CAPTCHA").await?;
         ensure!(response.is_success(), "CAPTCHA: HTTP {}", response.status);
         ensure!(!response.body.is_empty(), "Empty CAPTCHA image");
         // Never pair the answer to a new image with a stale or out-of-scope ick.
         let issued = T::Jar::default();
-        issued.store_response(&url, &response);
+        issued.store_response(url, &response);
         let fresh = issued.cookie_header(submit_to);
         let ick = cookie(&fresh, "ick")?.context("Missing CAPTCHA cookie")?;
         ensure!(
@@ -261,21 +332,10 @@ impl<'a, T: HttpTransport> Login<'a, T> {
             "Conflicting CAPTCHA cookie"
         );
         let mime = captcha_mime(&response)?;
-        let handler = self
-            .client
-            .captcha_handler
-            .as_ref()
-            .context("Captcha required but no captcha handler is configured")?;
-        let payload = format!("data:{mime};base64,{}", BASE64.encode(&response.body));
-        match self
-            .client
-            .captcha_state
-            .request_solve(payload, |image| async move { handler(image) })
-            .await?
-        {
-            ChallengeSolution::Solved(answer) => Ok(answer),
-            ChallengeSolution::Cancel => bail!("Captcha cancelled by user"),
-        }
+        Ok(format!(
+            "data:{mime};base64,{}",
+            BASE64.encode(&response.body)
+        ))
     }
 
     /// Return the fresh signature and whether this step solved a CAPTCHA.

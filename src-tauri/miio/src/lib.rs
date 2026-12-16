@@ -9,9 +9,8 @@ use std::iter;
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
-mod async_challenge;
 mod login;
-pub use async_challenge::AsyncChallengeState;
+pub use login::{Answer, Challenge, Delivery, LoginIssue};
 
 pub mod transport;
 pub use transport::{CookieJar, HttpRequest, HttpResponse, HttpTransport, TransportError};
@@ -60,7 +59,7 @@ fn object_to_query_string(obj: &Value) -> String {
 }
 
 // https://www.openhab.org/addons/bindings/miio/#country-servers
-const COUNTRIES: &[(&str, &str)] = &[
+pub const COUNTRIES: &[(&str, &str)] = &[
     ("cn", "China"),
     ("ru", "Russia"),
     ("us", "USA"),
@@ -77,10 +76,6 @@ pub struct MiCloudProtocol<T: HttpTransport> {
     user_agent: String,
     client_id: String,
     locale: &'static str,
-    captcha_handler: Option<Box<dyn Fn(String) + Send + Sync>>,
-    captcha_state: AsyncChallengeState<String>,
-    two_factor_handler: Option<Box<dyn Fn(String, String) + Send + Sync>>,
-    two_factor_state: AsyncChallengeState<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -108,7 +103,6 @@ pub struct Device {
     p2p_id: String,
     parent_id: String,
     parent_model: String,
-    password: String,
     pd_id: Number,
     #[serde(rename = "permitLevel")]
     permit_level: Number,
@@ -153,10 +147,6 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
             ),
             client_id,
             locale: "en",
-            captcha_handler: None,
-            captcha_state: AsyncChallengeState::<String>::new(),
-            two_factor_handler: None,
-            two_factor_state: AsyncChallengeState::<String>::new(),
         }
     }
 
@@ -214,43 +204,6 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
             "Device command",
         )
         .await
-    }
-
-    pub fn _set_captcha_handler(&mut self, handler: Box<dyn Fn(String) + Send + Sync>) {
-        self.captcha_handler = Some(handler);
-    }
-
-    pub fn _set_two_factor_handler(&mut self, handler: Box<dyn Fn(String, String) + Send + Sync>) {
-        self.two_factor_handler = Some(handler);
-    }
-
-    pub async fn captcha_solve(&self, value: &str) {
-        self.captcha_state.solve(value.to_string()).await
-    }
-
-    pub async fn captcha_cancel(&self) {
-        self.captcha_state.cancel().await
-    }
-
-    pub async fn two_factor_solve(&self, value: &str) {
-        self.two_factor_state.solve(value.to_string()).await
-    }
-
-    pub async fn two_factor_cancel(&self) {
-        self.two_factor_state.cancel().await
-    }
-
-    /// Returns a clone of the captcha challenge state handle.
-    /// Since `AsyncChallengeState` uses `Arc` internally, the clone shares
-    /// the same underlying state and can be used to resolve challenges
-    /// independently of the main protocol object.
-    pub fn captcha_state_handle(&self) -> AsyncChallengeState<String> {
-        self.captcha_state.clone()
-    }
-
-    /// Returns a clone of the two-factor challenge state handle.
-    pub fn two_factor_state_handle(&self) -> AsyncChallengeState<String> {
-        self.two_factor_state.clone()
     }
 
     async fn send(&self, req: HttpRequest, stage: &'static str) -> Result<HttpResponse> {

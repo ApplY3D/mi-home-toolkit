@@ -15,7 +15,6 @@ export type Device = {
   p2p_id: string
   parent_id: string
   parent_model: string
-  password: string
   pd_id: number
   permitLevel: number
   pid: string

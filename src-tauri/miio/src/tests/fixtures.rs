@@ -2,12 +2,12 @@
 //! documents its alternate exchanges alongside the test.
 
 use super::mock_transport::{response, ScriptedTransport};
-use crate::{HttpRequest, HttpResponse, MiCloudProtocol, BASE64};
+use crate::{Answer, Challenge, Delivery, HttpRequest, HttpResponse, MiCloudProtocol, BASE64};
 use anyhow::Result;
 use base64::Engine;
 use serde_json::json;
+use std::sync::Mutex;
 use std::time::Duration;
-use tokio::sync::mpsc;
 
 pub(super) type Client = MiCloudProtocol<ScriptedTransport>;
 pub(super) const USER: &str = "sample@example.invalid";
@@ -143,45 +143,46 @@ pub(super) fn email_login() -> Vec<HttpResponse> {
 pub(super) const EMAIL: (&str, &str, Option<&str>) = ("8", "", Some("123456"));
 
 /// Each expected prompt has a payload, error text and answer (None cancels).
-/// A handler signals only after its pending answer channel is installed.
+/// Dropping the reply sender cancels this specific challenge.
 pub(super) async fn login(
     mi: &mut Client,
     user: &str,
     prompts: &[(&str, &str, Option<&str>)],
 ) -> Result<()> {
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    let captcha_tx = tx.clone();
-    mi._set_captcha_handler(Box::new(move |image| {
-        captcha_tx.send((image, String::new())).unwrap();
-    }));
-    mi._set_two_factor_handler(Box::new(move |flag, error| {
-        tx.send((flag, error)).unwrap();
-    }));
-    let captcha = mi.captcha_state_handle();
-    let ticket = mi.two_factor_state_handle();
-    let mut expected = prompts.iter();
-    let result = tokio::time::timeout(Duration::from_secs(3), async {
-        let login = mi.login(user, PASSWORD);
-        tokio::pin!(login);
-        loop {
-            tokio::select! {
-                result = &mut login => break result,
-                prompt = rx.recv() => {
-                    let (payload, error) = prompt.unwrap();
-                    let &(want, message, answer) = expected.next().expect("unexpected prompt");
-                    assert_eq!((payload.as_str(), error.as_str()), (want, message));
-                    let state = if payload.starts_with("data:") { &captcha } else { &ticket };
-                    match answer {
-                        Some(code) => state.solve(code.to_owned()).await,
-                        None => state.cancel().await,
-                    }
+    let expected = Mutex::new(prompts.iter());
+    let handler = |challenge: Challenge, reply: tokio::sync::oneshot::Sender<Answer>| {
+        let (payload, error) = match challenge {
+            Challenge::Captcha { image } => (image, ""),
+            Challenge::Verification { channel, retry } => (
+                match channel {
+                    Delivery::Sms => "4",
+                    Delivery::Email => "8",
                 }
-            }
+                .to_owned(),
+                if retry { super::two_factor::RETRY } else { "" },
+            ),
+            Challenge::ChooseDelivery { .. } => panic!("unexpected delivery choice"),
+        };
+        let &(want, message, answer) = expected.lock().unwrap().next().expect("unexpected prompt");
+        assert_eq!((payload.as_str(), error), (want, message));
+        if let Some(code) = answer {
+            assert!(reply
+                .send(Answer::Submit {
+                    code: code.to_owned()
+                })
+                .is_ok());
         }
-    })
+    };
+    let result = tokio::time::timeout(
+        Duration::from_secs(3),
+        mi.login_with_challenges(user, PASSWORD, &handler),
+    )
     .await
     .expect("login stalled");
-    assert!(expected.next().is_none(), "missing prompt");
+    assert!(
+        expected.into_inner().unwrap().next().is_none(),
+        "missing prompt"
+    );
     result
 }
 

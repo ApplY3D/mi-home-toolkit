@@ -1,6 +1,7 @@
 import { ApplicationConfig, inject, provideAppInitializer } from '@angular/core'
 import { provideRouter } from '@angular/router'
 import { routes } from './app.routes'
+import { AuthService } from './auth.service'
 import { ConfigService } from './config.service'
 import {
   provideTanStackQuery,
@@ -18,6 +19,7 @@ export const appConfig: ApplicationConfig = {
         buttonPosition: 'bottom-left',
       }))
     ),
+    provideAppInitializer(() => inject(AuthService).init()),
     provideAppInitializer(() => {
       const initializerFn = ConfigService.factory(inject(ConfigService))
       return initializerFn()

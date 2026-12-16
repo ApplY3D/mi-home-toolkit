@@ -102,6 +102,8 @@ export class ExecuteCommandDialogComponent {
   openCloseEffect = effect(() => this.visible() && this.form.reset())
 
   callDeviceMutation = injectMutation(() => ({
+    retry: false,
+    networkMode: 'always',
     mutationFn: (data: {
       did: string
       method: string
@@ -119,7 +121,7 @@ export class ExecuteCommandDialogComponent {
     const result = this.form.controls.result
 
     if (isPending) return result.setValue('Loading...')
-    if (isError) return result.setValue(error || 'Error')
+    if (isError) return result.setValue(error?.message || 'Command failed')
     return result.setValue(JSON.stringify(data))
   })
 

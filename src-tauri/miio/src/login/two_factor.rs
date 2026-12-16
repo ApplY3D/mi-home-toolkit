@@ -24,49 +24,30 @@ impl<T: HttpTransport> Login<'_, T> {
             .query("context", &context)
             .query("supportedMask", "0");
         let options = self.send_json(req, "2FA options").await?;
-        let flag = options["flag"].as_i64().context("2FA: missing flag")?;
-        ensure!(
-            options["options"]
-                .as_array()
-                .is_some_and(|values| values.iter().any(|v| v == flag)),
-            "2FA: unavailable verification channel"
-        );
-        let channel = match flag {
-            4 => "Phone",
-            8 => "Email",
-            _ => bail!("2FA: unsupported verification channel"),
+        let channel = self.choose_delivery(&options).await?;
+        let (name, flag) = match channel {
+            Delivery::Sms => ("Phone", "4"),
+            Delivery::Email => ("Email", "8"),
         };
-        let handler = self
-            .client
-            .two_factor_handler
-            .as_ref()
-            .context("2FA required but no handler is configured")?;
-        let flag = flag.to_string();
-        self.send_ticket(channel, &flag).await?;
+        self.send_ticket(name, flag).await?;
 
-        let verify = account_url(&format!("/identity/auth/verify{channel}"))?;
+        let verify = account_url(&format!("/identity/auth/verify{name}"))?;
         for attempt in 0..MAX_VERIFICATIONS {
             self.require_identity(&verify)?;
-            let error = if attempt == 0 {
-                ""
-            } else {
-                "Incorrect code. Please try again."
-            };
             let code = match self
-                .client
-                .two_factor_state
-                .request_solve(flag.clone(), |flag| async move {
-                    handler(flag, error.to_owned());
+                .ask(Challenge::Verification {
+                    channel,
+                    retry: attempt > 0,
                 })
                 .await?
             {
-                ChallengeSolution::Solved(answer) => answer,
-                ChallengeSolution::Cancel => bail!("2FA cancelled by user"),
+                Answer::Submit { code } if !code.trim().is_empty() => code,
+                _ => bail!("Invalid verification code"),
             };
             let req = HttpRequest::post(verify.as_str())
                 .query("_dc", timestamp()?)
                 .form(&[
-                    ("_flag", &flag),
+                    ("_flag", flag),
                     ("ticket", &code),
                     ("trust", "false"),
                     ("_json", "true"),
@@ -79,7 +60,51 @@ impl<T: HttpTransport> Login<'_, T> {
                 _ => return Err(code_error("2FA verification", &data)),
             }
         }
-        bail!("Too many incorrect verification codes")
+        Err(LoginIssue::TooManyAnswers).context("Too many incorrect verification codes")
+    }
+
+    async fn choose_delivery(&self, options: &Value) -> Result<Delivery> {
+        let flag = options["flag"]
+            .as_i64()
+            .ok_or(LoginIssue::VerificationRequired)
+            .context("2FA: missing flag")?;
+        let offered = |id: i64| {
+            options["options"]
+                .as_array()
+                .is_some_and(|values| values.iter().any(|v| v == id))
+        };
+        if !offered(flag) {
+            return Err(LoginIssue::VerificationRequired)
+                .context("2FA: unavailable verification channel");
+        }
+        let choices: Vec<_> = [(4, Delivery::Sms), (8, Delivery::Email)]
+            .into_iter()
+            .filter_map(|(id, channel)| offered(id).then_some(channel))
+            .collect();
+        if choices.is_empty() {
+            return Err(LoginIssue::VerificationRequired)
+                .context("2FA: unsupported verification channel");
+        }
+        self.handler
+            .context("2FA required but no handler is configured")?;
+        let default = match flag {
+            4 => Some(Delivery::Sms),
+            8 => Some(Delivery::Email),
+            _ => None,
+        };
+        // Keep automatic delivery for a single supported default. If Xiaomi
+        // prefers an unsupported method, let the user opt into an offered one.
+        if let (Some(channel), [_]) = (default, choices.as_slice()) {
+            return Ok(channel);
+        }
+        let prompt = Challenge::ChooseDelivery {
+            options: choices.clone(),
+            default,
+        };
+        match self.ask(prompt).await? {
+            Answer::Select { channel } if choices.contains(&channel) => Ok(channel),
+            _ => bail!("Invalid verification channel"),
+        }
     }
 
     fn require_identity(&self, url: &Url) -> Result<()> {
@@ -172,16 +197,17 @@ impl<T: HttpTransport> Login<'_, T> {
                         "Phone confirmation: HTTP {}",
                         page.status
                     );
-                    let skip =
-                        parameter(&next, "skipUrl").context("Phone confirmation required")?;
-                    next = account_url(&skip)?;
-                    ensure!(
-                        matches!(
-                            next.path(),
-                            "/identity/result/check" | "/pass/serviceLoginAuth2/end"
-                        ),
-                        "Unexpected phone confirmation target"
-                    );
+                    let skip = parameter(&next, "skipUrl")
+                        .ok_or(LoginIssue::VerificationRequired)
+                        .context("Phone confirmation required")?;
+                    next = account_url(&skip).context(LoginIssue::VerificationRequired)?;
+                    if !matches!(
+                        next.path(),
+                        "/identity/result/check" | "/pass/serviceLoginAuth2/end"
+                    ) {
+                        return Err(LoginIssue::VerificationRequired)
+                            .context("Unexpected phone confirmation target");
+                    }
                 }
                 "/pass/serviceLoginAuth2/end" => return self.end(&next).await,
                 _ => bail!("Unexpected 2FA redirect"),

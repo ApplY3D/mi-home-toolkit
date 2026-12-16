@@ -1,30 +1,13 @@
 import { inject } from '@angular/core'
-import { CanActivateFn, Router, Routes } from '@angular/router'
+import { Router, Routes } from '@angular/router'
 import { AuthService } from './auth.service'
-import { tap } from 'rxjs'
 
-const loggedInGuard = () => {
-  const authService = inject(AuthService)
-  return authService.loggedIn$
+export function loggedInGuardWithRedirect(url: string) {
+  return () => {
+    if (inject(AuthService).session()) return true
+    return inject(Router).parseUrl(url)
+  }
 }
-
-const loggedInGuardWithRedirect =
-  (url: string): CanActivateFn =>
-  () => {
-    const router = inject(Router)
-    return loggedInGuard().pipe(
-      tap((loggedIn) => !loggedIn && router.navigateByUrl(url))
-    )
-  }
-
-const notLoggedInGuardWithRedirect =
-  (url: string): CanActivateFn =>
-  () => {
-    const router = inject(Router)
-    return loggedInGuard().pipe(
-      tap((loggedIn) => loggedIn && router.navigateByUrl(url))
-    )
-  }
 
 export const routes: Routes = [
   {

@@ -23,3 +23,6 @@ tauri-plugin-log = "2.8.0"
 tauri-plugin-shell = "2.3.5"
 tokio = {version = "1.37.0", features = ["full"] }
 trace = "0.1.7"
+
+[dev-dependencies]
+tokio = { version = "1.37.0", features = ["test-util"] }
