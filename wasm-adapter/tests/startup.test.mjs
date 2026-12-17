@@ -144,8 +144,7 @@ test('the production browser bundle starts, signs in and signs out without persi
   ])
   assert.equal(window.localStorage.length + window.sessionStorage.length, 0)
 
-  // Explicit refresh after QR verification. No public or property request
-  // occurs until the card is opened, including for an unpinned device.
+  // The first visible card reads automatically, even without a pinned release.
   replies.push(
     inventory({ ...lamp, spec_type: undefined }),
     response({ instances: [{ model: lamp.model, version: 1, type: lamp.spec_type }] }),
@@ -168,42 +167,39 @@ test('the production browser bundle starts, signs in and signs out without persi
     }),
     response({ code: 0, result: [{ did: lamp.did, siid: 2, piid: 1, code: 0, value: false }] })
   )
-  document.querySelector('[data-tip="Refresh"] button').click()
+  document.querySelector('[aria-label="Refresh devices"]').click()
   const button = name => Array.from(document.querySelectorAll('button'))
     .find(el => el.textContent.trim() === name)
-  await waitFor(() => button('Readings & actions'))
-  assert.deepEqual(requests.slice(13), ['/app/home/device_list'])
-  button('Readings & actions').click()
-  await waitFor(() => document.querySelector('app-device-readings dd'))
-  assert.equal(document.querySelector('app-device-readings dd').textContent.trim(), 'Off')
-  assert.deepEqual(requests.slice(14), [
-    '/miot-spec-v2/instances', '/miot-spec-v2/instance', '/app/miotspec/prop/get',
+  const power = () => document.querySelector('article [role=switch]')
+  await waitFor(() => power()?.getAttribute('aria-disabled') === 'false')
+  assert.equal(power().getAttribute('aria-checked'), 'false')
+  assert.deepEqual(requests.slice(13), [
+    '/app/home/device_list', '/miot-spec-v2/instances', '/miot-spec-v2/instance', '/app/miotspec/prop/get',
   ])
   assert.doesNotMatch(document.body.textContent, /dummy-token|dummy.light.demo/)
-  const power = document.querySelector('app-property-control input[type=checkbox]')
-  assert.equal(power.checked, false)
-  power.click()
-  await waitFor(() => document.body.textContent.includes('Set to On'))
-  assert.equal(requests.length, 17)
   const item = { did: lamp.did, siid: 2, piid: 1, code: 0 }
   replies.push(
     response({ code: 0, result: [item] }),
+    response({ code: 0, result: [{ ...item, value: true }] }),
     response({ code: 0, result: [{ ...item, value: true }] })
   )
-  button('Apply').click()
-  button('Apply').click()
-  await waitFor(() => document.body.textContent.includes('Cloud value matches'))
-  assert.equal(document.querySelector('app-device-readings dd').textContent.trim(), 'On')
-  assert.deepEqual(requests.slice(17), ['/app/miotspec/prop/set', '/app/miotspec/prop/get'])
+  power().click()
+  power().click()
+  await waitFor(() => power()?.getAttribute('aria-checked') === 'true')
+  assert.match(document.body.textContent, /Reported value matches/)
+  assert.deepEqual(requests.slice(17), [
+    '/app/miotspec/prop/set', '/app/miotspec/prop/get', '/app/miotspec/prop/get',
+  ])
 
-  // The action uses a separate ticket from the rotated power control.
+  document.querySelector('article [aria-haspopup=dialog]').click()
+  await waitFor(() => button('Brightness Up'))
   button('Brightness Up').click()
-  await waitFor(() => document.querySelector('app-device-actions dialog[open] input'))
+  await waitFor(() => document.querySelector('dialog[open] app-device-actions input'))
   const amount = document.querySelector('app-device-actions input')
   amount.value = '15'
   amount.dispatchEvent(new window.Event('input'))
   await waitFor(() => button('Confirm Brightness Up')?.disabled === false)
-  assert.equal(requests.length, 19)
+  assert.equal(requests.length, 20)
   replies.push(
     response({ code: 0, result: { did: lamp.did, miid: 0, siid: 2, aiid: 2, code: 0, out: [], exe_time: 24 } }),
     response({ code: 0, result: [{ ...item, value: true }] })
@@ -212,11 +208,12 @@ test('the production browser bundle starts, signs in and signs out without persi
   confirm.focus()
   confirm.click()
   confirm.click()
-  await waitFor(() => document.body.textContent.includes('Completion unverified') &&
-    document.querySelector('app-property-control input'))
-  assert.ok(document.activeElement === button('Refresh readings'))
-  assert.deepEqual(requests.slice(19), ['/app/miotspec/action', '/app/miotspec/prop/get'])
+  await waitFor(() => document.body.textContent.includes('Completion unconfirmed') &&
+    requests.length === 22 && power()?.getAttribute('aria-disabled') === 'false')
+  assert.ok(document.activeElement === button('Brightness Up'))
+  assert.deepEqual(requests.slice(20), ['/app/miotspec/action', '/app/miotspec/prop/get'])
   assert.doesNotMatch(document.body.textContent, /dummy-token|dummy.light.demo/)
+  document.querySelector('dialog[open] [aria-label="Close"]').click()
   button('Sign out').click()
   await waitFor(ready)
   assert.equal(document.querySelector('app-device-readings'), null)

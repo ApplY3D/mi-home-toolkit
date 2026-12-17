@@ -1,161 +1,240 @@
 import {
-  ChangeDetectionStrategy,
+  afterRenderEffect,
   Component,
   computed,
-  effect,
+  DestroyRef,
+  ElementRef,
   inject,
   input,
   linkedSignal,
   output,
   signal,
+  untracked,
+  viewChild,
 } from '@angular/core'
-import { Device } from '../types'
-import { DeviceReadingsComponent } from './device-readings.component'
-import { DeviceDetailsComponent } from './device-details.component'
-import { CommonModule } from '@angular/common'
-import { deviceImageUrl } from '../data/device-images'
-import { IconComponent } from '../icon/icon.component'
+import { DialogDirective } from '../dialogs/dialog.directive'
+import { ChevronComponent, IconComponent } from '../icon/icon.component'
 import { MiService } from '../mi.service'
-import { LanControlComponent } from './lan-control.component'
-import { injectQuery } from '@tanstack/angular-query-experimental'
+import type { Device } from '../types'
+import { DeviceControls } from './device-controls'
+import { DeviceDetailsComponent } from './device-details.component'
+import { DeviceReadingsComponent } from './device-readings.component'
+import { DeviceThumbnailComponent } from './device-thumbnail.component'
+import { type Layout, isGroup } from './device-view'
+import { PropertyControlComponent } from './property-control.component'
+import { ShortcutOrderComponent } from './shortcut-order.component'
+import { ReadQueue } from './read-queue'
 
 @Component({
   selector: 'app-device',
-  template: `
-    @if (unavailable()) {
-      <p role="alert" class="text-error">Device unavailable. Refresh the device list.</p>
-    } @else if (deviceComputed(); as device) {
-      <div
-        class="card min-[550px]:card-side bg-base-100 shadow-xl"
-        [class.pointer-events-none]="deviceQuery.isFetching()"
-        [class.opacity-60]="deviceQuery.isFetching()"
-      >
-        <figure class="shrink-0" [ngClass]="{ 'opacity-40': !device.isOnline }">
-          <img
-            class="!object-contain"
-            style="width: 168px;"
-            alt=""
-            [attr.src]="deviceImage() || null"
-          />
-          <div class="absolute left-4 top-4 w-6! h-6!">
-            @if (device.isOnline) {
-              <app-icon icon="wifi" class="w-6 h-6" />
-            } @else {
-              <app-icon icon="wifi_off" class="w-6 h-6" />
-            }
-          </div>
-        </figure>
-        <div class="card-body min-w-0">
-          <h2 class="card-title flex-wrap">
-            <span class="wrap-anywhere">{{ device.name }}</span>
-            <span class="badge badge-sm" [class.badge-success]="device.isOnline">
-              {{ device.isOnline ? 'Online' : 'Offline' }}
-            </span>
-
-            <div class="tooltip self-start" data-tip="Refresh">
-              <button
-                aria-label="Refresh device"
-                (click)="refreshDevice()"
-                class="btn btn-sm btn-circle btn-outline"
-              >
-                <app-icon class="w-5 h-5" icon="refresh" />
-              </button>
-            </div>
-
-            <div class="tooltip self-start" data-tip="Execute command">
-              @if (device.isOnline) {
-                <button
-                  aria-label="Execute command"
-                  (click)="executeCommand.emit()"
-                  class="btn btn-sm btn-circle btn-outline"
-                >
-                  <app-icon class="w-5 h-5" icon="terminal" />
-                </button>
-              }
-            </div>
-          </h2>
-          @if (source() === 'query' && deviceQuery.isError()) {
-            <p role="alert" class="text-error">Device request failed. Refresh to check its status.</p>
-          }
-          @if (device.isOnline && device.lanControl) {
-            <app-lan-control [device]="device" />
-          }
-          <div class="flex flex-wrap gap-2">
-            <button
-              type="button"
-              class="btn btn-sm btn-outline"
-              [attr.aria-expanded]="panel() === 'readings'"
-              (click)="panel.set(panel() === 'readings' ? null : 'readings')"
-            >
-              Readings &amp; actions
-            </button>
-            <button
-              type="button"
-              class="btn btn-sm btn-ghost"
-              [attr.aria-expanded]="panel() === 'details'"
-              (click)="panel.set(panel() === 'details' ? null : 'details')"
-            >
-              Details
-            </button>
-          </div>
-          @if (panel() === 'readings') {
-            <app-device-readings [device]="device" />
-          } @else if (panel() === 'details') {
-            <app-device-details [device]="device" />
-          }
-        </div>
-      </div>
-    }
-  `,
-  styles: `
-    :host {
-      display: block;
-    }
-  `,
-  changeDetection: ChangeDetectionStrategy.Eager,
-  imports: [CommonModule, IconComponent, LanControlComponent, DeviceDetailsComponent, DeviceReadingsComponent],
+  host: {
+    '(focusin)': 'focused = $event.target',
+    '(focusout)': 'clearFocus($event)',
+    '(window:focus)': 'resume()',
+    '(document:visibilitychange)': 'resume()',
+    '(keydown)': "(!$event.repeat || $event.key !== 'Enter')",
+  },
+  templateUrl: './device.component.html',
+  imports: [
+    ShortcutOrderComponent,
+    ChevronComponent,
+    IconComponent,
+    DialogDirective,
+    DeviceThumbnailComponent,
+    DeviceDetailsComponent,
+    DeviceReadingsComponent,
+    PropertyControlComponent,
+  ],
 })
 export class DeviceComponent {
-  miService = inject(MiService)
-
-  executeCommand = output()
-
+  private mi = inject(MiService)
+  private queue = inject(ReadQueue)
+  private destroy = inject(DestroyRef)
+  private host = inject<ElementRef<HTMLElement>>(ElementRef)
+  private dialog = viewChild<ElementRef<HTMLDialogElement>>('dialog')
+  private opener = viewChild<ElementRef<HTMLButtonElement>>('opener')
+  private refreshCard = viewChild<ElementRef<HTMLButtonElement>>('refreshCard')
+  private refreshPanel = viewChild<ElementRef<HTMLButtonElement>>('refreshPanel')
+  focused: EventTarget | null = null
+  private visible = false
+  executeCommand = output<Device>()
   device = input.required<Device>()
-  deviceQuery = injectQuery(() => {
-    const device = this.device()
-    return {
-      queryFn: () => this.miService.getDevice(device.did),
-      queryKey: ['device', this.miService.sessionId, device.did],
-      retry: false,
-      networkMode: 'always',
-      initialData: device,
-      enabled: false,
-      structuralSharing: false,
-    }
+  manual = input(false)
+  currentDevice = linkedSignal<Device | null>(() => this.device())
+  refreshFailed = linkedSignal({ source: this.device, computation: () => false })
+  panel = linkedSignal({ source: this.currentDevice, computation: () => false })
+  details = signal(false)
+  editing = signal(false)
+  private editor = viewChild(ShortcutOrderComponent)
+  private title = viewChild<ElementRef<HTMLElement>>('title')
+  private infoLink = viewChild<ElementRef<HTMLButtonElement>>('infoLink')
+  private editLink = viewChild<ElementRef<HTMLButtonElement>>('editLink')
+  private returning?: 'edit' | 'info'
+  // A layout choice may survive a refresh of the same device. Drafts and
+  // grants never do. This preference lives only in the session's card.
+  private identity = computed(() => {
+    const device = this.currentDevice()
+    return device && JSON.stringify([device.did, device.model, device.spec_type, isGroup(device)])
   })
-  source = signal<'input' | 'query'>('input')
-  inputSourceEffect = effect(() => {
-    this.device()
-    this.source.set('input')
-  })
-  unavailable = computed(
-    () => this.source() === 'query' && this.deviceQuery.data() === null
-  )
-  deviceComputed = computed(() =>
-    this.source() === 'input' ? this.device() : this.deviceQuery.data() ?? this.device()
-  )
-  // Destroy the disclosure (including its token and pending spec view)
-  // whenever the list or a card refresh replaces the device.
-  panel = linkedSignal({
-    source: this.deviceComputed,
-    computation: (): 'details' | 'readings' | null => null,
+  order = linkedSignal({ source: this.identity, computation: (): Layout | null => null })
+  controls = computed(() => {
+    const device = this.currentDevice()
+    if (!device) return null
+    return new DeviceControls(
+      device,
+      this.mi,
+      this.queue,
+      this.order,
+      this.manual,
+      () =>
+        !this.destroy.destroyed &&
+        this.currentDevice() === device &&
+        this.mi.auth.session()?.id === this.mi.sessionId
+    )
   })
 
-  async refreshDevice() {
-    const device = this.device()
-    await this.deviceQuery.refetch()
-    if (this.device() === device) this.source.set('query')
+  constructor() {
+    afterRenderEffect(() => {
+      const card = this.controls()
+      const revision = this.mi.auth.session()?.revision
+      untracked(() => card?.revisionChanged(revision))
+    })
+    afterRenderEffect(() => {
+      const title = this.title()?.nativeElement
+      if (!title) return
+      const link =
+        this.returning === 'edit'
+          ? this.editLink()
+          : this.returning === 'info'
+            ? this.infoLink()
+            : null
+      this.returning = undefined
+      title.closest('.modal-box')?.scrollTo?.(0, 0)
+      const destination = link?.nativeElement ?? title
+      destination.focus()
+    })
+    afterRenderEffect(() => {
+      const card = this.controls()
+      if (!card || card.busy()) return
+      // Keep focus on a surviving control. If a failed or changed snapshot
+      // removed it, provide a stable destination without stealing outside focus.
+      if (
+        this.focused instanceof HTMLElement &&
+        (!this.focused.isConnected || this.focused.matches(':disabled')) &&
+        document.activeElement === document.body
+      ) {
+        const button = this.panel() ? (this.refreshPanel() ?? this.title()) : this.refreshCard()
+        button?.nativeElement.focus()
+      }
+    })
+    // Commands invalidate both views before dispatch. A native close may
+    // detach the draft, so resume the original card when the DID is free
+    // even if there is no longer a dialog to receive a result.
+    afterRenderEffect(() => {
+      if (!this.manual()) queueMicrotask(() => this.resume())
+    })
+    afterRenderEffect((cleanup) => {
+      const card = this.controls()
+      if (!card) return
+      const observer =
+        typeof IntersectionObserver === 'undefined'
+          ? undefined
+          : new IntersectionObserver((entries) => {
+              if (card !== this.controls() || this.destroy.destroyed) return
+              this.visible = entries[entries.length - 1].isIntersecting
+              if (this.visible || this.panel()) this.resume()
+              else card.hidden()
+            })
+      observer?.observe(this.host.nativeElement)
+      if (!observer) {
+        this.visible = true
+        queueMicrotask(() => this.resume())
+      }
+      cleanup(() => {
+        observer?.disconnect()
+        card.dispose()
+      })
+    })
   }
 
-  deviceImage = computed(() => deviceImageUrl(this.deviceComputed().model))
+  clearFocus(event: FocusEvent) {
+    if (event.relatedTarget) this.focused = null
+  }
+
+  resume() {
+    if (this.destroy.destroyed) return
+    if (document.hidden) this.controls()?.hidden()
+    else if (this.visible || this.panel()) this.controls()?.visible()
+  }
+
+  open() {
+    this.opener()?.nativeElement.focus()
+    this.details.set(false)
+    this.editing.set(false)
+    this.panel.set(true)
+    this.resume()
+  }
+
+  // A repeated native dialog cancellation may be noncancelable. Handle
+  // navigation before the browser starts closing the enclosing dialog.
+  escapeSubview(event: KeyboardEvent) {
+    if (event.key !== 'Escape' || (!this.editing() && !this.details())) return
+    event.preventDefault()
+    if (!event.repeat) this.dismiss('esc')
+  }
+
+  dismiss(source: 'esc' | 'backdrop') {
+    if (this.editing()) {
+      if (source === 'esc' && !this.editor()?.escape()) this.back()
+    } else if (source === 'esc' && this.details()) this.back()
+    else this.close()
+  }
+
+  back() {
+    this.returning = this.editing() ? 'edit' : 'info'
+    this.details.set(false)
+    this.editing.set(false)
+  }
+
+  close() {
+    this.dialog()?.nativeElement.close()
+    this.panel.set(false)
+    this.editing.set(false)
+    this.controls()?.cancelEdit()
+    if (!this.visible) this.controls()?.hidden()
+    this.details.set(false)
+    this.opener()?.nativeElement.focus()
+  }
+
+  command(card: DeviceControls) {
+    if (
+      this.controls() !== card ||
+      card.group ||
+      !card.device.isOnline ||
+      card.working() ||
+      !this.panel() ||
+      !this.details()
+    )
+      return
+    this.close()
+    this.executeCommand.emit(card.device)
+  }
+
+  async refreshDevice(afterCommand = false) {
+    const card = this.controls()
+    if (!card || card.working() || (this.manual() && !afterCommand)) return
+    card.cancelEdit()
+    card.working.set(true)
+    try {
+      const updated = await this.mi.getDevice(card.device.did)
+      if (this.destroy.destroyed || this.controls() !== card) return
+      this.refreshFailed.set(false)
+      this.currentDevice.set(updated)
+    } catch {
+      if (!this.destroy.destroyed && this.controls() === card) this.refreshFailed.set(true)
+    } finally {
+      card.working.set(false)
+      if (this.controls() === card) this.resume()
+    }
+  }
 }

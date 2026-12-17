@@ -27,6 +27,20 @@ function redirect(location, cookies, headers) {
 const expired = () =>
   response({ code: 0, message: 'SERVICETOKEN_EXPIRED' }, [], { 'x-uproxy-status': '426' })
 
+// Device commands share the desktop reply shape, including interrupted RPCs.
+const deviceCommands = new Set([
+  'get_devices', 'get_device', 'get_readings', 'read_lan_control',
+  'call_device', 'invoke_action', 'set_property', 'set_light',
+])
+async function dispatch(browser, request, notify) {
+  const reply = await browser.invoke(request, notify)
+  if (!deviceCommands.has(request.command)) return reply
+  assert.equal(reply.session.id, request.sessionId)
+  assert.ok(Number.isSafeInteger(reply.session.revision))
+  if ('Err' in reply.result) throw reply.result.Err
+  return reply.result.Ok
+}
+
 async function fixture(t, ...steps) {
   const calls = []
   t.mock.method(globalThis, 'fetch', async (url, init) => {
@@ -45,7 +59,7 @@ async function fixture(t, ...steps) {
     return typeof step === 'function' ? step(init) : step
   })
   const browser = new Browser()
-  const invoke = (command, args, notify) => browser.invoke({ command, ...args }, notify)
+  const invoke = (command, args, notify) => dispatch(browser, { command, ...args }, notify)
   t.after(() => {
     browser.free()
     // A failed assertion inside fetch would be sanitized by the adapter.
@@ -97,7 +111,7 @@ async function fixture(t, ...steps) {
       cancel: (promptId) => invoke('cancel_login', { attempt: id, promptId }),
     }
   }
-  return { calls, invoke, login }
+  return { calls, invoke, login, browser }
 }
 
 async function rejects(promise, kind) {
@@ -1312,6 +1326,36 @@ test('a stalled storage operation costs one timeout and later refresh can persis
 const target = { did: 'd1', model, specType }
 const reading = { did: 'd1', siid: 2, piid: 3, code: 0, value: 75 }
 
+test('switch power stays read-only and scoped to each reported channel', async (t) => {
+  const model = 'dummy.switch.wall'
+  const type = 'urn:miot-spec-v2:device:switch:0000A003:dummy-wall:1'
+  const target = { did: lamp.did, model, specType: type }
+  const services = ['Left', 'Middle', 'Right'].map((description, i) => ({
+    iid: i + 2, description, type: 'urn:miot-spec-v2:service:switch:0000780C:dummy-wall:1',
+    properties: [{
+      iid: 1, type: 'urn:miot-spec-v2:property:on:00000006:dummy-wall:1',
+      format: 'bool', access: ['read', 'write', 'notify'],
+    }],
+  }))
+  const result = [4, 2].map(siid => ({ ...reading, siid, piid: 1, value: siid === 2 }))
+  const { invoke, login } = await fixture(
+    t, sign(), direct(), token(), inventory({ ...lamp, model, spec_type: type }),
+    response({ instances: [{ model, type, version: 1 }] }), response({ type, services }),
+    response({ code: 0, result })
+  )
+  const { id: sessionId } = await login().result
+  await invoke('get_devices', { sessionId })
+  const view = await invoke('get_readings', { sessionId, target, refreshSpec: false })
+  assert.deepEqual(view.services.map(({ siid, label, properties: [row] }) =>
+    [siid, label, row.hint, row.state.value, row.control]), [
+    [2, 'Left', 'Power', true, undefined],
+    [3, 'Middle', 'Power', undefined, undefined],
+    [4, 'Right', 'Power', false, undefined],
+  ])
+  const change = { target, siid: 2, piid: 1, value: false, ticket: 'forged' }
+  assert.deepEqual(await invoke('set_property', { sessionId, change }), { kind: 'Stale' })
+})
+
 test('only signed inventory and released readable fields can start a private snapshot', async (t) => {
   publicStorage(t)
   const counter = {
@@ -1932,6 +1976,38 @@ async function actionLamp(t, ...steps) {
   return { action, calls, change, invoke, read, run, sessionId, write }
 }
 
+test('an outage during Retry keeps live values but retires verified actions and controls', async (t) => {
+  const { invoke, sessionId, read, run, write, calls } = await actionLamp(
+    t,
+    response(index),
+    new Response(null, { status: 503 }),
+    snapshotReply(51),
+    snapshotReply(52),
+    response(index),
+    response(actionSpec),
+    snapshotReply(53)
+  )
+  const retry = () => invoke('get_readings', { sessionId, target, refreshSpec: true })
+  for (const [load, expected] of [
+    [retry, 51],
+    [read, 52],
+  ]) {
+    const view = await load()
+    assert.equal(view.kind, 'Available')
+    assert.equal(view.verifySpec, true)
+    assert.equal(view.services[0].properties[0].state.value, expected)
+    assert.equal(view.services[0].actions, undefined)
+    assert.doesNotMatch(JSON.stringify(view), /ticket/)
+    assert.deepEqual(await run(), { kind: 'Stale' })
+    assert.deepEqual(await write(), { kind: 'Stale' })
+  }
+  const fresh = await retry()
+  assert.equal(fresh.verifySpec, false)
+  assert.ok(fresh.services[0].actions[0].ticket)
+  assert.ok(fresh.services[0].properties[0].control.ticket)
+  assert.equal(calls.length, 14)
+})
+
 test('release WASM signs one ordered action and excludes overlapping reads, writes and actions', async (t) => {
   publicStorage(t)
   const started = Promise.withResolvers()
@@ -2011,35 +2087,47 @@ for (const end of ['expiry', 'redirect', 'lost', 'device', 'account', 'spec', 'r
   })
 }
 
-test('restored action metadata requires fresh verification and monotonic rollback retires the view', async (t) => {
-  publicStorage(t)
-  let mono = 60_000
-  t.mock.method(performance, 'now', () => mono)
-  const { action } = await actionLamp(t,
-    sign(), direct(), token(), inventory(lamp), snapshotReply(),
-    response(index), response(actionSpec), snapshotReply()
-  )
-  const browser = new Browser()
-  t.after(() => browser.free())
-  await browser.invoke({ command: 'frontend_ready' })
-  const { id: sessionId } = await browser.invoke({ command: 'login', ...credentials, attempt: attempt() })
-  await browser.invoke({ command: 'get_devices', sessionId })
-  const read = refreshSpec => browser.invoke({ command: 'get_readings', sessionId, target, refreshSpec })
-  const run = ticket => browser.invoke({
-    command: 'invoke_action', sessionId,
-    invocation: { target, siid: 2, aiid: 3, ticket, inputs: [{ piid: 3, value: 45 }, { piid: 2, value: 5 }] },
+for (const proxied of [false, true]) {
+  test('restored action metadata needs verification and rollback retires the view, proxied=' + proxied, async (t) => {
+    publicStorage(t)
+    let mono = 60_000
+    t.mock.method(performance, 'now', () => mono)
+    const outage = () => new Response(null,
+      proxied ? { status: 200, headers: { 'x-uproxy-status': '503' } } : { status: 503 }
+    )
+    const { action } = await actionLamp(t,
+      sign(), direct(), token(), inventory(lamp),
+      outage(), snapshotReply(), outage(), snapshotReply(), snapshotReply(),
+      // The registry comes back while the spec is offline, then fails again.
+      response(index), outage(), snapshotReply(), outage(), snapshotReply(),
+      response(index), response(actionSpec), snapshotReply()
+    )
+    const browser = new Browser()
+    t.after(() => browser.free())
+    await browser.invoke({ command: 'frontend_ready' })
+    const { id: sessionId } = await browser.invoke({ command: 'login', ...credentials, attempt: attempt() })
+    await browser.invoke({ command: 'get_devices', sessionId })
+    const read = refreshSpec => dispatch(browser, { command: 'get_readings', sessionId, target, refreshSpec })
+    const run = ticket => dispatch(browser, {
+      command: 'invoke_action', sessionId,
+      invocation: { target, siid: 2, aiid: 3, ticket, inputs: [{ piid: 3, value: 45 }, { piid: 2, value: 5 }] },
+    })
+    for (const manual of [false, true, false, true, true]) {
+      const restored = await read(manual)
+      assert.equal(restored.verifySpec, true)
+      assert.equal(restored.services[0].actions, undefined)
+      assert.equal(restored.services[0].properties[0].state.kind, 'Value')
+      assert.equal(restored.services[0].properties[0].control, undefined)
+    }
+    assert.deepEqual(await run(action.ticket), { kind: 'Stale' })
+    const { ticket } = (await read(true)).services[0].actions[0]
+    assert.notEqual(ticket, action.ticket)
+    mono--
+    assert.deepEqual(await run(ticket), { kind: 'Stale' })
+    mono++
+    assert.deepEqual(await run(ticket), { kind: 'Stale' })
   })
-  const restored = await read(false)
-  assert.equal(restored.verifySpec, true)
-  assert.equal(restored.services[0].actions, undefined)
-  assert.deepEqual(await run(action.ticket), { kind: 'Stale' })
-  const { ticket } = (await read(true)).services[0].actions[0]
-  assert.notEqual(ticket, action.ticket)
-  mono--
-  assert.deepEqual(await run(ticket), { kind: 'Stale' })
-  mono++
-  assert.deepEqual(await run(ticket), { kind: 'Stale' })
-})
+}
 
 // Synthetic signed cloud RPCs. See miio/src/tests/e2e_yeelight.rs for the
 // corresponding HTTP transcripts and the distinction between miIO and LAN.
@@ -2068,6 +2156,37 @@ async function yeelight(t, device, ...steps) {
   return { invoke, sessionId, calls, read, readings, write }
 }
 
+for (const command of ['get_devices', 'get_device', 'call_device']) {
+  test(command + ' changes the revision between a sibling’s readings and LAN query', async (t) => {
+    const sibling = { ...lamp, did: 'd2' }
+    const { browser, login, calls } = await fixture(t,
+      sign(), renewable(), token(), inventory(color5, sibling),
+      response(index), lightReply('on', '64', '4000', '65280'),
+      expired(), renewed(), token('fresh'), inventory(color5, sibling), lightReply('0')
+    )
+    const session = await login().result
+    const sessionId = session.id
+    const target = { did: color5.did, model: color5.model }
+    await browser.invoke({ command: 'get_devices', sessionId })
+    const first = await browser.invoke({ command: 'get_readings', sessionId, target, refreshSpec: false })
+    const other = await browser.invoke({
+      command, sessionId,
+      ...(command !== 'get_devices' ? { did: sibling.did } : {}),
+      ...(command === 'call_device' ? { method: 'test' } : {}),
+    })
+    const lan = await browser.invoke({ command: 'read_lan_control', sessionId, target })
+    assert.deepEqual(first.session, session)
+    assert.ok(first.result.Ok.lights[0].control.ticket)
+    assert.deepEqual(other.session, { ...session, revision: 1 })
+    assert.deepEqual(lan.session, other.session)
+    assert.ok(lan.result.Ok.ticket)
+    if (command === 'call_device') {
+      assert.deepEqual(other.result, { Err: { kind: 'CommandInterrupted' } })
+      assert.equal(calls.filter(c => c.url.endsWith('/rpc/d2')).length, 1)
+    } else assert.equal(other.result.Ok.length, command === 'get_devices' ? 2 : 1)
+  })
+}
+
 test('mixed snapshots rotate MIoT tickets only on a settled match and retire legacy RGB', async (t) => {
   const type = 'urn:miot-spec-v2:device:light:0000A001:yeelink-color5:1'
   const brightness = { ...spec.services[0].properties[0], iid: 2,
@@ -2078,7 +2197,12 @@ test('mixed snapshots rotate MIoT tickets only on a settled match and retire leg
   const { invoke, sessionId, readings, write, calls } = await yeelight(t, color5,
     response({ instances: [{ model: color5.model, type, version: 1 }] }),
     response({ type, services: [service] }), row(45), lightReply('on', '4000', '65280'),
-    row(), row(55), row(undefined, 1), row(65)
+    row(),
+    row(55),
+    row(undefined, 1),
+    row(65),
+    new Response(null, { status: 503 }),
+    row(67)
   )
   const target = { did: color5.did, model: color5.model }
   const apply = (ticket, value) => invoke('set_property', {
@@ -2096,6 +2220,12 @@ test('mixed snapshots rotate MIoT tickets only on a settled match and retire leg
   assert.equal(pending.check.kind, 'Matched')
   assert.equal(pending.check.ticket, undefined)
   assert.deepEqual(await apply(check.ticket, 75), { kind: 'Stale' })
+  const fallback = await invoke('get_readings', { sessionId, target, refreshSpec: true })
+  assert.equal(fallback.verifySpec, true)
+  assert.equal(fallback.services[0].properties[0].state.value, 67)
+  assert.equal(fallback.lights, undefined)
+  assert.doesNotMatch(JSON.stringify(fallback), /ticket/)
+  assert.deepEqual(await write(rgb, 1, 'Rgb'), { kind: 'Stale' })
   assert.deepEqual(rpcData(calls), [{ method: 'get_prop', params: ['power', 'ct', 'rgb'] }])
 })
 
@@ -2116,6 +2246,55 @@ test('classic Wi-Fi LAN reads grant only the exact device and never add lighting
   const get = { method: 'get_prop', params: ['lan_ctrl'] }
   assert.deepEqual(rpcData(calls), [
     get, get, get, { method: 'set_ps', params: ['cfg_lan_ctrl', '0'] }, get,
+  ])
+})
+
+test('group identity from inventory blocks direct commands and strips private data', async (t) => {
+  const extra = { member_list: { status: '1', member_ship: { 'private-member': '1' } } }
+  const group = { ...color5, model: 'mijia.light.group3', did: 'group.42', extra }
+  const disguised = { ...color5, did: 12345, pid: 17, extra, lanControl: true }
+  const instance = { ...index.instances[0], model: color5.model }
+  const memberList = { iid: 4, type: 'urn:dummy-spec:property:members:00000004',
+    format: 'string', access: ['read'] }
+  const service = spec.services[0]
+  const { calls, invoke, login } = await fixture(
+    t, sign(), direct(), token(), inventory(group, disguised),
+    response({ instances: [instance] }),
+    response({ ...spec, services: [{ ...service, properties: [...service.properties, memberList] }] }),
+    response({ code: 0, result: [
+      { ...reading, did: '12345' },
+      { ...reading, did: '12345', piid: 4, value: 'private-member' },
+    ] })
+  )
+  const { id: sessionId } = await login().result
+  const cards = await invoke('get_devices', { sessionId })
+  assert.deepEqual(cards.map(d => [d.did, d.pid]), [['group.42', '0'], ['12345', '17']])
+  assert.doesNotMatch(JSON.stringify(cards), /dummy-token|private-member|member_list|lanControl/)
+  for (const { did, model } of cards) {
+    const target = { did, model }
+    const args = { sessionId, target }
+    const change = { target, ticket: 'forged', value: false }
+    const stale = { kind: 'Stale' }
+    await rejects(invoke('call_device', { sessionId, did, method: 'set_power', pid: '0' }), 'RequestFailed')
+    assert.deepEqual(await invoke('read_lan_control', args), stale)
+    for (const field of ['Lan', 'Power']) {
+      assert.deepEqual(await invoke('set_light', { sessionId, change: { ...change, field } }), stale)
+    }
+    assert.deepEqual(await invoke('set_property', {
+      sessionId, change: { ...change, siid: 2, piid: 3, value: 50 },
+    }), stale)
+    assert.deepEqual(await invoke('invoke_action', {
+      sessionId, invocation: { target, ticket: 'forged', siid: 2, aiid: 1, inputs: [] },
+    }), stale)
+  }
+  assert.equal(calls.length, 4)
+  const target = { did: '12345', model: color5.model }
+  assert.equal((await invoke('get_spec', { sessionId, model: target.model })).urn, specType)
+  const view = await invoke('get_readings', { sessionId, target, refreshSpec: false })
+  assert.equal(view.services[0].properties[0].state.value, 75)
+  assert.doesNotMatch(JSON.stringify(view), /ticket|private-member|lights|actions|control/)
+  assert.deepEqual(JSON.parse(calls.at(-1).fields.get('data')).params, [
+    { did: '12345', siid: 2, piid: 3 },
   ])
 })
 

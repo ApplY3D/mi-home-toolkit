@@ -105,6 +105,7 @@ pub struct Device {
     admin_flag: Number,
     bssid: String,
     desc: String,
+    #[serde(deserialize_with = "inventory_id")]
     did: String,
     extra: Value,
     family_id: Number,
@@ -134,6 +135,7 @@ pub struct Device {
     pd_id: Number,
     #[serde(rename = "permitLevel")]
     permit_level: Number,
+    #[serde(deserialize_with = "inventory_id")]
     pid: String,
     reset_flag: Number,
     rssi: Number,
@@ -143,6 +145,15 @@ pub struct Device {
     ssid: String,
     token: String,
     uid: Number,
+}
+
+// Keep identifiers as exact strings across both IPC boundaries.
+fn inventory_id<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    match Value::deserialize(deserializer)? {
+        Value::String(id) => Ok(id),
+        Value::Number(id) if id.is_u64() => Ok(id.to_string()),
+        _ => Err(serde::de::Error::custom("Invalid inventory identifier")),
+    }
 }
 
 // Older inventories may omit spec_type or use a non-string placeholder.
@@ -157,6 +168,10 @@ fn spec_hint<'de, D: serde::Deserializer<'de>>(
 }
 
 impl Device {
+    fn is_group(&self) -> bool {
+        self.did.starts_with("group.") || self.pid == "17"
+    }
+
     pub fn matches_id(&self, did: &str) -> bool {
         self.did == did
     }
@@ -228,7 +243,12 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
         let mut devices: DeviceListResponse =
             serde_json::from_value(result).map_err(|_| anyhow!("Invalid device list response"))?;
         for device in &mut devices.list {
-            device.lan_control = miot::supports_lan(&device.model, &device.did);
+            if device.is_group() {
+                device.token.clear();
+                device.extra = json!({});
+            } else {
+                device.lan_control = miot::supports_lan(&device.model, &device.did);
+            }
         }
         inventory.apply(country, device_ids, &devices.list);
         Ok(devices.list)

@@ -1,4 +1,4 @@
-//! One explicitly requested snapshot. Keep inventory authority on the signed
+//! One device snapshot. Keep inventory authority on the signed
 //! client, separate from both the public catalog and the caller's view.
 mod actions;
 mod controls;
@@ -37,6 +37,7 @@ struct Member {
     model: String,
     spec_type: Option<String>,
     online: bool,
+    group: bool,
     controls: Option<Box<Snapshot>>,
     lan: Option<Box<Snapshot>>,
 }
@@ -53,7 +54,9 @@ struct List {
     country: String,
     pending: BTreeSet<u64>,
     absent: HashMap<String, u64>,
-    members: HashMap<String, (u64, Member)>,
+    // A conflicting row involving a group blocks raw RPCs for that DID
+    // without trusting either row as an identity for property reads.
+    members: HashMap<String, (u64, Option<Member>)>,
 }
 
 pub(crate) struct Inventory {
@@ -114,11 +117,15 @@ impl PendingInventory<'_> {
         let mut updates = HashMap::new();
         for d in devices {
             if valid_did(&d.did) && ids.is_none_or(|ids| ids.contains(&d.did.as_str())) {
-                // A duplicate is as untrustworthy as a missing device.
+                // Reject duplicate identities but retain any group restriction.
+                let group = d.is_group();
                 updates
                     .entry(d.did.as_str())
-                    .and_modify(|v| *v = None)
-                    .or_insert(Some(d));
+                    .and_modify(|(row, blocked)| {
+                        *row = None;
+                        *blocked |= group;
+                    })
+                    .or_insert((Some(d), group));
             }
         }
         if let Some(ids) = ids {
@@ -131,7 +138,7 @@ impl PendingInventory<'_> {
             list.pending.retain(|n| *n >= order);
             list.members.retain(|_, (stamp, _)| *stamp > order);
         }
-        for (did, device) in updates {
+        for (did, (device, group)) in updates {
             if list
                 .members
                 .get(did)
@@ -140,15 +147,16 @@ impl PendingInventory<'_> {
             {
                 continue;
             }
-            if let Some(d) = device {
+            if device.is_some() || group {
                 list.absent.remove(did);
-                let member = Member {
+                let member = device.map(|d| Member {
                     model: d.model.clone(),
                     spec_type: d.spec_type.clone(),
                     online: d.is_online,
+                    group,
                     controls: None,
                     lan: None,
-                };
+                });
                 list.members.insert(did.to_owned(), (order, member));
             } else {
                 list.members.remove(did);
@@ -179,10 +187,18 @@ impl Inventory {
     }
 
     fn member(&self, country: &str, target: &ReadTarget) -> Option<(u64, bool)> {
+        // All command paths, including the separate LAN exchange, require
+        // a physical device. Only signed property reads may target groups.
+        let (order, online, group) = self.reading_member(country, target)?;
+        (!group).then_some((order, online))
+    }
+
+    fn reading_member(&self, country: &str, target: &ReadTarget) -> Option<(u64, bool, bool)> {
         let list = self.list.lock().unwrap();
         let (order, row) = list.members.get(&target.did)?;
+        let row = row.as_ref()?;
         (list.country == country && row.model == target.model && row.spec_type == target.spec_type)
-            .then_some((*order, row.online))
+            .then_some((*order, row.online, row.group))
     }
 }
 
@@ -217,6 +233,8 @@ pub struct ReadingService {
 
 #[derive(Serialize)]
 pub struct Reading {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<&'static str>,
     pub piid: u32,
     pub label: String,
     pub format: String,
@@ -240,18 +258,38 @@ pub enum ReadingState {
 }
 
 impl Selection {
+    fn verified(&self) -> bool {
+        !self.stale && self.index.verified && self.record.verified
+    }
+
     fn eligible<S: Store>(&self, catalog: &Catalog<S>, target: &ReadTarget) -> bool {
+        self.verified() && self.current(catalog, target)
+    }
+
+    // A fresh mapping can still support signed reads during a catalog outage.
+    // It can never issue controls or validate a mutation.
+    fn readable<S: Store>(&self, catalog: &Catalog<S>, target: &ReadTarget) -> bool {
+        use super::Failure::Outage;
+        if !self.stale {
+            return self.current(catalog, target);
+        }
+        matches!(
+            (catalog.index.failure(), self.entry.record.failure()),
+            (Some(Outage), None | Some(Outage)) | (None, Some(Outage))
+        ) && self.current(catalog, target)
+    }
+
+    fn current<S: Store>(&self, catalog: &Catalog<S>, target: &ReadTarget) -> bool {
         let now = catalog.now();
         let selected = &self.record;
-        !self.stale
-            && !selected.retry
+        !selected.retry
             && selected.fresh(now, SPEC_TTL)
             && self
                 .entry
                 .record
-                .ready()
+                .ready_for(self.stale)
                 .is_some_and(|p| Arc::ptr_eq(&p, selected))
-            && catalog.index.ready().is_some_and(|index| {
+            && catalog.index.ready_for(self.stale).is_some_and(|index| {
                 Arc::ptr_eq(&self.index, &index)
                     && !index.retry
                     && index.fresh(now, INDEX_TTL)
@@ -285,9 +323,9 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
         refresh_spec: bool,
         current: impl Fn() -> bool,
     ) -> anyhow::Result<Readings> {
-        let (order, online) = self
+        let identity @ (order, online, group) = self
             .inventory
-            .member(country, target)
+            .reading_member(country, target)
             .ok_or_else(|| anyhow::anyhow!("Device unavailable"))?;
         if !online {
             return Ok(Readings::Offline);
@@ -301,7 +339,7 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
         // A new attempt supersedes the previous view even if it fails.
         self.inventory.update(target, order, |m| m.controls = None);
         let device_current =
-            || current() && self.inventory.member(country, target) == Some((order, online));
+            || current() && self.inventory.reading_member(country, target) == Some(identity);
         if !device_current() {
             return Ok(Readings::Stale);
         }
@@ -310,7 +348,11 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
                 &self.transport,
                 &target.model,
                 target.spec_type.as_deref(),
-                refresh_spec,
+                if refresh_spec {
+                    super::Lookup::RetryControls
+                } else {
+                    super::Lookup::Controls
+                },
             )
             .await;
         if !device_current() {
@@ -324,13 +366,17 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
             device_current()
                 && selection
                     .as_ref()
-                    .is_none_or(|s| s.eligible(catalog, target))
+                    .is_none_or(|s| s.readable(catalog, target))
         };
         if !valid() {
             return Ok(Readings::Stale);
         }
         let spec = selection.as_ref().map(|s| &s.record.data.spec);
-        let fields = yeelight::lights(target, spec);
+        let fields = if group {
+            Vec::new()
+        } else {
+            yeelight::lights(target, spec)
+        };
         // A missing pin or failed lookup cannot authorize another protocol.
         if spec.is_none() && (target.spec_type.is_some() || fields.is_empty()) {
             return Ok(Readings::NoSpec);
@@ -347,6 +393,12 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
                 continue;
             }
             for property in &service.properties {
+                // Avoid arbitrary member data, including JSON in string properties.
+                if group
+                    && (property.format == "string" || display_hint(service, property).is_none())
+                {
+                    continue;
+                }
                 if readable(property) {
                     plan.push((service, property));
                 }
@@ -382,9 +434,7 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
             };
             append_batch(&mut services, &target.did, batch, rows);
         }
-        let verify_spec = selection
-            .as_ref()
-            .is_some_and(|s| !s.index.verified || !s.record.verified);
+        let verify_spec = selection.as_ref().is_some_and(|s| !s.verified());
         if !valid() {
             return Ok(Readings::Stale);
         }
@@ -394,11 +444,14 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
             .iter()
             .flat_map(|s| &s.properties)
             .any(|row| matches!(row.state, ReadingState::Offline));
-        if services.is_empty() && !spec.is_some_and(actions::supported) && fields.is_empty() {
+        if services.is_empty()
+            && fields.is_empty()
+            && (group || !spec.is_some_and(actions::supported))
+        {
             return Ok(Readings::Unsupported);
         }
         let mut lights = Vec::new();
-        if !verify_spec && !offline && !batch_failed {
+        if !group && !verify_spec && !offline && !batch_failed {
             let Some(now) = catalog.wall_time() else {
                 return Ok(Readings::Stale);
             };
@@ -565,6 +618,7 @@ fn append_batch(
         }
         let row = matches.remove(&(s.iid, p.iid)).flatten();
         services.last_mut().unwrap().properties.push(Reading {
+            hint: display_hint(s, p),
             piid: p.iid,
             label: p.label.clone(),
             format: p.format.clone(),
@@ -573,6 +627,56 @@ fn append_batch(
             state: row.map_or(ReadingState::Unavailable, |v| decode(p, v)),
         });
     }
+}
+
+// Display hints only. Private lookalikes, indicator switches and arbitrary
+// descriptions must not become the primary state. Grants still come solely
+// from policy::domain and the reported value.
+fn display_hint(s: &super::Service, p: &Property) -> Option<&'static str> {
+    fn key(urn: &str) -> Option<(&str, &str)> {
+        let mut parts = urn.strip_prefix("urn:miot-spec-v2:")?.split(':').skip(1);
+        Some((parts.next()?, parts.next()?))
+    }
+    let light = ("light", "00007802");
+    let fan = ("fan", "00007808");
+    Some(match (key(&s.urn)?, key(&p.urn)?) {
+        (kind, ("on", "00000006")) if (kind == light || kind == fan) && p.format == "bool" => {
+            "Power"
+        }
+        // Each gang has its own service and may reuse the same property ID.
+        // A switch reports power without becoming a writable light or fan.
+        (("switch", "0000780C"), on @ ("on", "00000006"))
+            if p.format == "bool"
+                && matches!(p.unit.as_deref(), None | Some("none"))
+                && p.range.is_none()
+                && p.values.is_empty()
+                && policy::distinct_property(s, p, on).is_some() =>
+        {
+            "Power"
+        }
+        (kind, ("mode", "00000008")) if kind == light || kind == fan => "Mode",
+        (kind, ("brightness", "0000000D")) if kind == light => {
+            if p.range.as_ref()?.get(1)?.as_u64()? > 100 {
+                return None;
+            }
+            "Brightness"
+        }
+        (kind, ("color-temperature", "0000000F")) if kind == light => "Temperature",
+        (kind, ("color", "0000000E")) if kind == light && p.unit.as_deref() == Some("rgb") => "Rgb",
+        (kind, ("fan-level", "00000016")) if kind == fan => "Speed",
+        (
+            ("temperature-humidity-sensor", "00007814") | ("environment", "0000780A"),
+            ("temperature", "00000020"),
+        ) => "AirTemperature",
+        (
+            ("temperature-humidity-sensor", "00007814") | ("environment", "0000780A"),
+            ("relative-humidity", "0000000C"),
+        ) => "Humidity",
+        (("battery", "00007805"), ("battery-level", "00000014")) => "Battery",
+        (("vacuum", "00007810"), ("status", "00000007")) => "Status",
+        (("speaker", "0000781C"), ("volume", "00000013")) => "Volume",
+        _ => return None,
+    })
 }
 
 fn readable(p: &Property) -> bool {

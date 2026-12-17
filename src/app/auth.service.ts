@@ -367,7 +367,7 @@ export class AuthService {
     // record's key and storage warning can change.
     this.session.set(current)
     if (current.warning) this.notice.set(saveWarning)
-    await this.refreshAccounts()
+    if (active.account || current.account) await this.refreshAccounts()
   }
 
   expire(sessionId: number, error: CommandError) {

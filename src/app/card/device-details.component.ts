@@ -1,120 +1,81 @@
-import { Component, inject, input, resource, signal } from '@angular/core'
+import { Component, computed, inject, input, output, resource, signal } from '@angular/core'
+import { ChevronComponent, IconComponent } from '../icon/icon.component'
 import { MiService } from '../mi.service'
-import type { Device } from '../types'
+import { platform } from '../platform/platform'
+import { specUrl } from '../platform/spec-url'
+import type { DeviceControls } from './device-controls'
+import { format } from './device-view'
+import { LanControlComponent } from './lan-control.component'
+
+const flags = ['read', 'write', 'notify']
+export function accessKey(access: string[] | undefined) {
+  if (!Array.isArray(access) || access.some((flag) => !flags.includes(flag)))
+    return { letters: '???', name: 'Unknown access' }
+  const present = flags.filter((flag) => access.includes(flag))
+  return {
+    letters: flags.map((flag) => (access.includes(flag) ? flag[0].toUpperCase() : '·')).join(''),
+    name: present.join(', ') || 'No access listed',
+  }
+}
 
 @Component({
   selector: 'app-device-details',
-  template: `
-    <dl class="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-sm wrap-anywhere">
-      <dt>ID</dt><dd>{{ device().did }}</dd>
-      <dt>IP</dt><dd>{{ device().localip }}</dd>
-      <dt>MAC</dt><dd>{{ device().mac }}</dd>
-      <dt>Model</dt><dd>{{ device().model }}</dd>
-      <dt>Token</dt>
-      <dd>
-        @if (device().token) {
-          @if (showToken()) {
-            <code>{{ device().token }}</code>
-          }
-          <button
-            type="button"
-            class="btn btn-xs btn-outline"
-            [attr.aria-expanded]="showToken()"
-            (click)="showToken.set(!showToken())"
-          >
-            {{ showToken() ? 'Hide token' : 'Reveal token' }}
-          </button>
-        } @else {
-          Unavailable
-        }
-      </dd>
-    </dl>
-
-    <button
-      type="button"
-      class="btn btn-sm btn-ghost mt-3"
-      [attr.aria-expanded]="inspect()"
-      (click)="inspect.set(!inspect())"
-    >
-      {{ inspect() ? 'Hide' : 'View' }} MIoT capabilities
-    </button>
-    @if (inspect()) {
-      <section class="mt-2 text-sm wrap-anywhere" aria-label="MIoT capabilities">
-        @if (spec.isLoading()) {
-          <p role="status">Loading published specification…</p>
-        } @else if (spec.error()) {
-          <p role="alert">Specification unavailable.</p>
-          <button type="button" class="btn btn-sm mt-1" (click)="spec.reload()">Retry</button>
-        } @else if (spec.value(); as data) {
-          @if (data.stale) {
-            <p class="alert alert-warning mb-2" role="status">
-              Refresh failed. This read-only cached specification may be outdated. Write access is hidden.
-            </p>
-          }
-          <p class="mb-1">Published metadata only. Device support and current values are unverified.</p>
-          <p class="font-medium">{{ data.label }}</p>
-          <code class="text-xs">{{ data.urn }}</code>
-          @for (service of data.services; track service.iid) {
-            <details class="collapse collapse-arrow bg-base-200 mt-2">
-              <summary class="collapse-title font-medium">
-                {{ service.label }} · SIID {{ service.iid }}
-              </summary>
-              <ul class="collapse-content space-y-3">
-                @if (!service.properties.length && !service.actions.length) {
-                  <li>No properties or actions listed.</li>
-                }
-                @for (property of service.properties; track property.iid) {
-                  <li>
-                    <strong>{{ property.label }}</strong> · PIID {{ property.iid }}
-                    <div>
-                      Published access · {{ property.access.join(' / ') || 'Unspecified' }}
-                      · {{ property.format || 'Unknown format' }}
-                      @if (property.unit && property.unit !== 'none') {
-                        · {{ property.unit }}
-                      }
-                    </div>
-                    @if (property.range; as range) {
-                      <div>{{ range[0] }} to {{ range[1] }}, step {{ range[2] }}</div>
-                    }
-                    @for (choice of property.values; track $index) {
-                      <div>{{ choice.value }} {{ choice.label }}</div>
-                    }
-                  </li>
-                }
-                @for (action of service.actions; track action.iid) {
-                  <li>
-                    <strong>{{ action.label }}</strong> · AIID {{ action.iid }}
-                    <div>Input PIIDs · {{ references(action.inputs) }}</div>
-                    <div>Output PIIDs · {{ references(action.outputs) }}</div>
-                  </li>
-                }
-              </ul>
-            </details>
-          }
-        } @else {
-          <p role="status">No published MIoT specification matches this model.</p>
-        }
-        @if (!spec.isLoading() && !spec.error()) {
-          <button type="button" class="btn btn-sm btn-outline mt-2" (click)="spec.reload()">
-            Refresh specification
-          </button>
-        }
-      </section>
-    }
-  `,
+  host: { class: 'contents' },
+  imports: [ChevronComponent, IconComponent, LanControlComponent],
+  templateUrl: './device-details.component.html',
 })
 export class DeviceDetailsComponent {
-  device = input.required<Device>()
+  card = input.required<DeviceControls>()
+  raw = output()
+  device = computed(() => this.card().device)
+  url = computed(() => specUrl(this.device().model))
+  openSpec = platform.openSpec
+  specLink = signal<'idle' | 'opening' | 'failed'>('idle')
+  report = computed(() => {
+    const view = this.card().view()
+    return {
+      services: view?.snapshot.services.filter((service) => service.properties.length) ?? [],
+      lights:
+        view?.sections
+          .map(({ id, name, fields }) => ({
+            id,
+            name,
+            fields: fields.filter((field) => field.service === undefined),
+          }))
+          .filter((section) => section.fields.length) ?? [],
+    }
+  })
+  format = format
+  accessKey = accessKey
   showToken = signal(false)
+  copyStatus = signal('')
   inspect = signal(false)
   mi = inject(MiService)
   spec = resource({
-    params: () => this.inspect() ? this.device() : undefined,
-    // Both Refresh and Retry explicitly reload. Opening this disclosure
-    // starts from idle, so it can use the ordinary cache policy again.
+    params: () => (this.inspect() ? this.device() : undefined),
     loader: ({ params, previous }) =>
       this.mi.getSpec(params, previous.status === 'resolved' || previous.status === 'error'),
   })
+
+  async showSpec(event: MouseEvent) {
+    if (!this.openSpec || this.specLink() === 'opening' || event.detail > 1) return
+    this.specLink.set('opening')
+    try {
+      await this.openSpec(this.device().model)
+      this.specLink.set('idle')
+    } catch {
+      this.specLink.set('failed')
+    }
+  }
+
+  async copyIp() {
+    try {
+      await navigator.clipboard.writeText(this.device().localip)
+      this.copyStatus.set('Copied')
+    } catch {
+      this.copyStatus.set('Select the address to copy it.')
+    }
+  }
 
   references(ids: number[] | null) {
     return ids === null ? 'Unspecified' : ids.join(', ') || 'None'

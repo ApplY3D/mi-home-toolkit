@@ -157,6 +157,11 @@ async fn concurrent_reads_and_an_interrupted_write_share_one_renewal_even_on_lat
         assert!(app.requests.try_recv().is_err());
         let current = app.state.session_info(id).await.unwrap();
         assert_eq!(current.country, "de");
+        // Saved-key cleanup advances the revision again.
+        assert_eq!(
+            current.revision,
+            session.revision + if remember { 2 } else { 1 }
+        );
         if remember {
             let account = current.account.unwrap();
             assert_ne!(Some(account), session.account);
@@ -875,6 +880,59 @@ async fn native_playback_cancellation_region_and_renewal_never_repeat_an_action(
         ));
         assert!(app.requests.try_recv().is_err());
     }
+}
+
+#[tokio::test]
+async fn memory_only_rpc_renewal_changes_revision_between_readings_and_lan() {
+    let mut app = TestApp::new().await;
+    let session = app.renewable(false).await;
+    let id = session.id;
+    let devices = DEVICES.replace("dummy.light.demo", "yeelink.light.color5");
+    let list = app.list(id);
+    app.respond(response(&devices)).await;
+    bounded(list).await.unwrap().unwrap();
+
+    let target = || ReadTarget {
+        did: "d1".into(),
+        model: "yeelink.light.color5".into(),
+        spec_type: None,
+    };
+    let state = app.state.clone();
+    let read = tokio::spawn(async move { state.get_readings(id, &target(), false).await });
+    app.respond(response(r#"{"instances":[{"model":"dummy.light.demo","type":"urn:miot-spec-v2:device:light:0000A001:dummy-demo:1","version":1}]}"#)).await;
+    app.respond(response(
+        r#"{"code":0,"result":["on","64","4000","65280"]}"#,
+    ))
+    .await;
+    assert!(matches!(
+        bounded(read).await.unwrap(),
+        Ok(Readings::Available { .. })
+    ));
+    assert_eq!(app.state.session_info(id).await.unwrap(), session);
+
+    let state = app.state.clone();
+    let manual = tokio::spawn(async move { state.call_device(id, "d2", "test", None).await });
+    app.respond(response(EXPIRED)).await;
+    assert!(app
+        .verify_renewal("de")
+        .await
+        .send(response(&devices))
+        .is_ok());
+    assert_eq!(bounded(manual).await.unwrap(), Err(CommandInterrupted));
+    let renewed = app.state.session_info(id).await.unwrap();
+    assert_eq!(renewed.revision, session.revision + 1);
+
+    let state = app.state.clone();
+    let lan = tokio::spawn(async move { state.read_lan_control(id, &target()).await });
+    let (request, reply) = app.next().await;
+    assert!(request.url.ends_with("/rpc/d1"));
+    assert!(reply.send(response(r#"{"code":0,"result":["0"]}"#)).is_ok());
+    assert!(matches!(
+        bounded(lan).await.unwrap(),
+        Ok(miio::miot::LanControl::Available { enabled: false, .. })
+    ));
+    assert_eq!(app.state.session_info(id).await.unwrap(), renewed);
+    assert!(app.requests.try_recv().is_err());
 }
 
 #[tokio::test]

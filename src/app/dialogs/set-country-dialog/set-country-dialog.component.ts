@@ -1,30 +1,31 @@
-import { ChangeDetectionStrategy, Component, inject, model } from '@angular/core'
-import { injectMutation } from '@tanstack/angular-query-experimental'
+import { ChangeDetectionStrategy, Component, computed, inject, model, signal } from '@angular/core'
 import { AuthService } from '../../auth.service'
 import { DialogDirective } from '../dialog.directive'
 import { MiService } from '../../mi.service'
 
 @Component({
   selector: 'app-set-country-dialog',
-  template: ` <dialog class="modal" app-dialog [visible]="visible()" (onClose)="close()">
-    <form
-      class="modal-box"
-      (submit)="$event.preventDefault(); setCountry(select.value)"
+  template: `
+    <dialog
+      #dialog
+      class="modal not-open:hidden"
+      aria-labelledby="country-title"
+      app-dialog
+      [visible]="visible()"
+      (onClose)="close(select)"
+      (close)="!dialog.open && reset(select)"
     >
-      <button
-        type="button"
-        (click)="close()"
-        [disabled]="countryMutation.isPending()"
-        class="btn btn-sm btn-circle btn-ghost absolute right-2 top-2"
+      <form
+        class="modal-box min-w-0 max-w-sm p-4 sm:p-6"
+        (submit)="$event.preventDefault(); setCountry(select.value)"
       >
-        ✕
-      </button>
-
-      <h3 class="font-bold text-lg mb-4">Server Location</h3>
-
-      <div class="flex justify-around">
-        <select #select [disabled]="countryMutation.isPending()" class="select">
-          <option disabled>Server Location</option>
+        <h3 id="country-title" class="mb-4 text-lg font-semibold">Server location</h3>
+        <select
+          #select
+          class="select w-full disabled:text-base-content/60"
+          aria-labelledby="country-title"
+          [disabled]="saving()"
+        >
           @for (country of countries(); track country[0]) {
             <option [value]="country[0]" [selected]="country[0] === authService.session()?.country">
               {{ country[1] }}
@@ -32,21 +33,32 @@ import { MiService } from '../../mi.service'
           }
           <option disabled>If not listed, try matching from above</option>
         </select>
-
-        <button
-          class="btn"
-          type="submit"
-          [disabled]="countryMutation.isPending()"
-        >
-          Submit
-        </button>
-      </div>
-      @if (countryMutation.isError()) {
-        <p role="alert" class="text-error">Could not change server location.</p>
-      }
-    </form>
-  </dialog>`,
-  styles: [``],
+        @if (status() === 'error') {
+          <p role="alert" class="mt-2 text-sm">Could not change server location.</p>
+        }
+        @if (status() === 'detached') {
+          <p role="status" class="mt-2 text-sm">A server change is still pending.</p>
+        }
+        <div class="modal-action flex-wrap">
+          <button
+            type="button"
+            (click)="close(select)"
+            [disabled]="status() === 'pending'"
+            class="btn btn-ghost disabled:text-base-content/60"
+          >
+            Cancel
+          </button>
+          <button
+            class="btn btn-primary h-auto min-h-10 max-w-full whitespace-normal disabled:text-base-content/60"
+            type="submit"
+            [disabled]="saving()"
+          >
+            Change server
+          </button>
+        </div>
+      </form>
+    </dialog>
+  `,
   changeDetection: ChangeDetectionStrategy.Eager,
   imports: [DialogDirective],
 })
@@ -57,21 +69,30 @@ export class SetCountryDialogComponent {
   miService = inject(MiService)
   countries = this.authService.countries
 
-  countryMutation = injectMutation(() => ({
-    retry: false,
-    networkMode: 'always',
-    mutationFn: (country: string) => this.authService.setCountry(this.miService.sessionId, country),
-    onSuccess: () => this.visible.set(false),
-  }))
+  status = signal<'idle' | 'pending' | 'detached' | 'error'>('idle')
+  saving = computed(() => this.status() === 'pending' || this.status() === 'detached')
 
-  close() {
-    if (this.countryMutation.isPending()) return
-    this.countryMutation.reset()
+  close(select: HTMLSelectElement) {
+    if (this.status() !== 'pending') this.reset(select)
+  }
+
+  reset(select: HTMLSelectElement) {
+    if (!this.visible()) return
+    select.value = this.authService.session()?.country ?? ''
+    // A forced native close discards the draft while the server change can still finish.
+    this.status.set(this.saving() ? 'detached' : 'idle')
     this.visible.set(false)
   }
 
-  setCountry(country: string) {
-    if (!country || this.countryMutation.isPending()) return
-    this.countryMutation.mutate(country)
+  async setCountry(country: string) {
+    if (!country || !this.visible() || this.saving()) return
+    this.status.set('pending')
+    try {
+      await this.authService.setCountry(this.miService.sessionId, country)
+      if (this.status() === 'pending') this.visible.set(false)
+      this.status.set('idle')
+    } catch {
+      this.status.set(this.status() === 'pending' ? 'error' : 'idle')
+    }
   }
 }

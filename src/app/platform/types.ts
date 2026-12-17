@@ -16,6 +16,7 @@ export type Answer =
 
 export interface Platform {
   supportsSavedAccounts: boolean
+  openSpec?(model: string): Promise<void>
   dispatch<T, Event = Prompt>(
     name: string,
     args?: Record<string, unknown>,

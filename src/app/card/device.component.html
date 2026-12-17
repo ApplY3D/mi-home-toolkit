@@ -1,0 +1,195 @@
+@if (controls(); as card) {
+  @let device = card.device;
+  @let view = card.view();
+  @let power = view?.power;
+  @let offline = !device.isOnline || card.readings()?.kind === 'Offline';
+  @let summary =
+    card.group
+      ? view?.summary || 'State unavailable'
+      : offline
+        ? 'Offline'
+        : view?.summary || 'Online';
+  <article class="device-card" [attr.aria-label]="device.name">
+    <div class="flex items-center gap-1">
+      <h2 class="min-w-0 grow">
+        <button #opener type="button" class="device-opener" aria-haspopup="dialog" (click)="open()">
+          <span class="sr-only">Details for </span>
+          <app-device-thumbnail [powered]="view?.lit" [device]="device" />
+          <span class="min-w-0">
+            <span class="device-name">
+              {{ device.name }} <app-chevron class="shrink-0 -rotate-90" />
+            </span>
+            <span class="secondary">{{ summary }}</span>
+          </span>
+        </button>
+      </h2>
+      @if (card.group) {
+        <span class="shrink-0 rounded-md border border-base-content/20 px-[6px] text-xs"
+          >Group</span
+        >
+      }
+      <button
+        #refreshCard
+        class="icon-button"
+        type="button"
+        aria-label="Refresh device"
+        [attr.aria-disabled]="card.busy()"
+        [attr.aria-busy]="card.busy()"
+        (click)="refreshDevice()"
+      >
+        @if (card.busy()) {
+          <span class="loading loading-spinner size-[18px]"></span>
+        } @else {
+          <app-icon class="size-[18px]" icon="refresh" />
+        }
+      </button>
+      @if (power) {
+        <app-property-control
+          class="shrink-0"
+          [field]="power"
+          [label]="
+            (power.channel ? 'Power · ' + power.channel + ' light' : 'Power') + ' · ' + device.name
+          "
+          [powerStyle]="true"
+          [card]="card"
+          (apply)="card.write(power.row, $event)"
+        />
+      }
+    </div>
+    @if (refreshFailed()) {
+      <p role="alert">Device request failed. Refresh to check its status.</p>
+    }
+    <app-device-readings [controls]="card" />
+  </article>
+  <dialog
+    #dialog
+    app-dialog
+    [visible]="panel()"
+    (onClose)="dismiss($event)"
+    (keydown)="escapeSubview($event)"
+    (close)="!dialog.open && panel() && close()"
+    class="modal not-open:hidden"
+    [attr.aria-label]="device.name"
+  >
+    @if (panel()) {
+      <div class="modal-box device-sheet">
+        @if (editing()) {
+          <app-shortcut-order
+            [card]="card"
+            (cancelled)="back()"
+            (saved)="order.set($event); close()"
+          />
+        } @else {
+          @if (details()) {
+            <div class="sheet-bar">
+              <button class="btn btn-ghost" type="button" (click)="back()">
+                <app-chevron class="rotate-90" /> Back
+              </button>
+              <h2 tabindex="-1" #title>
+                Device info<small>{{ device.name }}</small>
+              </h2>
+              <button type="button" class="icon-button" aria-label="Close" (click)="close()">
+                <span aria-hidden="true">✕</span><span class="sr-only">Close</span>
+              </button>
+            </div>
+          } @else {
+            <div class="flex items-center gap-2.5">
+              <app-device-thumbnail [device]="device" [powered]="view?.lit" />
+              <h2 #title tabindex="-1" class="min-w-0 grow">
+                {{ device.name }}<small>{{ summary }}</small>
+              </h2>
+              @if (power && view?.sections?.length === 1) {
+                <app-property-control
+                  class="shrink-0"
+                  [field]="power"
+                  [label]="'Power · ' + device.name"
+                  [powerStyle]="true"
+                  [card]="card"
+                  (apply)="card.write(power.row, $event)"
+                />
+              }
+              <button type="button" class="icon-button" aria-label="Close" (click)="close()">
+                <span aria-hidden="true">✕</span><span class="sr-only">Close</span>
+              </button>
+            </div>
+          }
+          @if (details() || card.group) {
+            <app-device-details [card]="card" (raw)="command(card)" />
+          } @else {
+            <app-device-readings [controls]="card" [expanded]="true" />
+            @if (device.isOnline) {
+              <div class="secondary flex items-center justify-between gap-2">
+                Reported values can be delayed.
+                <button
+                  #refreshPanel
+                  type="button"
+                  class="icon-button"
+                  aria-label="Refresh status"
+                  [attr.aria-disabled]="card.busy()"
+                  (click)="card.refresh('manual')"
+                >
+                  @if (card.busy()) {
+                    <span class="loading loading-spinner size-[18px]"></span>
+                  } @else {
+                    <app-icon class="size-[18px]" icon="refresh" />
+                  }
+                </button>
+              </div>
+            }
+            <nav class="device-links" aria-label="More">
+              @if (view?.shortcuts?.length) {
+                <button #editLink type="button" (click)="card.cancelEdit(); editing.set(true)">
+                  <svg
+                    aria-hidden="true"
+                    width="20"
+                    height="20"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="1.9"
+                  >
+                    <rect x="3" y="4" width="18" height="6" rx="3" />
+                    <rect x="3" y="14" width="8" height="6" rx="3" />
+                    <rect x="13" y="14" width="8" height="6" rx="3" />
+                  </svg>
+                  <span
+                    >Edit card<small
+                      >{{ card.onCard().length }}
+                      {{ card.onCard().length === 1 ? 'shortcut' : 'shortcuts' }}</small
+                    ></span
+                  >
+                  <app-chevron class="-rotate-90" />
+                </button>
+              }
+              <button #infoLink type="button" (click)="card.cancelEdit(); details.set(true)">
+                <svg
+                  aria-hidden="true"
+                  width="20"
+                  height="20"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.9"
+                  stroke-linecap="round"
+                >
+                  <circle cx="12" cy="12" r="9" />
+                  <path d="M12 11v6M12 7.5v.5" />
+                </svg>
+                <span
+                  >Device info<small
+                    >Network, {{ card.hasLan ? 'LAN control, ' : '' }}spec{{
+                      device.isOnline ? ', raw command' : ''
+                    }}</small
+                  ></span
+                >
+                <app-chevron class="-rotate-90" />
+              </button>
+            </nav>
+          }
+        }
+      </div>
+    }
+  </dialog>
+} @else {
+  <p role="alert">Device unavailable. Refresh the device list.</p>
+}

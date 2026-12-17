@@ -94,6 +94,51 @@ async fn run(mi: &Client, catalog: &Catalog, request: &Value) -> Value {
 }
 
 #[tokio::test]
+async fn reclassified_group_keeps_only_signed_readings_and_retires_tickets() {
+    let (mi, catalog) = lamp(&fixture().to_string()).await;
+    let original = view(&mi, &catalog).await;
+    let action = request(&original);
+    let change = serde_json::from_value(json!({
+        "target":action["target"],"siid":5,"piid":1,"value":false,
+        "ticket":original["services"][1]["properties"][0]["control"]["ticket"]
+    }))
+    .unwrap();
+    let mut group = device("d1", "Lights", MODEL, true);
+    group["pid"] = json!("17");
+    group["extra"] = json!({"member_list":{"status":"1","member_ship":{"member-id":"1"}}});
+    mi.transport.append_response(inventory(vec![group]));
+    let list = mi.get_device("d1", Some("ru")).await.unwrap();
+    let card = &serde_json::to_value(list).unwrap()[0];
+    assert_eq!(card["token"], "");
+    assert_eq!(card["extra"], json!({}));
+    assert_eq!(run(&mi, &catalog, &action).await["kind"], "Stale");
+    assert!(matches!(
+        mi.set_property(&catalog, "ru", &change, || true).await,
+        Ok(crate::miot::WriteResult::Stale)
+    ));
+    let snapshot = view(&mi, &catalog).await;
+    assert_eq!(
+        snapshot["services"][0]["properties"][0]["state"]["value"],
+        false
+    );
+    for service in snapshot["services"].as_array().unwrap() {
+        assert!(service.get("actions").is_none());
+        assert!(service["properties"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p.get("control").is_none()));
+    }
+    assert!(mi
+        .call_device("d1", "set_power", None, Some("ru"))
+        .await
+        .is_err());
+    let calls = mi.transport.finish();
+    assert_eq!(calls.len(), 6);
+    assert!(calls[5].url.ends_with("/miotspec/prop/get"));
+}
+
+#[tokio::test]
 async fn signed_ordered_values_consume_all_action_and_property_grants() {
     let (mi, catalog) = lamp(&fixture().to_string()).await;
     let snapshot = view(&mi, &catalog).await;
@@ -453,6 +498,29 @@ async fn only_unambiguous_matching_status_is_an_acknowledgement() {
     assert_eq!(run(&mi, &catalog, &req).await["kind"], "Unknown");
     assert_eq!(run(&mi, &catalog, &req).await["kind"], "Stale");
     mi.transport.finish();
+}
+
+#[tokio::test]
+async fn playback_hints_follow_verified_signatures_not_positions_or_labels() {
+    let urn = "urn:miot-spec-v2:device:speaker:0000A015:dummy-demo:1";
+    let mi = authenticated(vec![
+        inventory(vec![device("d1", "Speaker", MODEL, true)]),
+        response(200, &json!({"instances":[{"type":urn,"model":MODEL,"version":1}]}).to_string()),
+        response(200, &json!({"type":urn,"services":[{
+            "iid":3,"type":"urn:miot-spec-v2:service:play-control:0000781D:dummy-demo:1","actions":[
+                {"iid":7,"type":"urn:miot-spec-v2:action:previous:0000280E:dummy-demo:1","in":[],"out":[]},
+                {"iid":2,"type":"urn:miot-spec-v2:action:play:0000280B:dummy-demo:1","in":[],"out":[]},
+                {"iid":1,"type":"urn:miot-spec-v2:action:custom:000028FF:dummy-demo:1","description":"Next","in":[],"out":[]}
+            ]
+        }]}).to_string()),
+    ]);
+    mi.get_devices(None, Some("ru")).await.unwrap();
+    let snapshot = read(&mi, &Catalog::default()).await.unwrap();
+    let actions = snapshot["services"][0]["actions"].as_array().unwrap();
+    assert_eq!(actions.len(), 2);
+    assert_eq!(actions[0]["playback"], "previous");
+    assert_eq!(actions[1]["playback"], "play");
+    assert_eq!(mi.transport.finish().len(), 3);
 }
 
 #[tokio::test]

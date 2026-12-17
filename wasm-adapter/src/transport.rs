@@ -132,8 +132,13 @@ fn prepare(request: HttpRequest) -> Result<(String, RequestInit), JsValue> {
 
 // Bound decoded bytes even without Content-Length. Pending aborts the
 // fetch if the stream is too large or stalls before the last chunk.
-async fn limited_body(response: &Response, limit: usize) -> Result<Vec<u8>, TransportError> {
-    let stream = response.body().ok_or(TransportError::Response)?;
+async fn limited_body(
+    response: &Response,
+    limit: usize,
+) -> Result<Option<Vec<u8>>, TransportError> {
+    let Some(stream) = response.body() else {
+        return Ok(None);
+    };
     let reader: ReadableStreamDefaultReader = stream.get_reader().unchecked_into();
     let mut body = Vec::new();
     loop {
@@ -142,7 +147,7 @@ async fn limited_body(response: &Response, limit: usize) -> Result<Vec<u8>, Tran
             .map_err(|_| TransportError::Response)?
             .unchecked_into();
         if result.get_done() == Some(true) {
-            return Ok(body);
+            return Ok(Some(body));
         }
         let chunk: Uint8Array = result
             .get_value()
@@ -175,7 +180,7 @@ async fn exchange(
         let bytes = JsFuture::from(buffer)
             .await
             .map_err(|_| TransportError::Response)?;
-        Uint8Array::new(&bytes).to_vec()
+        Some(Uint8Array::new(&bytes).to_vec())
     };
     let fields: Vec<(String, String)> =
         serde_wasm_bindgen::from_value(Array::from(&response.headers().entries()).into())
@@ -200,6 +205,13 @@ async fn exchange(
             _ => headers.push((key, value)),
         }
     }
+    // A null stream can be a bodyless server error. Use the effective
+    // status after proxy headers, never mask a failed or oversized stream.
+    let body = match body {
+        Some(bytes) => bytes,
+        None if (500..600).contains(&status) => Vec::new(),
+        None => return Err(TransportError::Response),
+    };
     Ok(HttpResponse {
         status,
         headers,

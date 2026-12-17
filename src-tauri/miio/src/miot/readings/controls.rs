@@ -266,10 +266,23 @@ impl Snapshot {
 
 impl Inventory {
     pub(crate) fn manual_command<'a>(&'a self, did: &'a str) -> anyhow::Result<Operation<'a>> {
+        // The DID becomes a URL segment. Reject alternate spellings that
+        // could bypass the inventory check after URL parsing or decoding.
+        if did.starts_with("group.")
+            || !super::valid_did(did)
+            || matches!(did, "." | "..")
+            || did.contains(['/', '\\', '%', '?', '#'])
+        {
+            anyhow::bail!("Device unavailable");
+        }
         let operation =
             Operation::begin(self, did).ok_or_else(|| anyhow::anyhow!("Device busy"))?;
         // A manual method may affect either view even if its reply is lost.
         if let Some((_, member)) = self.list.lock().unwrap().members.get_mut(did) {
+            let member = member
+                .as_mut()
+                .filter(|m| !m.group)
+                .ok_or_else(|| anyhow::anyhow!("Device unavailable"))?;
             member.controls = None;
             member.lan = None;
         }
@@ -287,7 +300,7 @@ impl Inventory {
             .members
             .get_mut(&target.did)
             .filter(|(n, _)| *n == order)?;
-        Some(update(member))
+        Some(update(member.as_mut()?))
     }
 
     pub(super) fn publish(&self, target: &ReadTarget, order: u64, snapshot: Snapshot) -> bool {

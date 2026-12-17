@@ -1,6 +1,6 @@
 //! A bounded set of independently refreshed records. Only public data lives
 //! here. Never key by a device, account or session.
-use super::{Failure, Published, Record, Release, Unavailable};
+use super::{Failure, Lookup, Published, Record, Release, Unavailable};
 use std::{
     future::Future,
     sync::{Arc, Mutex, Weak},
@@ -56,8 +56,8 @@ impl<T> Default for Entry<T> {
             loaded: OnceCell::new(),
             state: Mutex::new(State {
                 value: None,
-                retry: false,
-                manual: false,
+                retry: Retry::None,
+                pending: Retry::None,
                 failed_at: None,
                 flight: Weak::new(),
             }),
@@ -67,12 +67,36 @@ impl<T> Default for Entry<T> {
 
 type Attempt<T> = OnceCell<Result<(Arc<T>, bool), Unavailable>>;
 
+// The strictest waiter determines the effect of a failed shared request.
+// A status retry suspends grants but can retain a fresh read-only view.
+// An explicit inspection refresh invalidates even that fallback.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Retry {
+    None,
+    Verify,
+    Invalidate,
+}
+
 struct State<T> {
     value: Option<Arc<T>>,
-    retry: bool,
-    manual: bool,
-    failed_at: Option<u64>,
+    retry: Retry,
+    pending: Retry,
+    failed_at: Option<(u64, Failure)>,
     flight: Weak<Attempt<T>>,
+}
+
+impl<T> State<Record<T>> {
+    fn on_failure(&self, error: Failure) -> Retry {
+        // A malformed response or 404 must survive a subsequent outage,
+        // including across restarts. An unrelated automatic registry miss
+        // does not invalidate healthy models.
+        if matches!(error, Failure::Transient)
+            && (self.pending != Retry::None || self.value.as_ref().is_some_and(|v| !v.verified))
+        {
+            return Retry::Invalidate;
+        }
+        self.pending
+    }
 }
 
 impl<T> Entry<T> {
@@ -93,47 +117,72 @@ impl<T> Entry<T> {
         self.current().is_some_and(|v| Arc::ptr_eq(&v, value))
     }
 
-    pub fn manual(&self) -> bool {
-        self.state.lock().unwrap().manual
+    // A malformed response or a permanent HTTP error is not evidence
+    // of a temporary outage. Keep that distinction during backoff.
+    pub fn failure(&self) -> Option<Failure> {
+        self.state
+            .lock()
+            .unwrap()
+            .failed_at
+            .map(|(_, reason)| reason)
     }
 
-    // A cloud read must not race a pending refresh or use a fallback.
     pub fn ready(&self) -> Option<Arc<T>> {
+        self.ready_for(false)
+    }
+
+    pub fn ready_for(&self, read_only: bool) -> Option<Arc<T>> {
         let state = self.state.lock().unwrap();
-        if state.retry || state.flight.upgrade().is_some() {
+        if state.flight.upgrade().is_some()
+            || state.retry == Retry::Invalidate
+            || (state.retry == Retry::Verify && !read_only)
+        {
             return None;
         }
         state.value.clone()
+    }
+}
+
+impl<T> Entry<Record<T>> {
+    pub fn invalidates(&self, error: Failure) -> bool {
+        self.state.lock().unwrap().on_failure(error) == Retry::Invalidate
     }
 
     // Share a single refresh, including failures. A cancelled initializer
     // leaves the OnceCell available for another waiter and the old value intact.
     pub async fn get(
         &self,
-        manual: bool,
+        mode: Lookup,
         now: impl Fn() -> u64,
-        reuse: impl FnOnce(&T, bool) -> bool,
-        load: impl Future<Output = Result<T, Failure>>,
-    ) -> Result<(Arc<T>, bool), Unavailable> {
+        reuse: impl FnOnce(&Record<T>, bool) -> bool,
+        load: impl Future<Output = Result<Record<T>, Failure>>,
+    ) -> Result<(Arc<Record<T>>, bool), Unavailable> {
         let flight = {
             let mut state = self.state.lock().unwrap();
+            let policy = match mode {
+                Lookup::Refresh => Retry::Invalidate,
+                Lookup::RetryControls => Retry::Verify,
+                _ => Retry::None,
+            };
+            let force = policy != Retry::None;
+            let retry = state.retry != Retry::None;
             if let Some(active) = state.flight.upgrade() {
-                state.manual |= manual;
+                state.pending = state.pending.max(policy);
                 active
             } else {
                 if let Some(value) = &state.value {
-                    if !manual && reuse(value, state.retry) {
-                        return Ok((value.clone(), state.retry));
+                    if !force && reuse(value, retry) {
+                        return Ok((value.clone(), retry));
                     }
                 }
-                if !manual
-                    && state
-                        .failed_at
-                        .is_some_and(|at| now().checked_sub(at).is_some_and(|age| age < BACKOFF))
+                if !force
+                    && state.failed_at.is_some_and(|(at, _)| {
+                        now().checked_sub(at).is_some_and(|age| age < BACKOFF)
+                    })
                 {
                     return state.value.clone().map(|v| (v, true)).ok_or(Unavailable);
                 }
-                state.manual = manual;
+                state.pending = state.retry.max(policy);
                 let next = Arc::new(OnceCell::new());
                 state.flight = Arc::downgrade(&next);
                 next
@@ -145,12 +194,12 @@ impl<T> Entry<T> {
                 let mut state = self.state.lock().unwrap();
                 state.flight = Weak::new();
                 state.failed_at = match result {
-                    Err(Failure::Transient | Failure::Invalid) => Some(now()),
-                    _ => None,
+                    Err(Failure::Superseded) | Ok(_) => None,
+                    Err(reason) => Some((now(), reason)),
                 };
                 match result {
                     Ok(value) => {
-                        state.retry = false;
+                        state.retry = Retry::None;
                         state.value = Some(value.clone());
                         Ok((value, false))
                     }
@@ -159,10 +208,8 @@ impl<T> Entry<T> {
                         Err(Unavailable)
                     }
                     Err(Failure::Superseded) => Err(Unavailable),
-                    Err(Failure::Transient) => {
-                        // Automatic misses should not force a refresh for
-                        // unrelated healthy models. Expired records stay expired.
-                        state.retry |= state.manual;
+                    Err(error @ (Failure::Transient | Failure::Outage)) => {
+                        state.retry = state.on_failure(error);
                         state.value.clone().map(|v| (v, true)).ok_or(Unavailable)
                     }
                 }
@@ -195,41 +242,53 @@ mod tests {
         assert!(evicted.upgrade().is_none());
     }
 
+    fn record(data: i32) -> Record<i32> {
+        Record {
+            verified: true,
+            format: super::super::FORMAT,
+            fetched_at: 1,
+            retry: false,
+            data,
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn dropping_the_initializer_hands_loading_to_a_waiter() {
-        let entry = Entry::<i32>::default();
-        entry.initialize(ready(Some(1))).await;
-        let mut waiter = std::pin::pin!(entry.get(false, || 0, |_, _| false, async { Ok(2) }));
+        let entry = Entry::<Record<i32>>::default();
+        entry.initialize(ready(Some(record(1)))).await;
+        let mut waiter = std::pin::pin!(entry.get(Lookup::Controls, || 0, |_, _| false, async {
+            Ok(record(2))
+        }));
         tokio::select! {
             biased;
-            _ = entry.get(false, || 0, |_, _| false, std::future::pending()) => panic!("initializer completed"),
+            _ = entry.get(Lookup::Controls, || 0, |_, _| false, std::future::pending()) => panic!("initializer completed"),
             _ = &mut waiter => panic!("waiter did not wait"),
             _ = ready(()) => {}
         }
-        assert_eq!(*entry.current().unwrap(), 1);
+        assert_eq!(entry.current().unwrap().data, 1);
         let (value, stale) = tokio::time::timeout(Duration::from_secs(1), waiter)
             .await
             .unwrap()
             .unwrap();
         assert!(!stale);
-        assert_eq!(*value, 2);
-        assert_eq!(*entry.current().unwrap(), 2);
+        assert_eq!(value.data, 2);
+        assert_eq!(entry.current().unwrap().data, 2);
     }
 
     #[tokio::test]
     async fn share_a_failed_attempt_but_allow_a_fresh_retry() {
-        let entry = Entry::<i32>::default();
+        let entry = Entry::<Record<i32>>::default();
         let (first, waiter) = tokio::join!(
             biased;
-            entry.get(false, || 0, |_, _| true, async {
+            entry.get(Lookup::Controls, || 0, |_, _| true, async {
                 tokio::task::yield_now().await;
                 Err(Failure::Transient)
             }),
-            entry.get(false, || 0, |_, _| true, async {panic!("repeated request")})
+            entry.get(Lookup::Controls, || 0, |_, _| true, async {panic!("repeated request")})
         );
         assert!(first.is_err() && waiter.is_err());
         assert!(entry
-            .get(true, || 0, |_, _| true, async { Ok(1) })
+            .get(Lookup::Refresh, || 0, |_, _| true, async { Ok(record(1)) })
             .await
             .is_ok());
     }

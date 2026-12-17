@@ -1,0 +1,214 @@
+@let device = card().device;
+@let list = tiles();
+<div class="sheet-bar">
+  <button class="btn btn-ghost" type="button" (click)="cancelled.emit()">
+    <app-chevron class="rotate-90" /> Cancel
+  </button>
+  <h2 tabindex="-1">
+    Edit card<small>{{ device.name }}</small>
+  </h2>
+  <button type="button" class="btn btn-primary" (click)="saved.emit(draft())">Done</button>
+</div>
+<div class="shortcut-preview">
+  <p class="secondary mb-1.5">Preview</p>
+  <div class="device-card">
+    <div class="device-opener" aria-hidden="true">
+      <app-device-thumbnail [iconOnly]="true" [device]="device" [powered]="view.lit" />
+      <span class="min-w-0 grow">
+        <span class="device-name">{{ device.name }}</span>
+        <span class="secondary">{{ view.summary || 'Online' }}</span>
+      </span>
+      @if (view.power) {
+        <app-tile-face class="power-button" [disc]="true" [field]="view.power" />
+      }
+    </div>
+    <div class="shortcut-tiles">
+      @for (item of list; track item.field.key; let i = $index) {
+        @let field = item.field;
+        @let full = item.full || fixed(field);
+        @let active = drag?.key === field.key;
+        <button
+          type="button"
+          class="layout-pick"
+          [class.full]="full"
+          [attr.data-key]="field.key"
+          [attr.aria-pressed]="selected === field"
+          [attr.aria-label]="
+            label(field) +
+            (full ? ', full width' : ', auto width') +
+            ', ' +
+            (i + 1) +
+            ' of ' +
+            list.length
+          "
+          [class.lifted]="active && drag?.offset"
+          [class.drop-target]="drag?.over === field.key"
+          [style.transform]="active ? drag?.offset : null"
+          (click)="select(field, $event)"
+          (keydown)="keyDown($event, field, i)"
+          (contextmenu)="$event.preventDefault()"
+          (pointerdown)="start($event, field.key)"
+          (pointermove)="dragTo($event)"
+          (pointerup)="stop($event)"
+          (pointercancel)="stop($event)"
+          (lostpointercapture)="stop($event)"
+        >
+          <app-tile-face [field]="field" [wide]="!!item.full" aria-hidden="true" />
+        </button>
+      }
+      @if (list.length < view.shortcuts.length) {
+        <button
+          type="button"
+          class="full min-h-[44px] rounded-full border border-dashed border-base-content/30 text-base-content/75"
+          [attr.aria-expanded]="choosing"
+          (click)="choose(!choosing)"
+        >
+          ＋ Add shortcut
+        </button>
+      }
+    </div>
+    @if (card().hasLan) {
+      <div class="lan-row -mt-1 -mb-1.5 border-t border-base-content/10" aria-hidden="true">
+        <span class="grow">LAN control</span>
+        @if (lan !== undefined) {
+          <span class="device-switch" [class.enabled]="lan"></span>
+        } @else {
+          <small>Unavailable</small>
+        }
+      </div>
+    }
+  </div>
+</div>
+<div class="rounded-[10px] border border-base-content/10">
+  @if (choosing) {
+    <div class="flex items-center justify-between gap-1 border-b border-base-content/10 p-1 pl-3">
+      <strong>Shortcuts on this card</strong>
+      <button type="button" class="btn btn-ghost" (click)="choose(false)">Close</button>
+    </div>
+    <div class="grid grid-cols-[repeat(auto-fit,minmax(min(100%,11rem),1fr))]">
+      @for (section of checklist(); track section.id) {
+        <section class="py-2" [attr.aria-label]="section.name || 'Shortcuts'">
+          @if (section.name) {
+            <h3 class="secondary px-3">{{ section.name }}</h3>
+          }
+          @for (field of section.fields; track field.key) {
+            @let at = position(field);
+            <button
+              class="flex min-h-[44px] w-full items-center gap-2 px-3 text-start hover:bg-base-200"
+              type="button"
+              role="checkbox"
+              [attr.aria-label]="label(field)"
+              [attr.aria-checked]="at >= 0"
+              (click)="toggle(field)"
+            >
+              <span
+                class="grid size-[20px] shrink-0 place-items-center rounded-md border border-base-content/55 text-[14px] leading-none"
+                [class.bg-primary]="at >= 0"
+                [class.text-primary-content]="at >= 0"
+                aria-hidden="true"
+              >
+                @if (at >= 0) {
+                  ✓
+                }
+              </span>
+              {{ field.hint === 'Power' ? 'On/off' : field.label }}
+              @if (at >= 0) {
+                <small class="ml-auto">{{ at + 1 }}</small>
+              }
+            </button>
+          }
+        </section>
+      }
+    </div>
+  } @else if (selected; as field) {
+    @let at = position(field);
+    <div class="flex flex-wrap items-center justify-between gap-2 px-3 pt-1">
+      <span
+        ><strong>{{ label(field) }}</strong>
+        <small class="ml-1 inline whitespace-nowrap">{{ at + 1 }} of {{ list.length }}</small></span
+      >
+      <button type="button" class="btn btn-ghost text-error" (click)="toggle(field)">
+        <svg
+          width="18"
+          height="18"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.9"
+          aria-hidden="true"
+        >
+          <path d="M5 7h14M10 7V5h4v2M7 7l1 12h8l1-12" /></svg
+        >Remove
+      </button>
+    </div>
+    <div class="flex flex-wrap items-center justify-between gap-2 p-3 pt-1">
+      @if (fixed(field)) {
+        <span class="secondary">Always full width</span>
+      } @else {
+        <div
+          role="group"
+          aria-label="Width"
+          class="flex max-w-full flex-wrap rounded-[10px] border border-base-content/10 bg-base-200 p-0.5"
+        >
+          <button
+            type="button"
+            class="btn btn-ghost aria-pressed:bg-base-100"
+            [attr.aria-pressed]="!list[at].full"
+            (click)="resize(field, false)"
+          >
+            Auto
+          </button>
+          <button
+            type="button"
+            class="btn btn-ghost aria-pressed:bg-base-100"
+            [attr.aria-pressed]="!!list[at].full"
+            (click)="resize(field, true)"
+          >
+            Full width
+          </button>
+        </div>
+      }
+      <span class="flex gap-1.5">
+        <button
+          type="button"
+          class="btn btn-square"
+          aria-label="Move earlier"
+          [attr.aria-disabled]="at === 0"
+          (click)="move(field, at - 1)"
+        >
+          <app-chevron class="rotate-90" />
+        </button>
+        <button
+          type="button"
+          class="btn btn-square"
+          aria-label="Move later"
+          [attr.aria-disabled]="at === list.length - 1"
+          (click)="move(field, at + 1)"
+        >
+          <app-chevron class="-rotate-90" />
+        </button>
+      </span>
+    </div>
+  } @else {
+    <div class="flex flex-wrap items-center justify-between gap-2 p-3">
+      <p class="grow basis-44 text-base-content/75">
+        {{
+          list.length
+            ? 'Select a shortcut to move, resize or remove it.'
+            : 'No shortcuts on this card.'
+        }}
+      </p>
+      <button class="btn choose-shortcuts" type="button" (click)="choose(true)">
+        Choose shortcuts
+      </button>
+    </div>
+  }
+</div>
+<div class="flex flex-wrap items-center gap-2">
+  @if (draft() !== null) {
+    <button type="button" class="btn btn-ghost" (click)="reset()">Reset to default</button>
+  }
+  <span class="secondary">Kept until you leave Devices</span>
+</div>
+<p class="sr-only">Select a shortcut, then use the arrow keys to move it or Delete to remove it.</p>
+<p role="status" class="sr-only">{{ announcement }}</p>
