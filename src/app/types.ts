@@ -36,6 +36,7 @@ type SpecItem = { iid: number; urn: string; label: string }
 type SpecNumber = number | string
 
 export type Specification = {
+  stale: boolean
   urn: string
   label: string
   services: (SpecItem & {

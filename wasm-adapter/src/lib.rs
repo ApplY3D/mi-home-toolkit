@@ -1,5 +1,6 @@
 //! In-memory browser commands. Each login owns a fresh protocol client. Publish
 //! it only after the final exchange and only if the attempt is still current.
+mod catalog;
 mod transport;
 
 use js_sys::{Function, JSON};
@@ -94,6 +95,8 @@ enum Command {
         session_id: u32,
         model: String,
         spec_type: Option<String>,
+        #[serde(default)]
+        refresh: bool,
     },
     GetDevices {
         session_id: u32,
@@ -222,10 +225,18 @@ impl State {
 }
 
 #[wasm_bindgen]
-#[derive(Default)]
 pub struct Browser {
-    catalog: miio::miot::Catalog,
+    catalog: miio::miot::Catalog<catalog::IndexedDb>,
     state: RefCell<State>,
+}
+
+impl Default for Browser {
+    fn default() -> Self {
+        Self {
+            catalog: miio::miot::Catalog::new(catalog::IndexedDb),
+            state: RefCell::default(),
+        }
+    }
 }
 
 #[wasm_bindgen]
@@ -310,11 +321,12 @@ impl Browser {
                 session_id,
                 model,
                 spec_type,
+                refresh,
             } => {
                 self.state.borrow().session(session_id)?;
                 let spec = self
                     .catalog
-                    .lookup(&BrowserTransport, &model, spec_type.as_deref())
+                    .inspect(&BrowserTransport, &model, spec_type.as_deref(), refresh)
                     .await;
                 self.state.borrow().session(session_id)?;
                 output(&spec.map_err(|_| RequestFailed)?)

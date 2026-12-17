@@ -40,11 +40,12 @@ export class MiService {
   }
 
   // Public catalog replies never carry session updates or trigger renewal.
-  getSpec({ model, spec_type }: Device) {
+  getSpec({ model, spec_type }: Device, refresh: boolean) {
     return command<Specification | null>('get_spec', {
       sessionId: this.sessionId,
       model,
       specType: spec_type,
+      refresh,
     })
   }
 

@@ -1,19 +1,29 @@
 //! Public MIoT v2 metadata for inspection. A released spec describes a model,
 //! not the current state, permissions or implemented features of a device.
 mod cache;
+#[cfg(not(target_arch = "wasm32"))]
+mod files;
+mod index;
 mod spec;
+mod store;
 
 use crate::{HttpRequest, HttpTransport};
-use cache::Cache;
-use serde::{de::DeserializeOwned, Deserialize};
+use cache::{Entry, Specs};
+#[cfg(not(target_arch = "wasm32"))]
+pub use files::FileStore;
+use index::{Index, Release};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 pub use spec::{Action, Choice, Property, Service, Specification};
+use std::sync::{Arc, Mutex};
+pub use store::{Slot, Store};
+use web_time::{SystemTime, UNIX_EPOCH};
 
 const INSTANCES: &str = "https://miot-spec.org/miot-spec-v2/instances";
 const INSTANCE: &str = "https://miot-spec.org/miot-spec-v2/instance";
 const INDEX_LIMIT: usize = 4 * 1024 * 1024;
 const SPEC_LIMIT: usize = 512 * 1024;
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct Unavailable;
 
 impl std::fmt::Display for Unavailable {
@@ -23,136 +33,6 @@ impl std::fmt::Display for Unavailable {
 }
 
 impl std::error::Error for Unavailable {}
-
-#[derive(Default)]
-pub struct Catalog {
-    index: Cache<Index, 1>,
-    specs: Cache<Specification, 32>,
-}
-
-impl Catalog {
-    /// `None` means no matching release. Errors are retryable. Only the
-    /// catalog supplies outbound URNs. A nonempty inventory spec_type pins
-    /// an exact release, otherwise select the highest numeric version.
-    pub async fn lookup(
-        &self,
-        transport: &impl HttpTransport,
-        model: &str,
-        spec_type: Option<&str>,
-    ) -> Result<Option<Specification>, Unavailable> {
-        if model.is_empty() || model.len() > 128 || !model.split('.').all(identifier) {
-            return Ok(None);
-        }
-        let hint = spec_type.filter(|s| !s.is_empty());
-        if hint.is_some_and(|s| s.len() > 256) {
-            return Ok(None);
-        }
-        let index = self
-            .index
-            .get(INSTANCES, async {
-                let request = HttpRequest::get(INSTANCES).query("status", "released");
-                let index: Index = fetch(transport, request, INDEX_LIMIT).await?;
-                if index.instances.len() > 50_000 || index.releases().next().is_none() {
-                    return Err(Unavailable);
-                }
-                Ok(index)
-            })
-            .await?;
-        let release = index.resolve(model, hint).inspect_err(|_| {
-            // A conflicting/malformed release must not break Retry for a day.
-            self.index.discard(&index);
-        })?;
-        let Some(urn) = release else {
-            return Ok(None);
-        };
-        let spec = self
-            .specs
-            .get(urn, async {
-                let request = HttpRequest::get(INSTANCE).query("type", urn);
-                let spec: Specification = fetch(transport, request, SPEC_LIMIT).await?;
-                spec.validate(urn)
-            })
-            .await?;
-        Ok(Some((*spec).clone()))
-    }
-}
-
-async fn fetch<T: DeserializeOwned>(
-    transport: &impl HttpTransport,
-    mut request: HttpRequest,
-    limit: usize,
-) -> Result<T, Unavailable> {
-    request.response_limit = Some(limit);
-    let response = transport.execute(request).await.map_err(|_| Unavailable)?;
-    if response.status != 200 || response.body.len() > limit {
-        return Err(Unavailable);
-    }
-    serde_json::from_slice(&response.body).map_err(|_| Unavailable)
-}
-
-#[derive(Deserialize)]
-struct Index {
-    instances: Vec<Row>,
-}
-
-// Keep a malformed row's model so it cannot silently select an older
-// release. An unrelated bad row should not break every model in the index.
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum Row {
-    Release(Release),
-    Malformed { model: String },
-    Unidentified(serde::de::IgnoredAny),
-}
-
-#[derive(Deserialize)]
-struct Release {
-    model: String,
-    version: u32,
-    #[serde(rename = "type")]
-    urn: String,
-    // The released-only endpoint omits status. Never select an explicitly
-    // different status, even if it has a higher version.
-    #[serde(default = "released")]
-    status: String,
-}
-
-fn released() -> String {
-    "released".into()
-}
-
-impl Index {
-    fn releases(&self) -> impl Iterator<Item = &Release> + Clone {
-        self.instances.iter().filter_map(|row| match row {
-            Row::Release(item) => Some(item),
-            _ => None,
-        })
-    }
-
-    fn resolve(&self, model: &str, hint: Option<&str>) -> Result<Option<&str>, Unavailable> {
-        if self
-            .instances
-            .iter()
-            .any(|row| matches!(row, Row::Malformed { model: name } if name == model))
-        {
-            return Err(Unavailable);
-        }
-        let mut matches = self.releases().filter(|item| {
-            item.model == model
-                && item.status == "released"
-                && hint.is_none_or(|urn| urn == item.urn)
-        });
-        let Some(latest) = matches.clone().max_by_key(|item| item.version) else {
-            return Ok(None);
-        };
-        if matches.any(|item| item.version == latest.version && item.urn != latest.urn)
-            || device_urn(&latest.urn)?.1 != latest.version
-        {
-            return Err(Unavailable);
-        }
-        Ok(Some(&latest.urn))
-    }
-}
 
 fn identifier(s: &str) -> bool {
     !s.is_empty()
@@ -186,4 +66,322 @@ fn device_urn(urn: &str) -> Result<(&str, u32), Unavailable> {
         return Err(Unavailable);
     }
     Ok((name, version))
+}
+
+fn valid_model(model: &str) -> bool {
+    model.len() <= 128 && model.split('.').all(identifier)
+}
+
+const HOUR: u64 = 3600;
+const INDEX_TTL: u64 = 7 * 24 * HOUR;
+const SPEC_TTL: u64 = 30 * 24 * HOUR;
+const FORMAT: u8 = 1;
+
+#[derive(Clone, Copy, Debug)]
+enum Failure {
+    Transient,
+    Invalid,
+    Superseded,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Record<T> {
+    format: u8,
+    fetched_at: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    retry: bool,
+    data: T,
+}
+
+impl<T> Record<T> {
+    fn fresh(&self, now: u64, ttl: u64) -> bool {
+        self.fetched_at != 0
+            && now
+                .checked_sub(self.fetched_at)
+                .is_some_and(|age| age < ttl)
+    }
+}
+
+impl<T: Serialize> Record<T> {
+    // A failed manual check may precede expiry. Keep the original age and
+    // require a retry on restart, only for the validated record we inspected.
+    fn mark_for_retry(&self, previous: &str, slot: Slot) -> Option<String> {
+        if self.retry || serde_json::to_string(self).ok()? != previous {
+            return None;
+        }
+        let text = serde_json::to_string(&Record {
+            format: FORMAT,
+            fetched_at: self.fetched_at,
+            retry: true,
+            data: &self.data,
+        })
+        .ok()?;
+        (text.len() <= slot.limit()).then_some(text)
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Published {
+    release: Release,
+    #[serde(serialize_with = "Specification::serialize_document")]
+    spec: Specification,
+}
+
+pub struct Catalog<S = ()> {
+    store: S,
+    index: Entry<Record<Index>>,
+    specs: Specs<32>,
+    last_miss: Mutex<Option<u64>>,
+    #[cfg(test)]
+    pub(crate) clock: Option<u64>,
+}
+
+impl Default for Catalog {
+    fn default() -> Self {
+        Self::new(())
+    }
+}
+
+impl<S: Store> Catalog<S> {
+    pub fn new(store: S) -> Self {
+        Self {
+            store,
+            index: Entry::default(),
+            specs: Specs::default(),
+            last_miss: Mutex::default(),
+            #[cfg(test)]
+            clock: None,
+        }
+    }
+
+    fn now(&self) -> u64 {
+        #[cfg(test)]
+        if let Some(now) = self.clock {
+            return now;
+        }
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+    }
+
+    /// A single early retry budget for the registry, even if many different
+    /// models or pins are missing. Never store the requested models.
+    fn check_miss(&self, now: u64) -> bool {
+        let mut last = self.last_miss.lock().unwrap();
+        if last.is_some_and(|at| now.checked_sub(at).is_some_and(|age| age < HOUR)) {
+            return false;
+        }
+        *last = Some(now);
+        true
+    }
+
+    async fn read<T: DeserializeOwned>(&self, slot: Slot) -> Option<Record<T>> {
+        let text = self.store.read(slot).await?;
+        if text.len() > slot.limit() {
+            return None;
+        }
+        let record: Record<T> = serde_json::from_str(&text).ok()?;
+        (record.format == FORMAT && record.fetched_at > 0 && record.fetched_at <= self.now())
+            .then_some(record)
+    }
+
+    async fn refresh<T: Serialize>(
+        &self,
+        slot: Slot,
+        entry: &Entry<Record<T>>,
+        manual: bool,
+        request: impl std::future::Future<Output = Result<T, Failure>>,
+    ) -> Result<Record<T>, Failure> {
+        let previous = self.store.read(slot).await;
+        match request.await {
+            Ok(data) => {
+                let record = Record {
+                    format: FORMAT,
+                    fetched_at: self.now(),
+                    retry: false,
+                    data,
+                };
+                // Normalization can expand a document beyond the storage
+                // budget. In that case retire the previous record.
+                let text = serde_json::to_string(&record)
+                    .ok()
+                    .filter(|text| text.len() <= slot.limit())
+                    .unwrap_or_default();
+                self.store.replace(slot, previous, text).await;
+                Ok(record)
+            }
+            Err(error) => {
+                let replacement = match (error, previous.as_deref()) {
+                    (Failure::Invalid, Some(_)) => Some(String::new()),
+                    (Failure::Transient, Some(text)) if manual => entry
+                        .current()
+                        .and_then(|record| record.mark_for_retry(text, slot)),
+                    _ => None,
+                };
+                if let Some(text) = replacement {
+                    self.store.replace(slot, previous, text).await;
+                }
+                Err(error)
+            }
+        }
+    }
+
+    pub async fn lookup(
+        &self,
+        transport: &impl HttpTransport,
+        model: &str,
+        spec_type: Option<&str>,
+    ) -> Result<Option<Specification>, Unavailable> {
+        self.inspect(transport, model, spec_type, false).await
+    }
+
+    /// Only the registry supplies outbound URNs. A nonempty inventory
+    /// spec_type pins an exact release, otherwise select the highest numeric
+    /// version. Manual refresh bypasses both TTLs, never release checks.
+    pub async fn inspect(
+        &self,
+        transport: &impl HttpTransport,
+        model: &str,
+        spec_type: Option<&str>,
+        refresh: bool,
+    ) -> Result<Option<Specification>, Unavailable> {
+        let hint = spec_type.filter(|s| !s.is_empty());
+        if !valid_model(model) || hint.is_some_and(|s| device_urn(s).is_err()) {
+            return Ok(None);
+        }
+        let registry = &self.index;
+        registry
+            .initialize(async {
+                let mut record = self.read::<Index>(Slot::INDEX).await?;
+                record.data = record.data.validate().ok()?;
+                Some(record)
+            })
+            .await;
+        let now = self.now();
+        let load = self.refresh(Slot::INDEX, registry, refresh, async {
+            let request = HttpRequest::get(INSTANCES).query("status", "released");
+            let body = fetch(transport, request, INDEX_LIMIT).await?;
+            let index: Index = serde_json::from_slice(&body).map_err(|_| Failure::Transient)?;
+            index.validate()
+        });
+        let (index, stale) = registry
+            .get(
+                refresh,
+                |record, retry| {
+                    if !record.fresh(now, INDEX_TTL) {
+                        return false;
+                    }
+                    if !matches!(record.data.resolve(model, hint), Ok(Some(_))) {
+                        return record.fresh(now, HOUR) || !self.check_miss(now);
+                    }
+                    !retry && !record.retry
+                },
+                load,
+            )
+            .await?;
+        let Some(release) = index.data.resolve(model, hint)? else {
+            return if stale { Err(Unavailable) } else { Ok(None) };
+        };
+
+        let slot = Slot::spec(release);
+        let shared = self.specs.entry(release)?;
+        let _pin = hint.map(|_| shared.pins.clone());
+        let entry = &shared.record;
+        let matches = |pin: Option<&str>| {
+            registry.current().is_some_and(|current| {
+                current.data.resolve(model, pin).ok().flatten() == Some(release)
+            })
+        };
+        // The shared GET belongs to the exact release. Recheck each caller's
+        // own selection separately before delivering its result.
+        let eligible = || {
+            let pinned = Arc::strong_count(&shared.pins) > 1;
+            matches(pinned.then_some(release.urn.as_str()))
+        };
+        entry
+            .initialize(async {
+                let mut record = self.read::<Published>(slot).await?;
+                if record.data.release != *release {
+                    return None;
+                }
+                record.data.spec = record.data.spec.validate(&release.urn).ok()?;
+                Some(record)
+            })
+            .await;
+
+        // Never initiate a request based on stale release membership.
+        let (record, stale) = if stale {
+            (entry.current().ok_or(Unavailable)?, true)
+        } else {
+            let load = self.refresh(slot, entry, refresh, async {
+                if !eligible() {
+                    return Err(Failure::Superseded);
+                }
+                let request = HttpRequest::get(INSTANCE).query("type", &release.urn);
+                let response = fetch(transport, request, SPEC_LIMIT).await;
+                // The registry can change while the request is in flight.
+                // Discard superseded replies before touching either cache.
+                if !eligible() {
+                    return Err(Failure::Superseded);
+                }
+                let spec = parse_spec(&response?, &release.urn)?;
+                Ok(Published {
+                    release: release.clone(),
+                    spec,
+                })
+            });
+            entry
+                .get(
+                    refresh,
+                    |cached, retry| !cached.retry && !retry && cached.fresh(self.now(), SPEC_TTL),
+                    load,
+                )
+                .await?
+        };
+        if record.data.release != *release || !matches(hint) || !entry.is_current(&record) {
+            return Err(Unavailable);
+        }
+        let mut spec = record.data.spec.clone();
+        if stale {
+            spec.mark_stale();
+        }
+        Ok(Some(spec))
+    }
+}
+
+fn parse_spec(body: &[u8], expected: &str) -> Result<Specification, Failure> {
+    // A response can explicitly name another device type even when its
+    // service list is missing or malformed. Never fall back in that case.
+    #[derive(Deserialize)]
+    struct Identity {
+        #[serde(rename = "type")]
+        urn: String,
+    }
+    let identity: Identity = serde_json::from_slice(body).map_err(|_| Failure::Transient)?;
+    if identity.urn != expected {
+        return Err(Failure::Invalid);
+    }
+    let spec: Specification = serde_json::from_slice(body).map_err(|_| Failure::Transient)?;
+    spec.validate(expected).map_err(|_| Failure::Transient)
+}
+
+async fn fetch(
+    transport: &impl HttpTransport,
+    mut request: HttpRequest,
+    limit: usize,
+) -> Result<Vec<u8>, Failure> {
+    request.response_limit = Some(limit);
+    // HTTP errors, interrupted/oversized reads and unexpected response
+    // formats do not establish anything about the published identity.
+    let response = transport
+        .execute(request)
+        .await
+        .map_err(|_| Failure::Transient)?;
+    if response.status != 200 || response.body.len() > limit {
+        return Err(Failure::Transient);
+    }
+    Ok(response.body)
 }

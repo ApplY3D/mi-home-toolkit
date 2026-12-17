@@ -1,138 +1,200 @@
-//! Only public data lives here. Never key by a device, account or session.
-use super::Unavailable;
+//! A bounded set of independently refreshed records. Only public data lives
+//! here. Never key by a device, account or session.
+use super::{Failure, Published, Record, Release, Unavailable};
 use std::{
     future::Future,
-    sync::{Arc, Mutex},
-    time::Duration,
+    sync::{Arc, Mutex, Weak},
 };
 use tokio::sync::OnceCell;
-#[cfg(not(target_arch = "wasm32"))]
-use tokio::time::Instant;
-#[cfg(target_arch = "wasm32")]
-use web_time::Instant;
 
-const TTL: Duration = Duration::from_secs(24 * 60 * 60);
-
-struct Entry<T> {
-    key: String,
-    result: OnceCell<Result<(Instant, Arc<T>), Unavailable>>,
+#[derive(Default)]
+pub(super) struct SpecEntry {
+    pub record: Entry<Record<Published>>,
+    // A pin can still select this exact release when a newer version
+    // becomes the default. The last pinned reader drops its handle on
+    // cancellation, just as it does on normal completion.
+    pub pins: Arc<()>,
 }
 
-pub(super) struct Cache<T, const N: usize>(Mutex<Vec<Arc<Entry<T>>>>);
+#[derive(Default)]
+pub(super) struct Specs<const N: usize>(Mutex<Vec<(Release, Arc<SpecEntry>)>>);
 
-impl<T, const N: usize> Default for Cache<T, N> {
-    fn default() -> Self {
-        Self(Mutex::default())
-    }
-}
-
-impl<T, const N: usize> Cache<T, N> {
-    // Share one attempt (including a failure) with all current waiters. A
-    // cancelled initializer leaves the cell available for another waiter.
-    pub async fn get(
-        &self,
-        key: &str,
-        load: impl Future<Output = Result<T, Unavailable>>,
-    ) -> Result<Arc<T>, Unavailable> {
-        let entry = self.entry(key)?;
-        let result = entry
-            .result
-            .get_or_init(|| async {
-                let value = load.await?;
-                Ok((Instant::now(), Arc::new(value)))
-            })
-            .await;
-        result
-            .as_ref()
-            .map(|(_, value)| value.clone())
-            .map_err(|_| Unavailable)
-    }
-
-    pub fn discard(&self, value: &Arc<T>) {
-        self.0.lock().unwrap().retain(|entry| {
-            !matches!(entry.result.get(), Some(Ok((_, cached))) if Arc::ptr_eq(cached, value))
-        });
-    }
-
-    fn entry(&self, key: &str) -> Result<Arc<Entry<T>>, Unavailable> {
+impl<const N: usize> Specs<N> {
+    pub fn entry(&self, release: &Release) -> Result<Arc<SpecEntry>, Unavailable> {
         let mut entries = self.0.lock().unwrap();
-        entries.retain(|entry| match entry.result.get() {
-            Some(Ok((when, _))) => when.elapsed() < TTL,
-            Some(Err(_)) => false,
-            None => Arc::strong_count(entry) > 1,
-        });
-        if let Some(entry) = entries.iter().find(|e| e.key == key) {
+        if let Some((_, entry)) = entries.iter().find(|(key, _)| key == release) {
             return Ok(entry.clone());
         }
-        // Evict the oldest completed entry. Bound in-flight work too.
+        // Don't reuse a superseded revision or join its in-flight request.
+        // Keep active entries counted against the limit until their last waiter leaves.
+        entries.retain(|(key, entry)| {
+            key.model != release.model || key.urn != release.urn || Arc::strong_count(entry) > 1
+        });
         if entries.len() == N {
             let oldest = entries
                 .iter()
-                .position(|e| e.result.initialized())
+                .position(|(_, entry)| Arc::strong_count(entry) == 1)
                 .ok_or(Unavailable)?;
             entries.remove(oldest);
         }
-        let entry = Arc::new(Entry {
-            key: key.into(),
-            result: OnceCell::new(),
-        });
-        entries.push(entry.clone());
+        let entry = Arc::new(SpecEntry::default());
+        entries.push((release.clone(), entry.clone()));
         Ok(entry)
+    }
+}
+
+pub(super) struct Entry<T> {
+    loaded: OnceCell<()>,
+    state: Mutex<State<T>>,
+}
+
+impl<T> Default for Entry<T> {
+    fn default() -> Self {
+        Self {
+            loaded: OnceCell::new(),
+            state: Mutex::new(State {
+                value: None,
+                retry: false,
+                flight: Weak::new(),
+            }),
+        }
+    }
+}
+
+type Attempt<T> = OnceCell<Result<(Arc<T>, bool), Unavailable>>;
+
+struct State<T> {
+    value: Option<Arc<T>>,
+    retry: bool,
+    flight: Weak<Attempt<T>>,
+}
+
+impl<T> Entry<T> {
+    pub async fn initialize(&self, read: impl Future<Output = Option<T>>) {
+        self.loaded
+            .get_or_init(|| async {
+                let value = read.await;
+                self.state.lock().unwrap().value = value.map(Arc::new);
+            })
+            .await;
+    }
+
+    pub fn current(&self) -> Option<Arc<T>> {
+        self.state.lock().unwrap().value.clone()
+    }
+
+    pub fn is_current(&self, value: &Arc<T>) -> bool {
+        self.current().is_some_and(|v| Arc::ptr_eq(&v, value))
+    }
+
+    // Share a single refresh, including failures. A cancelled initializer
+    // leaves the OnceCell available for another waiter and the old value intact.
+    pub async fn get(
+        &self,
+        manual: bool,
+        reuse: impl FnOnce(&T, bool) -> bool,
+        load: impl Future<Output = Result<T, Failure>>,
+    ) -> Result<(Arc<T>, bool), Unavailable> {
+        let flight = {
+            let mut state = self.state.lock().unwrap();
+            if let Some(active) = state.flight.upgrade() {
+                active
+            } else {
+                if let Some(value) = &state.value {
+                    if !manual && reuse(value, state.retry) {
+                        return Ok((value.clone(), false));
+                    }
+                }
+                let next = Arc::new(OnceCell::new());
+                state.flight = Arc::downgrade(&next);
+                next
+            }
+        };
+        flight
+            .get_or_init(|| async {
+                let result = load.await.map(Arc::new);
+                let mut state = self.state.lock().unwrap();
+                state.flight = Weak::new();
+                match result {
+                    Ok(value) => {
+                        state.retry = false;
+                        state.value = Some(value.clone());
+                        Ok((value, false))
+                    }
+                    Err(Failure::Invalid) => {
+                        state.value = None;
+                        Err(Unavailable)
+                    }
+                    Err(Failure::Superseded) => Err(Unavailable),
+                    Err(Failure::Transient) => {
+                        // Automatic misses should not force a refresh for
+                        // unrelated healthy models. Expired records stay expired.
+                        state.retry |= manual;
+                        state.value.clone().map(|v| (v, true)).ok_or(Unavailable)
+                    }
+                }
+            })
+            .await
+            .clone()
     }
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+    use std::{future::ready, time::Duration};
 
     #[tokio::test]
     async fn bound_in_flight_loads_and_evict_completed_entries() {
-        let cache = Cache::<i32, 1>::default();
-        let (first, other) = tokio::join!(
-            biased;
-            cache.get("one", async {
-                tokio::task::yield_now().await;
-                Ok(1)
-            }),
-            cache.get("two", async {Ok(2)})
-        );
-        assert_eq!(*first.unwrap(), 1);
-        assert!(other.is_err());
-        assert_eq!(*cache.get("two", async { Ok(2) }).await.unwrap(), 2);
-        assert_eq!(*cache.get("one", async { Ok(3) }).await.unwrap(), 3);
+        let cache = Specs::<1>::default();
+        let release = |version| {
+            serde_json::from_value::<Release>(serde_json::json!({
+                "model": "dummy.light.demo", "version": version,
+                "type": format!("urn:miot-spec-v2:device:light:0000A001:dummy-demo:{version}")
+            }))
+            .unwrap()
+        };
+        let first = cache.entry(&release(1)).unwrap();
+        assert!(cache.entry(&release(2)).is_err());
+        let evicted = Arc::downgrade(&first);
+        drop(first);
+        assert!(cache.entry(&release(2)).is_ok());
+        assert!(evicted.upgrade().is_none());
     }
 
     #[tokio::test(start_paused = true)]
     async fn dropping_the_initializer_hands_loading_to_a_waiter() {
-        let cache = Cache::<i32, 1>::default();
-        let mut waiter = std::pin::pin!(cache.get("one", async { Ok(2) }));
-        // Poll the initializer and its waiter once, then drop only the former.
+        let entry = Entry::<i32>::default();
+        entry.initialize(ready(Some(1))).await;
+        let mut waiter = std::pin::pin!(entry.get(false, |_, _| false, async { Ok(2) }));
         tokio::select! {
             biased;
-            _ = cache.get("one", std::future::pending()) => panic!("initializer completed"),
+            _ = entry.get(false, |_, _| false, std::future::pending()) => panic!("initializer completed"),
             _ = &mut waiter => panic!("waiter did not wait"),
-            _ = std::future::ready(()) => {}
+            _ = ready(()) => {}
         }
-        let value = tokio::time::timeout(Duration::from_secs(1), waiter)
+        assert_eq!(*entry.current().unwrap(), 1);
+        let (value, stale) = tokio::time::timeout(Duration::from_secs(1), waiter)
             .await
             .unwrap()
             .unwrap();
+        assert!(!stale);
         assert_eq!(*value, 2);
-        assert_eq!(*cache.get("one", async { Ok(3) }).await.unwrap(), 2);
+        assert_eq!(*entry.current().unwrap(), 2);
     }
 
     #[tokio::test]
     async fn share_a_failed_attempt_but_allow_a_fresh_retry() {
-        let cache = Cache::<i32, 1>::default();
+        let entry = Entry::<i32>::default();
         let (first, waiter) = tokio::join!(
             biased;
-            cache.get("one", async {
+            entry.get(false, |_, _| true, async {
                 tokio::task::yield_now().await;
-                Err(Unavailable)
+                Err(Failure::Transient)
             }),
-            cache.get("one", async {panic!("repeated request")})
+            entry.get(false, |_, _| true, async {panic!("repeated request")})
         );
         assert!(first.is_err() && waiter.is_err());
-        assert!(cache.get("one", async { Ok(1) }).await.is_ok());
+        assert!(entry.get(false, |_, _| true, async { Ok(1) }).await.is_ok());
     }
 }

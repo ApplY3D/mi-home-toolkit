@@ -1,6 +1,6 @@
 use crate::accounts::{Backend, Prepared, Storage, Write};
 use miio::accounts::{Account, AccountStore, Index, Status};
-use miio::miot::{Catalog, Specification};
+use miio::miot::{Catalog, FileStore, Specification};
 use miio::{
     Answer, Challenge, Device, HttpTransport, LoginIssue, MiCloudProtocol, QrProgress,
     RenewalError, ReqwestTransport, SessionExpired,
@@ -177,19 +177,23 @@ impl<T: HttpTransport> Inner<T> {
 #[derive(Clone)]
 pub struct AppState<T: HttpTransport = ReqwestTransport> {
     transport: T,
-    catalog: Arc<Catalog>,
+    catalog: Arc<Catalog<FileStore>>,
     inner: Arc<Mutex<Inner<T>>>,
     storage: Storage,
 }
 
 impl<T: HttpTransport + Clone + 'static> AppState<T> {
-    pub async fn new(transport: T, store: Arc<dyn Backend>) -> Self {
+    pub async fn new(
+        transport: T,
+        store: Arc<dyn Backend>,
+        catalog_dir: Option<std::path::PathBuf>,
+    ) -> Self {
         let storage = Storage::new(store);
         let index = storage.read_index().await;
         Self {
             storage,
             transport,
-            catalog: Arc::default(),
+            catalog: Arc::new(Catalog::new(FileStore(catalog_dir))),
             inner: Arc::new(Mutex::new(Inner {
                 frontend: 0,
                 sequence: 0,
@@ -731,9 +735,13 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
         id: u64,
         model: &str,
         spec_type: Option<&str>,
+        refresh: bool,
     ) -> Result<Option<Specification>> {
         self.inner.lock().unwrap().session(id)?;
-        let spec = self.catalog.lookup(&self.transport, model, spec_type).await;
+        let spec = self
+            .catalog
+            .inspect(&self.transport, model, spec_type, refresh)
+            .await;
         self.inner.lock().unwrap().session(id)?;
         spec.map_err(|_| CommandError::RequestFailed)
     }
