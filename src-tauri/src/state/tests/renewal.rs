@@ -799,3 +799,80 @@ async fn property_write_cancellation_and_expiry_never_restore_or_replay_a_ticket
         assert!(app.requests.try_recv().is_err());
     }
 }
+
+#[tokio::test]
+async fn native_playback_cancellation_region_and_renewal_never_repeat_an_action() {
+    use miio::miot::ActionResult;
+    for end in ["cancel", "region", "renew"] {
+        let mut app = TestApp::new().await;
+        let id = app.renewable(true).await.id;
+        let devices = DEVICES.replace("dummy.light.demo", "dummy.wifispeaker.demo");
+        let list = app.list(id);
+        app.respond(response(&devices)).await;
+        bounded(list).await.unwrap().unwrap();
+        let target = json!({"did":"d1","model":"dummy.wifispeaker.demo"});
+        let read = |state: Arc<AppState<Mock>>| {
+            let target = serde_json::from_value(target.clone()).unwrap();
+            tokio::spawn(async move { state.get_readings(id, &target, false).await })
+        };
+        let first = read(app.state.clone());
+        let urn = "urn:miot-spec-v2:device:speaker:0000A015:dummy-demo:2";
+        app.respond(response(
+            &json!({"instances":[{"model":target["model"],"version":2,"type":urn}]}).to_string(),
+        ))
+        .await;
+        app.respond(response(&json!({"type":urn,"services":[{
+            "iid":3,"type":"urn:miot-spec-v2:service:play-control:0000781D:dummy-demo:1",
+            "actions":[{"iid":3,"type":"urn:miot-spec-v2:action:next:0000280F:dummy-demo:1","in":[],"out":[]}]
+        }]}).to_string())).await;
+        let view = serde_json::to_value(bounded(first).await.unwrap().unwrap()).unwrap();
+        let run = |state: Arc<AppState<Mock>>| {
+            let invocation = serde_json::from_value(json!({
+                "target":target,"siid":3,"aiid":3,"inputs":[],
+                "ticket":view["services"][0]["actions"][0]["ticket"]
+            }))
+            .unwrap();
+            tokio::spawn(async move { state.invoke_action(id, &invocation).await })
+        };
+        let task = run(app.state.clone());
+        let (req, reply) = app.next().await;
+        assert_eq!(req.url, "https://de.api.io.mi.com/app/miotspec/action");
+        assert!(matches!(
+            bounded(read(app.state.clone())).await.unwrap(),
+            Ok(Readings::Busy)
+        ));
+        assert!(matches!(
+            bounded(run(app.state.clone())).await.unwrap(),
+            Ok(ActionResult::Busy)
+        ));
+        match end {
+            "cancel" => {
+                task.abort();
+                assert!(bounded(task).await.is_err());
+                assert!(reply.is_closed());
+            }
+            "region" => {
+                app.state.set_country(id, "us".into()).await.unwrap();
+                assert!(reply.send(response(EXPIRED)).is_ok());
+                assert!(matches!(bounded(task).await.unwrap(), Err(StaleSession)));
+            }
+            _ => {
+                assert!(reply.send(response(EXPIRED)).is_ok());
+                assert!(app
+                    .verify_renewal("de")
+                    .await
+                    .send(response(&devices))
+                    .is_ok());
+                assert!(matches!(
+                    bounded(task).await.unwrap(),
+                    Ok(ActionResult::Renewed)
+                ));
+            }
+        }
+        assert!(matches!(
+            bounded(run(app.state.clone())).await.unwrap(),
+            Ok(ActionResult::Stale) | Err(StaleSession)
+        ));
+        assert!(app.requests.try_recv().is_err());
+    }
+}

@@ -477,4 +477,5 @@ async fn later_expiry_discards_partial_readings_and_stops() {
     assert_eq!(mi.transport.finish().len(), 5);
 }
 
+mod actions;
 mod controls;

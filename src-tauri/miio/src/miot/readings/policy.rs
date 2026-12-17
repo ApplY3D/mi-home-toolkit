@@ -3,7 +3,7 @@
 //! https://github.com/merdok/homebridge-miot/blob/db5161206ed2e537369e8a75c68b5b765248ba66/lib/modules/light/devices/yeelink.light.color2.js#L20-L44
 //! https://github.com/merdok/homebridge-miot/blob/db5161206ed2e537369e8a75c68b5b765248ba66/lib/modules/fan/devices/zhimi.fan.za5.js#L20-L57
 //! https://github.com/merdok/homebridge-miot/blob/db5161206ed2e537369e8a75c68b5b765248ba66/lib/modules/fan/devices/dmaker.fan.p5.js
-use crate::miot::{Choice, Property, Specification};
+use crate::miot::{Choice, Property, Service, Specification};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashSet;
@@ -44,19 +44,55 @@ fn standard<'a>(urn: &'a str, product: &str) -> Option<(&'a str, &'a str)> {
     Some(key)
 }
 
-// Even a sibling rejected by standard() for its product or extended
-// suffix can make the same standard property ambiguous.
-fn same_property(urn: &str, (name, code): (&str, &str)) -> bool {
-    let Some(rest) = urn.strip_prefix("urn:miot-spec-v2:property:") else {
-        return false;
-    };
-    let mut parts = rest.split(':');
-    parts.next() == Some(name) && parts.next().is_some_and(|s| s.eq_ignore_ascii_case(code))
+// Private codes have their own numbering, but a reused standard name
+// (even private), or a reused code in the standard namespace, is ambiguous.
+pub(super) fn collides(urn: &str, (name, code): (&str, &str)) -> bool {
+    let mut parts = urn.split(':');
+    let standard = parts
+        .nth(1)
+        .is_some_and(|ns| ns.eq_ignore_ascii_case("miot-spec-v2"));
+    parts.nth(1).is_some_and(|n| n.eq_ignore_ascii_case(name))
+        || (standard && parts.next().is_some_and(|c| c.eq_ignore_ascii_case(code)))
+}
+
+pub(super) fn distinct_property(
+    service: &Service,
+    p: &Property,
+    key: (&str, &str),
+) -> Option<String> {
+    let name = label(&p.label)?;
+    (!service.properties.iter().any(|other| {
+        other.iid != p.iid
+            && (collides(&other.urn, key) || label(&other.label).as_ref() == Some(&name))
+    }))
+    .then_some(name)
+}
+
+pub(super) fn distinct_service(
+    spec: &Specification,
+    service: &Service,
+    key: (&str, &str),
+) -> Option<String> {
+    let name = label(&service.label)?;
+    (!spec.services.iter().any(|s| {
+        // Multiple standard instances (e.g. left/right lights) are
+        // legitimate. A different namespace or conflicting pair isn't.
+        let same = s
+            .urn
+            .strip_prefix("urn:miot-spec-v2:service:")
+            .is_some_and(|rest| {
+                let mut parts = rest.split(':');
+                (parts.next(), parts.next()) == (Some(key.0), Some(key.1))
+            });
+        s.iid != service.iid
+            && (label(&s.label).as_ref() == Some(&name) || (!same && collides(&s.urn, key)))
+    }))
+    .then_some(name)
 }
 
 // Avoid blank, visually duplicated or invisible labels. Unrecognized
 // descriptions are still available in the read-only snapshot.
-fn label(text: &str) -> Option<String> {
+pub(super) fn label(text: &str) -> Option<String> {
     if text.len() > 80 || !text.bytes().all(|b| b == b' ' || b.is_ascii_graphic()) {
         return None;
     }
@@ -79,20 +115,9 @@ pub(super) fn domain(spec: &Specification, siid: u32, piid: u32) -> Option<(&Pro
     let product = device.next()?;
     let service_type = standard(&service.urn, product)?;
     let property = standard(&p.urn, product)?;
-    let service_label = label(&service.label)?;
-    let property_label = label(&p.label)?;
-    if !p.access.iter().any(|a| a == "read")
-        || !p.access.iter().any(|a| a == "write")
-        || spec
-            .services
-            .iter()
-            .any(|s| s.iid != siid && label(&s.label).as_ref() == Some(&service_label))
-        || service.properties.iter().any(|other| {
-            other.iid != piid
-                && (same_property(&other.urn, property)
-                    || label(&other.label).as_ref() == Some(&property_label))
-        })
-    {
+    distinct_service(spec, service, service_type)?;
+    let property_label = distinct_property(service, p, property)?;
+    if !p.access.iter().any(|a| a == "read") || !p.access.iter().any(|a| a == "write") {
         return None;
     }
     let fan = match (kind, service_type) {
@@ -163,7 +188,7 @@ pub(super) fn domain(spec: &Specification, siid: u32, piid: u32) -> Option<(&Pro
     Some((p, control))
 }
 
-fn range(p: &Property, lower: u32, upper: u32) -> Option<Domain> {
+pub(super) fn range(p: &Property, lower: u32, upper: u32) -> Option<Domain> {
     // Only unsigned integer formats reach here. Reject lossy conversions,
     // fractional steps and endpoints a native range input can't reach.
     let [a, b, c] = p.range.as_ref()?;

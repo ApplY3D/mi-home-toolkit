@@ -7,8 +7,8 @@ mod index;
 mod readings;
 pub(crate) use readings::Inventory;
 pub use readings::{
-    Change, Check, Control, Domain, ReadTarget, Reading, ReadingService, ReadingState, Readings,
-    WriteResult,
+    ActionControl, ActionInput, ActionKind, ActionResult, Argument, Change, Check, Control, Domain,
+    Invocation, ReadTarget, Reading, ReadingService, ReadingState, Readings, WriteResult,
 };
 mod spec;
 mod store;

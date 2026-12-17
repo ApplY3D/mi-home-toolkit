@@ -87,14 +87,41 @@ export type WriteResult =
     }
 
 export type Readings =
-  | { kind: 'Busy' | 'NoSpec' | 'Unsupported' | 'Offline' | 'Stale' | 'SpecUnavailable' | 'Renewed' }
+  | {
+      kind: 'Busy' | 'NoSpec' | 'Unsupported' | 'Offline' | 'Stale' | 'SpecUnavailable' | 'Renewed'
+    }
   | {
       kind: 'Available'
       truncated: boolean
       verifySpec: boolean
-      services: {
-        siid: number
-        label: string
-        properties: Reading[]
-      }[]
+      services: ReadingService[]
     }
+
+export type ActionControl = {
+  kind: 'Identify' | 'Playback' | 'Adjust' | 'Transition'
+  aiid: number
+  label: string
+  ticket: string
+  inputs: {
+    piid: number
+    label: string
+    unit: string
+    domain: Extract<Control['domain'], { kind: 'Range' }>
+  }[]
+}
+
+export type ReadingService = {
+  siid: number
+  label: string
+  properties: Reading[]
+  actions?: ActionControl[]
+}
+
+export type ActionRequest = {
+  action: ActionControl
+  inputs: { piid: number; value: number }[]
+}
+
+export type ActionResult = {
+  kind: WriteResult['kind'] | 'Pending'
+}

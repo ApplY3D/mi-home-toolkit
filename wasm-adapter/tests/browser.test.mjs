@@ -1857,3 +1857,186 @@ test('JavaScript values outside the integer domain cannot trigger a set', async 
     assert.deepEqual(await write({ value, ticket }), { kind: 'Invalid' })
   }
 })
+
+// Same numeric PIID and AIID, distinct capabilities. The second parameter
+// belongs to this service even though it has no standalone access.
+const actionSpec = {
+  ...spec,
+  services: [{
+    ...spec.services[0],
+    properties: [...spec.services[0].properties, {
+      iid: 2, type: 'urn:miot-spec-v2:property:gradual-duration:0000010A:dummy-demo:1',
+      format: 'uint8', unit: 'minutes', access: [], 'value-range': [1, 30, 1],
+    }],
+    actions: [{
+      iid: 3, type: 'urn:miot-spec-v2:action:set-brightness:000028F4:dummy-demo:1',
+      description: 'Set Brightness', in: [3, 2], out: [],
+    }],
+  }],
+}
+const actionAck = () => response({ code: 0, message: 'ok', result: {
+  did: 'd1', miid: 0, siid: 2, aiid: 3, code: 0, exe_time: 32, net_cost: 144,
+  ot_cost: 25, otlocalts: 1700000000123456, _oa_rpc_cost: 208, withLatency: 0,
+} })
+
+test('a partial snapshot preserves readings but grants no actions or writes until recovery', async (t) => {
+  const service = actionSpec.services[0]
+  const properties = [...service.properties, ...Array.from({ length: 28 }, (_, i) => ({
+    ...service.properties[0], iid: 10 + i, type: 'urn:dummy-spec:property:level-' + i + ':000000FF',
+    access: ['read'],
+  }))]
+  const batch = () => response({ code: 0, result: [] })
+  const { calls, invoke, login } = await fixture(
+    t, sign(), direct(), token(), inventory(lamp), response(index),
+    response({ ...actionSpec, services: [{ ...service, properties }] }),
+    snapshotReply(), batch(), batch(),
+    snapshotReply(50), response({ code: 0, result: [] }, [], { 'x-uproxy-status': '503' }),
+    snapshotReply(), batch(), batch(), actionAck()
+  )
+  const { id: sessionId } = await login().result
+  await invoke('get_devices', { sessionId })
+  const read = async () => (await invoke('get_readings', { sessionId, target, refreshSpec: false })).services[0]
+  const run = ticket => invoke('invoke_action', { sessionId, invocation: {
+    target, siid: 2, aiid: 3, ticket, inputs: [{ piid: 3, value: 45 }, { piid: 2, value: 5 }],
+  } })
+  const initial = await read()
+  const partial = await read()
+  assert.equal(calls.filter(c => c.url.endsWith('/miotspec/prop/get')).length, 5)
+  assert.equal(partial.properties.length, 29)
+  assert.equal(partial.properties[0].state.value, 50)
+  assert.ok(partial.properties.slice(14).every(row => row.state.kind === 'Unavailable'))
+  assert.equal(partial.actions, undefined)
+  assert.equal(partial.properties[0].control, undefined)
+  assert.deepEqual(await run(initial.actions[0].ticket), { kind: 'Stale' })
+  const recovered = await read()
+  assert.ok(recovered.properties[0].control.ticket)
+  assert.deepEqual(await run(recovered.actions[0].ticket), { kind: 'Acknowledged' })
+  assert.equal(calls.filter(c => c.url.endsWith('/miotspec/action')).length, 1)
+})
+
+async function actionLamp(t, ...steps) {
+  const { invoke, login, calls } = await fixture(
+    t, sign(), renewable(), token(), inventory(lamp), response(index), response(actionSpec), snapshotReply(), ...steps
+  )
+  const { id: sessionId } = await login().result
+  await invoke('get_devices', { sessionId })
+  const read = () => invoke('get_readings', { sessionId, target, refreshSpec: false })
+  const [service] = (await read()).services
+  const [action] = service.actions
+  const inputs = [{ piid: 3, value: 45 }, { piid: 2, value: 5 }]
+  const run = (patch = {}) => invoke('invoke_action', {
+    sessionId, invocation: { target, siid: 2, aiid: 3, ticket: action.ticket, inputs, ...patch },
+  })
+  const change = { target, siid: 2, piid: 3, ticket: service.properties[0].control.ticket, value: 45 }
+  const write = () => invoke('set_property', { sessionId, change })
+  return { action, calls, change, invoke, read, run, sessionId, write }
+}
+
+test('release WASM signs one ordered action and excludes overlapping reads, writes and actions', async (t) => {
+  publicStorage(t)
+  const started = Promise.withResolvers()
+  const late = Promise.withResolvers()
+  const { action, run, read, write, change, calls } = await actionLamp(
+    t, () => { started.resolve(); return late.promise }
+  )
+  assert.deepEqual(action.inputs.map(input => input.piid), [3, 2])
+  assert.deepEqual(action.inputs[1].domain, { kind: 'Range', min: 1, max: 30, step: 1 })
+  for (const patch of [
+    { url: 'https://invalid.example' }, { access: ['write'] }, { target: { ...target, token: 'secret' } },
+    { inputs: [{ piid: 3, value: 45, caller: true }] },
+  ]) await rejects(run(patch), 'InvalidParams')
+  for (const patch of [{ ticket: change.ticket }, { aiid: 1 }, { siid: 1 }, { target: { ...target, specType: null } }]) {
+    assert.deepEqual(await run(patch), { kind: 'Stale' })
+  }
+  const sent = run()
+  await Promise.race([started.promise, sent.then(result => assert.fail(JSON.stringify(result)))])
+  for (const other of [run, write, read]) assert.deepEqual(await other(), { kind: 'Busy' })
+  late.resolve(actionAck())
+  assert.deepEqual(await sent, { kind: 'Acknowledged' })
+  for (const other of [run, write]) assert.deepEqual(await other(), { kind: 'Stale' })
+  const call = calls.at(-1)
+  assert.equal(call.url, 'http://localhost:1304/app/miotspec/action')
+  assert.equal(call.method, 'POST')
+  assert.equal(call.target, 'https://us.api.io.mi.com')
+  assert.match(call.overrides.Cookie, /serviceToken=sample-token;/)
+  assert.deepEqual([...call.fields.keys()], ['_nonce', 'data', 'signature'])
+  assert.deepEqual(JSON.parse(call.fields.get('data')), { params: { did: 'd1', siid: 2, aiid: 3, in: [45, 5] } })
+  const stored = JSON.stringify(await records(store => store.getAll()))
+  assert.ok(!stored.includes(action.ticket))
+  assert.doesNotMatch(stored, /dummy-token|sample-token|d1"|ticket|:45[,}]/)
+})
+
+test('WASM rejects non-integer action values and delayed duplicates cannot consume a new ticket', async (t) => {
+  const values = [0, false, true, '5', NaN, Infinity, -Infinity, 1.5, 31, Number.MAX_SAFE_INTEGER + 1]
+  const { read, run } = await actionLamp(t, ...values.map(() => snapshotReply()), actionAck())
+  let ticket
+  for (const value of values) {
+    const inputs = [{ piid: 3, value: 50 }, { piid: 2, value }]
+    assert.deepEqual(await run(ticket ? { ticket, inputs } : { inputs }), { kind: 'Invalid' })
+    ticket = (await read()).services[0].actions[0].ticket
+    assert.deepEqual(await run(), { kind: 'Stale' })
+  }
+  assert.deepEqual(await run({ ticket }), { kind: 'Acknowledged' })
+})
+
+for (const end of ['expiry', 'redirect', 'lost', 'device', 'account', 'spec', 'region', 'renewal']) {
+  test(`action after ${end} never replays or publishes a stale acknowledgement`, async (t) => {
+    const started = Promise.withResolvers()
+    const late = Promise.withResolvers()
+    const steps = {
+      expiry: [renewed(), token('fresh'), inventory(lamp)], redirect: [], lost: [],
+      device: [inventory()], account: [sign(), direct(), token()],
+      spec: [response(index), response(actionSpec)], region: [],
+      renewal: [expired(), renewed(), token('fresh'), inventory(lamp)],
+    }
+    const { run, invoke, calls, sessionId } = await actionLamp(
+      t, () => { started.resolve(); return late.promise }, ...steps[end]
+    )
+    const sent = run()
+    await Promise.race([started.promise, sent.then(result => assert.fail(JSON.stringify(result)))])
+    if (end === 'device') await invoke('get_device', { sessionId, did: lamp.did })
+    if (end === 'account') await invoke('login', { ...credentials, attempt: attempt(2) })
+    if (end === 'spec') await invoke('get_spec', { sessionId, model, refresh: true })
+    if (end === 'region') await invoke('set_country', { sessionId, country: 'de' })
+    if (end === 'renewal') await invoke('get_devices', { sessionId })
+    if (end === 'lost') late.reject(new Error('private'))
+    else if (end === 'redirect') late.resolve(redirect('https://invalid.example/private'))
+    else late.resolve(end === 'expiry' ? expired() : actionAck())
+    if (end === 'account' || end === 'region') await rejects(sent, 'StaleSession')
+    else {
+      assert.deepEqual(await sent, { kind: end === 'expiry' ? 'Renewed' : 'Unknown' })
+      assert.deepEqual(await run(), { kind: 'Stale' })
+    }
+    assert.equal(calls.filter(c => c.url.endsWith('/miotspec/action')).length, 1)
+  })
+}
+
+test('restored action metadata requires fresh verification and monotonic rollback retires the view', async (t) => {
+  publicStorage(t)
+  let mono = 60_000
+  t.mock.method(performance, 'now', () => mono)
+  const { action } = await actionLamp(t,
+    sign(), direct(), token(), inventory(lamp), snapshotReply(),
+    response(index), response(actionSpec), snapshotReply()
+  )
+  const browser = new Browser()
+  t.after(() => browser.free())
+  await browser.invoke({ command: 'frontend_ready' })
+  const { id: sessionId } = await browser.invoke({ command: 'login', ...credentials, attempt: attempt() })
+  await browser.invoke({ command: 'get_devices', sessionId })
+  const read = refreshSpec => browser.invoke({ command: 'get_readings', sessionId, target, refreshSpec })
+  const run = ticket => browser.invoke({
+    command: 'invoke_action', sessionId,
+    invocation: { target, siid: 2, aiid: 3, ticket, inputs: [{ piid: 3, value: 45 }, { piid: 2, value: 5 }] },
+  })
+  const restored = await read(false)
+  assert.equal(restored.verifySpec, true)
+  assert.equal(restored.services[0].actions, undefined)
+  assert.deepEqual(await run(action.ticket), { kind: 'Stale' })
+  const { ticket } = (await read(true)).services[0].actions[0]
+  assert.notEqual(ticket, action.ticket)
+  mono--
+  assert.deepEqual(await run(ticket), { kind: 'Stale' })
+  mono++
+  assert.deepEqual(await run(ticket), { kind: 'Stale' })
+})

@@ -17,6 +17,10 @@ pub struct Specification {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Service {
+    // Require named fields for control metadata. Serde otherwise accepts
+    // positional arrays, including arrays in place of action definitions.
+    #[serde(flatten, skip_serializing)]
+    _extra: serde::de::IgnoredAny,
     pub iid: u32,
     #[serde(rename(deserialize = "type"))]
     pub urn: String,
@@ -30,6 +34,8 @@ pub struct Service {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Property {
+    #[serde(flatten, skip_serializing)]
+    _extra: serde::de::IgnoredAny,
     pub iid: u32,
     #[serde(rename(deserialize = "type"))]
     pub urn: String,
@@ -96,6 +102,8 @@ pub(super) fn serialize_choice<S: Serializer>(
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Action {
+    #[serde(flatten, skip_serializing)]
+    _extra: serde::de::IgnoredAny,
     pub iid: u32,
     #[serde(rename(deserialize = "type"))]
     pub urn: String,

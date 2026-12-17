@@ -152,10 +152,17 @@ test('the production browser bundle starts, signs in and signs out without persi
     response({
       type: lamp.spec_type,
       services: [{
-        iid: 2, type: 'urn:miot-spec-v2:service:light:00007802',
+        iid: 2, type: 'urn:miot-spec-v2:service:light:00007802:dummy-demo:1', description: 'Light',
         properties: [{
           iid: 1, type: 'urn:miot-spec-v2:property:on:00000006', description: 'Power',
           format: 'bool', access: ['read', 'write'],
+        }, {
+          iid: 16, type: 'urn:miot-spec-v2:property:brightness-delta:00000416:dummy-demo:1',
+          format: 'uint8', unit: 'percentage', access: [], 'value-range': [1, 20, 1],
+        }],
+        actions: [{
+          iid: 2, type: 'urn:miot-spec-v2:action:brightness-up:00002828:dummy-demo:1',
+          description: 'Brightness Up', in: [16], out: [],
         }],
       }],
     }),
@@ -164,9 +171,9 @@ test('the production browser bundle starts, signs in and signs out without persi
   document.querySelector('[data-tip="Refresh"] button').click()
   const button = name => Array.from(document.querySelectorAll('button'))
     .find(el => el.textContent.trim() === name)
-  await waitFor(() => button('Readings'))
+  await waitFor(() => button('Readings & actions'))
   assert.deepEqual(requests.slice(13), ['/app/home/device_list'])
-  button('Readings').click()
+  button('Readings & actions').click()
   await waitFor(() => document.querySelector('app-device-readings dd'))
   assert.equal(document.querySelector('app-device-readings dd').textContent.trim(), 'Off')
   assert.deepEqual(requests.slice(14), [
@@ -188,6 +195,28 @@ test('the production browser bundle starts, signs in and signs out without persi
   await waitFor(() => document.body.textContent.includes('Cloud value matches'))
   assert.equal(document.querySelector('app-device-readings dd').textContent.trim(), 'On')
   assert.deepEqual(requests.slice(17), ['/app/miotspec/prop/set', '/app/miotspec/prop/get'])
+
+  // The action uses a separate ticket from the rotated power control.
+  button('Brightness Up').click()
+  await waitFor(() => document.querySelector('app-device-actions dialog[open] input'))
+  const amount = document.querySelector('app-device-actions input')
+  amount.value = '15'
+  amount.dispatchEvent(new window.Event('input'))
+  await waitFor(() => button('Confirm Brightness Up')?.disabled === false)
+  assert.equal(requests.length, 19)
+  replies.push(
+    response({ code: 0, result: { did: lamp.did, miid: 0, siid: 2, aiid: 2, code: 0, out: [], exe_time: 24 } }),
+    response({ code: 0, result: [{ ...item, value: true }] })
+  )
+  const confirm = button('Confirm Brightness Up')
+  confirm.focus()
+  confirm.click()
+  confirm.click()
+  await waitFor(() => document.body.textContent.includes('Completion unverified') &&
+    document.querySelector('app-property-control input'))
+  assert.ok(document.activeElement === button('Refresh readings'))
+  assert.deepEqual(requests.slice(19), ['/app/miotspec/action', '/app/miotspec/prop/get'])
+  assert.doesNotMatch(document.body.textContent, /dummy-token|dummy.light.demo/)
   button('Sign out').click()
   await waitFor(ready)
   assert.equal(document.querySelector('app-device-readings'), null)
