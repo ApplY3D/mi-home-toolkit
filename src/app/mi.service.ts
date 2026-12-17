@@ -1,7 +1,12 @@
 import { inject, Injectable } from '@angular/core'
-import { AuthService } from './auth.service'
+import { AuthService, type Session } from './auth.service'
 import { command, CommandError } from './command'
 import { GetDevicesResponse } from './types'
+
+type DeviceReply<T> = {
+  session: Session
+  result: { Ok: T } | { Err: { kind: 'CommandInterrupted' } }
+}
 
 // Provided by the device list. A detached card, dialog or queued query must
 // never acquire a newer account or region when its work finally starts.
@@ -13,13 +18,22 @@ export class MiService {
   private async request<T>(name: string, args: Record<string, unknown> = {}) {
     const sessionId = this.sessionId
     if (this.auth.session()?.id !== sessionId) throw new CommandError('StaleSession')
+    const request = { ...args, sessionId }
     try {
-      const result = await command<T>(name, { ...args, sessionId })
+      let result: T
+      if (this.auth.supportsSavedAccounts) {
+        const reply = await command<DeviceReply<T>>(name, request)
+        void this.auth.syncAccount(sessionId, reply.session)
+        if ('Err' in reply.result) throw new CommandError('CommandInterrupted')
+        result = reply.result.Ok
+      } else {
+        result = await command<T>(name, request)
+      }
       if (this.auth.session()?.id !== sessionId) throw new CommandError('StaleSession')
       return result
     } catch (error) {
       if (error instanceof CommandError && error.kind === 'SessionExpired') {
-        this.auth.expire(sessionId, error)
+        await this.auth.expire(sessionId, error)
       }
       throw error
     }

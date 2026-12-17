@@ -1,11 +1,12 @@
 use crate::accounts::{Backend, Prepared, Storage, Write};
 use miio::accounts::{Account, AccountStore, Index, Status};
 use miio::{
-    Answer, Challenge, Device, HttpTransport, LoginIssue, MiCloudProtocol, ReqwestTransport,
-    SessionExpired,
+    Answer, Challenge, Device, HttpTransport, LoginIssue, MiCloudProtocol, QrProgress,
+    RenewalError, ReqwestTransport, SessionExpired,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tokio::sync::oneshot;
 use uuid::Uuid;
@@ -22,11 +23,14 @@ pub enum CommandError {
     InvalidCountry,
     InvalidParams,
     LoginFailed,
+    QrExpired,
+    QrRejected,
     VerificationRequired,
     RateLimited,
     TimedOut,
     TooManyAnswers,
     RequestFailed,
+    CommandInterrupted,
     StorageUnavailable,
     RestoreFailed,
 }
@@ -34,6 +38,8 @@ pub enum CommandError {
 impl CommandError {
     fn login(error: anyhow::Error) -> Self {
         match error.downcast_ref::<LoginIssue>() {
+            Some(LoginIssue::QrExpired) => Self::QrExpired,
+            Some(LoginIssue::QrRejected) => Self::QrRejected,
             Some(LoginIssue::VerificationRequired) => Self::VerificationRequired,
             Some(LoginIssue::RateLimited) => Self::RateLimited,
             Some(LoginIssue::TimedOut) => Self::TimedOut,
@@ -58,9 +64,16 @@ pub struct Prompt {
     challenge: Challenge,
 }
 
+#[derive(Clone, Copy)]
+enum Method {
+    Password,
+    Qr,
+    Restore(Uuid),
+}
+
 struct Attempt {
     id: AttemptId,
-    restoring: Option<Uuid>,
+    method: Method,
     // Replacing or removing the attempt drops both senders. Even a login
     // blocked on HTTP will wake without waiting for its next challenge.
     _cancel: oneshot::Sender<()>,
@@ -71,6 +84,8 @@ struct Attempt {
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct SessionInfo {
     id: u64,
+    // Device replies can arrive out of order during a protected key change.
+    revision: u64,
     country: String,
     account: Option<Uuid>,
     warning: bool,
@@ -96,13 +111,15 @@ struct Inner<T: HttpTransport> {
     sequence: u64,
     attempt: Option<Attempt>,
     // A restored account predates all commands from this frontend. Changing
-    // country gives it a new revision, but keeps the original login order.
+    // country gives it a new ID, but keeps the original login order.
     last_successful_login: u64,
-    revision: u64,
+    last_session_id: u64,
     session: Option<Session<T>>,
     // Use the verification result exactly once, for this session's initial list.
     verified_devices: Option<Vec<Device>>,
     index: Index,
+    // New key -> old key until the index write and cleanup have both settled.
+    replacements: HashMap<Uuid, Uuid>,
     writable: bool,
 }
 
@@ -110,6 +127,9 @@ impl<T: HttpTransport> Inner<T> {
     fn advance(&mut self, id: AttemptId) -> Result<()> {
         if id.frontend != self.frontend || id.sequence <= self.sequence {
             return Err(CommandError::Cancelled);
+        }
+        if let Some(session) = &self.session {
+            session.client.cancel_renewal();
         }
         self.sequence = id.sequence;
         self.attempt = None;
@@ -137,9 +157,10 @@ impl<T: HttpTransport> Inner<T> {
         warning: bool,
     ) -> SessionInfo {
         self.verified_devices = None;
-        self.revision += 1;
+        self.last_session_id += 1;
         let info = SessionInfo {
-            id: self.revision,
+            id: self.last_session_id,
+            revision: 0,
             country,
             account: self.index.selected,
             warning,
@@ -152,6 +173,7 @@ impl<T: HttpTransport> Inner<T> {
     }
 }
 
+#[derive(Clone)]
 pub struct AppState<T: HttpTransport = ReqwestTransport> {
     transport: T,
     inner: Arc<Mutex<Inner<T>>>,
@@ -170,7 +192,8 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
                 sequence: 0,
                 attempt: None,
                 last_successful_login: 0,
-                revision: 0,
+                last_session_id: 0,
+                replacements: HashMap::new(),
                 session: None,
                 verified_devices: None,
                 writable: index.is_ok(),
@@ -210,6 +233,7 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
         state.last_successful_login = 0;
         state.attempt = None;
         if let Some(session) = state.session.take() {
+            session.client.cancel_renewal();
             state.publish(session.client, session.info.country, session.info.warning);
         }
         state.frontend
@@ -236,6 +260,9 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
         // don't let its failure or cancellation revive the signed-out account.
         if id.sequence > state.sequence {
             state.advance(id)?;
+        } else if let Some(session) = &state.session {
+            // A delayed logout can still own the active session after a failed switch.
+            session.client.cancel_renewal();
         }
         state.session = None;
         state.verified_devices = None;
@@ -295,14 +322,14 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
     fn begin(
         &self,
         id: AttemptId,
-        restoring: Option<Uuid>,
+        method: Method,
     ) -> Result<(Login<'_, T>, oneshot::Receiver<()>)> {
         let (cancel, cancelled) = oneshot::channel();
         let mut state = self.inner.lock().unwrap();
         state.advance(id)?;
         state.attempt = Some(Attempt {
             id,
-            restoring,
+            method,
             _cancel: cancel,
             prompt_id: 0,
             reply: None,
@@ -319,7 +346,7 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
         remember: bool,
         notify: impl Fn(Prompt) -> bool + Sync,
     ) -> Result<SessionInfo> {
-        let (login, cancelled) = self.begin(id, None)?;
+        let (login, cancelled) = self.begin(id, Method::Password)?;
         let mut client = MiCloudProtocol::new(self.transport.clone());
         if !client.is_country_supported(&country) {
             return Err(CommandError::InvalidCountry);
@@ -352,6 +379,40 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
             .await
     }
 
+    pub async fn login_qr(
+        &self,
+        id: AttemptId,
+        country: String,
+        remember: bool,
+        notify: impl Fn(QrProgress) -> bool + Sync,
+    ) -> Result<SessionInfo> {
+        let (login, cancelled) = self.begin(id, Method::Qr)?;
+        let mut client = MiCloudProtocol::new(self.transport.clone());
+        if !client.is_country_supported(&country) {
+            return Err(CommandError::InvalidCountry);
+        }
+        let authenticate = async {
+            let devices = client
+                .login_qr(&country, notify)
+                .await
+                .map_err(CommandError::login)?;
+            let save = if remember {
+                self.prepare(&client, &country).await
+            } else {
+                None
+            };
+            Ok::<_, CommandError>((save, devices))
+        };
+        let (save, devices) = tokio::select! {
+            biased;
+            _ = cancelled => return Err(CommandError::Cancelled),
+            result = authenticate => result?,
+        };
+        login
+            .finish(Ok((client, save)), country, remember, Some(devices))
+            .await
+    }
+
     async fn prepare(&self, client: &MiCloudProtocol<T>, country: &str) -> Option<Prepared> {
         let accounts = {
             let state = self.inner.lock().unwrap();
@@ -366,7 +427,7 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
     }
 
     pub async fn restore(&self, id: AttemptId, account_id: Uuid) -> Result<SessionInfo> {
-        let (login, mut cancelled) = self.begin(id, Some(account_id))?;
+        let (login, mut cancelled) = self.begin(id, Method::Restore(account_id))?;
         // A preceding save can replace this exact key while its index write
         // is pending. Check eligibility after that decision, before any read.
         tokio::select! {
@@ -389,21 +450,29 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
         }
         let country = account.country.clone();
         let mut devices = None;
+        let mut renewed = false;
         let verify = async {
             let saved = self
                 .storage
                 .load(account)
                 .await
                 .map_err(|_| CommandError::StorageUnavailable)?;
-            let client = MiCloudProtocol::from_saved_session(self.transport.clone(), saved)
+            let mut client = MiCloudProtocol::from_saved_session(self.transport.clone(), saved)
                 .ok_or(CommandError::StorageUnavailable)?;
-            // An empty list is a valid response. Never use a device RPC to probe a session.
-            match client.get_devices(None, Some(&country)).await {
-                Ok(list) => {
+            match client.verify_saved().await {
+                Ok((list, rotated)) => {
+                    renewed = rotated;
                     devices = Some(list);
-                    Ok(client)
+                    let prepared = if rotated {
+                        self.replace_saved(&client, &country, account_id).await
+                    } else {
+                        None
+                    };
+                    Ok((client, prepared))
                 }
-                Err(error) if error.is::<SessionExpired>() => {
+                Err(RenewalError::RetryLater) => Err(CommandError::RestoreFailed),
+                Err(RenewalError::Superseded) => Err(CommandError::Cancelled),
+                Err(RenewalError::SignIn) => {
                     let write = {
                         let mut state = self.inner.lock().unwrap();
                         state.attempt(id)?;
@@ -412,7 +481,6 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
                     let _ = written(write).await;
                     Err(CommandError::SessionExpired)
                 }
-                Err(_) => Err(CommandError::RestoreFailed),
             }
         };
         let client = tokio::select! {
@@ -420,8 +488,17 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
             _ = cancelled => return Err(CommandError::Cancelled),
             result = verify => result,
         };
-        login
-            .finish(client.map(|client| (client, None)), country, false, devices)
+        login.finish(client, country, renewed, devices).await
+    }
+
+    async fn replace_saved(
+        &self,
+        client: &MiCloudProtocol<T>,
+        country: &str,
+        previous: Uuid,
+    ) -> Option<Prepared> {
+        self.storage
+            .replace(client.saved_session(country)?, Some(previous))
             .await
     }
 
@@ -429,6 +506,10 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
         let write = {
             let mut state = self.inner.lock().unwrap();
             state.advance(id)?;
+            // A stale picker cannot forget a replacement by deleting its old key.
+            if state.replacements.values().any(|&old| old == account_id) {
+                return Err(CommandError::StorageUnavailable);
+            }
             let account = state
                 .index
                 .accounts
@@ -440,6 +521,7 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
             if state.index.selected == Some(account_id) {
                 state.index.selected = None;
                 if let Some(session) = &mut state.session {
+                    session.info.revision += 1;
                     session.info.account = None;
                 }
             }
@@ -481,24 +563,43 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
     }
 
     pub async fn set_country(&self, id: u64, country: String) -> Result<SessionInfo> {
-        let snapshot = self.inner.lock().unwrap().session(id)?.clone();
-        if !snapshot.client.is_country_supported(&country) {
-            return Err(CommandError::InvalidCountry);
-        }
-        let prepared = if snapshot.info.account.is_some() {
-            self.prepare(&snapshot.client, &country).await
+        let snapshot = {
+            let mut state = self.inner.lock().unwrap();
+            let current = state.session(id)?;
+            if !current.client.is_country_supported(&country) {
+                return Err(CommandError::InvalidCountry);
+            }
+            current.client.cancel_renewal();
+            let snapshot = current.clone();
+            // Interrupt the poll before a protected-store prompt can block.
+            if state
+                .attempt
+                .as_ref()
+                .is_some_and(|a| matches!(a.method, Method::Qr))
+            {
+                state.attempt = None;
+            }
+            snapshot
+        };
+        let prepared = if let Some(previous) = snapshot.info.account {
+            self.replace_saved(&snapshot.client, &country, previous)
+                .await
         } else {
             None
         };
         let change = {
             let mut state = self.inner.lock().unwrap();
-            if state.session(id)?.info.account != snapshot.info.account {
+            let current = state.session(id)?;
+            if current.info.account != snapshot.info.account
+                || !Arc::ptr_eq(&current.client, &snapshot.client)
+            {
                 return Err(CommandError::StaleSession);
             }
+            current.client.cancel_renewal();
             if state
                 .attempt
                 .as_ref()
-                .is_some_and(|a| a.restoring.is_some())
+                .is_some_and(|a| matches!(a.method, Method::Restore(_) | Method::Qr))
             {
                 state.attempt = None;
             }
@@ -524,17 +625,30 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
         restored: Option<Uuid>,
         warning: bool,
     ) -> Change {
-        let previous = state.index.selected;
-        state.index.selected = prepared.as_ref().map(Prepared::id).or(restored);
-        let obsolete = prepared.as_ref().and_then(Prepared::previous);
-        let write =
-            (previous.is_some() || state.index.selected.is_some()).then(|| self.commit(prepared));
+        let (write, obsolete) = self.select_account(state, prepared, restored);
         let info = state.publish(client, country, warning || !state.writable);
         Change {
             info,
             write,
             obsolete,
         }
+    }
+
+    fn select_account(
+        &self,
+        state: &mut Inner<T>,
+        prepared: Option<Prepared>,
+        restored: Option<Uuid>,
+    ) -> (Option<Write>, Option<Uuid>) {
+        let previous = state.index.selected;
+        state.index.selected = prepared.as_ref().map(Prepared::id).or(restored);
+        let obsolete = prepared.as_ref().and_then(Prepared::previous);
+        if let (Some(save), Some(old)) = (&prepared, obsolete) {
+            state.replacements.insert(save.id(), old);
+        }
+        let write =
+            (previous.is_some() || state.index.selected.is_some()).then(|| self.commit(prepared));
+        (write, obsolete)
     }
 
     fn commit(&self, prepared: Option<Prepared>) -> Write {
@@ -558,6 +672,7 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
                 } else if state.index.selected == Some(save.id()) {
                     state.index.selected = None;
                     if let Some(session) = &mut state.session {
+                        session.info.revision += 1;
                         session.info.account = None;
                         session.info.warning = true;
                     }
@@ -569,23 +684,41 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
         })
     }
 
+    async fn finish_replacement(self, write: Write, old: Uuid, new: Uuid) {
+        let installed = written(write).await.is_ok();
+        let failed = installed && self.remove(old).await.is_err();
+        let mut state = self.inner.lock().unwrap();
+        state.replacements.remove(&new);
+        if let Some(current) = &mut state.session {
+            if installed && current.info.account == Some(new) {
+                // Even successful cleanup changes what the picker should show.
+                current.info.revision += 1;
+                current.info.warning |= failed;
+            }
+        }
+    }
+
     async fn persist(&self, change: Change) -> Result<SessionInfo> {
         let Some(write) = change.write else {
             return Ok(change.info);
         };
-        let failed = match (written(write).await, change.obsolete) {
-            (Err(_), _) => true,
-            (Ok(()), Some(old)) => self.remove(old).await.is_err(),
-            (Ok(()), None) => false,
-        };
-        let mut state = self.inner.lock().unwrap();
-        let current = state
-            .session
-            .as_mut()
-            .filter(|s| s.info.id == change.info.id)
-            .ok_or(CommandError::StaleSession)?;
-        current.info.warning |= failed;
-        Ok(current.info.clone())
+        let info = change.info;
+        if let (Some(old), Some(new)) = (change.obsolete, info.account) {
+            // Publication has committed. Dropping the IPC future must not
+            // strand a key in Removing or suppress a late storage warning.
+            tokio::spawn(self.clone().finish_replacement(write, old, new))
+                .await
+                .map_err(|_| CommandError::StorageUnavailable)?;
+        } else if written(write).await.is_err() {
+            let mut state = self.inner.lock().unwrap();
+            if let Some(current) = &mut state.session {
+                if current.info.id == info.id && !current.info.warning {
+                    current.info.revision += 1;
+                    current.info.warning = true;
+                }
+            }
+        }
+        Ok(self.inner.lock().unwrap().session(info.id)?.info.clone())
     }
 
     pub async fn get_devices(&self, id: u64) -> Result<Vec<Device>> {
@@ -596,16 +729,20 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
                 return Ok(devices);
             }
         }
-        self.request(id, async |s| {
-            s.client.get_devices(None, Some(&s.info.country)).await
-        })
+        self.request(
+            id,
+            async |s| s.client.get_devices(None, Some(&s.info.country)).await,
+            |list| Ok(list.to_vec()),
+        )
         .await
     }
 
     pub async fn get_device(&self, id: u64, did: &str) -> Result<Vec<Device>> {
-        self.request(id, async |s| {
-            s.client.get_device(did, Some(&s.info.country)).await
-        })
+        self.request(
+            id,
+            async |s| s.client.get_device(did, Some(&s.info.country)).await,
+            |list| Ok(list.iter().filter(|d| d.matches_id(did)).cloned().collect()),
+        )
         .await
     }
 
@@ -620,12 +757,66 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
             .map(serde_json::from_str)
             .transpose()
             .map_err(|_| CommandError::InvalidParams)?;
-        self.request(id, async |s| {
-            s.client
-                .call_device(did, method, params, Some(&s.info.country))
-                .await
-        })
+        self.request(
+            id,
+            async |s| {
+                s.client
+                    .call_device(did, method, params, Some(&s.info.country))
+                    .await
+            },
+            |_| Err(CommandError::CommandInterrupted),
+        )
         .await
+    }
+
+    pub async fn session_info(&self, id: u64) -> Result<SessionInfo> {
+        self.storage.flush_index().await;
+        Ok(self.inner.lock().unwrap().session(id)?.info.clone())
+    }
+
+    // Renewal preserves the UI session ID and its device cache. The identity
+    // and region are unchanged, but the protected record can get a new key.
+    async fn publish_renewal(
+        &self,
+        snapshot: &Session<T>,
+        sequence: u64,
+        fresh: MiCloudProtocol<T>,
+    ) -> bool {
+        let previous = snapshot.info.account;
+        let prepared = match previous {
+            Some(id) => self.replace_saved(&fresh, &snapshot.info.country, id).await,
+            None => None,
+        };
+        let change = {
+            let mut state = self.inner.lock().unwrap();
+            let Ok(current) = state.session(snapshot.info.id) else {
+                return false;
+            };
+            if state.sequence != sequence
+                || state.attempt.is_some()
+                || current.info.account != previous
+                || !Arc::ptr_eq(&current.client, &snapshot.client)
+            {
+                return false;
+            }
+            let mut info = current.info.clone();
+            info.warning |= previous.is_some() && prepared.is_none();
+            let (write, obsolete) = self.select_account(&mut state, prepared, None);
+            info.account = state.index.selected;
+            if previous.is_some() {
+                info.revision += 1;
+            }
+            state.session = Some(Session {
+                client: Arc::new(fresh),
+                info: info.clone(),
+            });
+            Change {
+                info,
+                write,
+                obsolete,
+            }
+        };
+        self.persist(change).await.is_ok()
     }
 
     /// Take the client and region together. Never hold the state mutex while
@@ -634,27 +825,60 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
         &self,
         id: u64,
         run: impl AsyncFnOnce(&Session<T>) -> anyhow::Result<R>,
+        recover: impl FnOnce(&[Device]) -> Result<R>,
     ) -> Result<R> {
-        let snapshot = {
+        let (snapshot, sequence) = {
             let mut state = self.inner.lock().unwrap();
             let session = state.session(id)?.clone();
             state.verified_devices = None;
-            session
+            (session, state.sequence)
         };
         let result = run(&snapshot).await;
-        let expired = {
+        let renewal = {
+            let state = self.inner.lock().unwrap();
+            let current = state.session(id)?;
+            let error = match result {
+                Ok(value) => return Ok(value),
+                Err(error) => error,
+            };
+            let expired = error
+                .downcast_ref::<SessionExpired>()
+                .ok_or(CommandError::RequestFailed)?;
+            if snapshot.client.can_renew()
+                && (state.sequence != sequence || state.attempt.is_some())
+            {
+                return Err(CommandError::StaleSession);
+            }
+            // Register before unlocking so logout, reload or a country change
+            // can cancel this operation even before its first poll.
+            snapshot.client.renew(
+                expired,
+                &current.client,
+                &snapshot.info.country,
+                async |fresh| self.publish_renewal(&snapshot, sequence, fresh).await,
+            )
+        };
+        let outcome = renewal.await;
+        let write = {
             let mut state = self.inner.lock().unwrap();
-            let account = state.session(id)?.info.account;
-            match result {
-                Err(error) if error.is::<SessionExpired>() => {
+            let current = state.session(id)?;
+            match outcome {
+                Ok(list) => return recover(&list),
+                Err(RenewalError::Superseded) => return Err(CommandError::StaleSession),
+                Err(RenewalError::RetryLater) => return Err(CommandError::RequestFailed),
+                Err(RenewalError::SignIn) => {
+                    if !Arc::ptr_eq(&current.client, &snapshot.client)
+                        || (snapshot.client.can_renew() && state.sequence != sequence)
+                    {
+                        return Err(CommandError::StaleSession);
+                    }
+                    let account = current.info.account;
                     state.session = None;
                     account.map(|id| self.expire(&mut state, id))
                 }
-                Err(_) => return Err(CommandError::RequestFailed),
-                Ok(value) => return Ok(value),
             }
         };
-        if let Some(write) = expired {
+        if let Some(write) = write {
             let _ = written(write).await;
         }
         Err(CommandError::SessionExpired)
@@ -697,7 +921,7 @@ impl<T: HttpTransport> Login<'_, T> {
         &self,
         result: Result<(MiCloudProtocol<T>, Option<Prepared>)>,
         country: String,
-        remember: bool,
+        save_requested: bool,
         devices: Option<Vec<Device>>,
     ) -> Result<SessionInfo>
     where
@@ -706,10 +930,13 @@ impl<T: HttpTransport> Login<'_, T> {
         // Cancellation can race even a successful final HTTP or keyring response.
         let change = {
             let mut state = self.state.inner.lock().unwrap();
-            let restored = state.attempt(self.id)?.restoring;
+            let restored = match state.attempt(self.id)?.method {
+                Method::Restore(id) => Some(id),
+                _ => None,
+            };
             state.attempt = None;
             let (client, prepared) = result?;
-            let warning = remember && prepared.is_none();
+            let warning = save_requested && prepared.is_none();
             if restored.is_some_and(|id| {
                 state
                     .index
@@ -724,7 +951,7 @@ impl<T: HttpTransport> Login<'_, T> {
                 Arc::new(client),
                 country,
                 prepared,
-                restored,
+                restored.filter(|_| !save_requested),
                 warning,
             );
             state.verified_devices = devices;

@@ -10,6 +10,7 @@ anyhow = "1.0.82"
 base64 = "0.22.0"
 hmac = "0.10.0"
 md-5 = "0.10"
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 rand = "0.8.5"
 regex = "1.11.3"
 serde = {version = "1.0.198", features = ["derive"]}
@@ -28,9 +29,10 @@ gloo-timers = {version = "0.4", features = ["futures"]}
 uuid = {version = "1.17.0", features = ["js"]}
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+cookie_store = { version = "0.21", default-features = false }
 log = "0.4"
 reqwest = {version = "0.12.4", features = ["cookies", "blocking", "json"]}
 tokio = {version = "1.37.0", features = ["time"]}
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-tokio = {version = "1.37.0", features = ["rt", "test-util"]}
+tokio = {version = "1.37.0", features = ["io-util", "net", "rt", "test-util"]}

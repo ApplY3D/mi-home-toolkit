@@ -8,6 +8,7 @@ export type Prompt = {
     | { kind: 'ChooseDelivery'; options: Delivery[]; default: Delivery | null }
     | { kind: 'Verification'; channel: Delivery; retry: boolean }
 }
+export type QrProgress = { kind: 'Scan'; image: string } | { kind: 'Verifying' }
 export type Answer =
   | { kind: 'Refresh' }
   | { kind: 'Select'; channel: Delivery }
@@ -15,10 +16,10 @@ export type Answer =
 
 export interface Platform {
   supportsSavedAccounts: boolean
-  dispatch<T>(
+  dispatch<T, Event = Prompt>(
     name: string,
     args?: Record<string, unknown>,
-    prompts?: (prompt: Prompt) => void
+    prompts?: (prompt: Event) => void
   ): Promise<T>
   observeTheme(update: (theme: 'light' | 'dark') => void): void | Promise<void>
 }

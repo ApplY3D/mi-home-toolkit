@@ -22,7 +22,7 @@ impl CookieJar for LoginCookies {
         let Ok(cookie) = Cookie::parse(value, url) else {
             return;
         };
-        // The only shared suffix of the two allowed login origins is .com.
+        // Never share a cookie across the Xiaomi account and STS domains.
         if matches!(&cookie.domain, CookieDomain::Suffix(d) if !d.contains('.')) {
             return;
         }
@@ -56,6 +56,7 @@ impl Drop for Pending {
     }
 }
 
+#[derive(Clone)]
 pub struct BrowserTransport;
 
 impl HttpTransport for BrowserTransport {

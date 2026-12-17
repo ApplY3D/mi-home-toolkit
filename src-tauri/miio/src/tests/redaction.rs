@@ -35,6 +35,7 @@ async fn login_and_cloud_errors_and_desktop_logs_do_not_leak_secrets() {
         200,
         r#"{"notificationUrl":"https://account.xiaomi.com/fe/service/identity/authStart?context=SENTINEL-context"}"#,
     );
+    responses[7] = end().set_cookie("passToken=SENTINEL-pass; Path=/");
     responses[8] = response(200, "ok").set_cookie("serviceToken=SENTINEL-token; Path=/");
     responses.extend([
         response(426, r#"{"message":"SENTINEL-response"}"#),
@@ -63,6 +64,14 @@ async fn login_and_cloud_errors_and_desktop_logs_do_not_leak_secrets() {
         mi.get_devices(None, None).await.unwrap_err(),
         "Invalid device list",
     );
+    mi.transport
+        .append_failure(crate::TransportError::Connection);
+    let renewal = mi
+        .renew(&crate::SessionExpired, &mi, "cn", async |_| {
+            panic!("unexpected publication")
+        })
+        .await;
+    assert_eq!(renewal.unwrap_err(), crate::RenewalError::RetryLater);
     mi.transport.append_failure(crate::TransportError::Request);
     assert_safe(mi.get_devices(None, None).await.unwrap_err(), "network");
 

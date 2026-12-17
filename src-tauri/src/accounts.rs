@@ -150,6 +150,7 @@ impl Queue {
     }
 }
 
+#[derive(Clone)]
 pub struct Storage {
     secrets: Queue,
     metadata: Queue,
@@ -179,16 +180,10 @@ impl Storage {
     }
 
     pub async fn prepare(&self, session: SavedSession, accounts: Vec<Account>) -> Option<Prepared> {
-        let account = Account {
-            id: Uuid::new_v4(),
-            suffix: session.suffix().into(),
-            country: session.country().into(),
-            status: Status::Ready,
-        };
         // A masked suffix is a display hint, never proof of identity.
         let mut previous = None;
         for candidate in accounts {
-            if candidate.status != Status::Removing && candidate.suffix == account.suffix {
+            if candidate.status != Status::Removing && candidate.suffix == session.suffix() {
                 let id = candidate.id;
                 if self
                     .load(candidate)
@@ -200,8 +195,19 @@ impl Storage {
                 }
             }
         }
+        self.replace(session, previous).await
+    }
+
+    // Renewals already know which record issued the credential. Never scan
+    // other accounts or write over the last usable key in place.
+    pub async fn replace(&self, session: SavedSession, previous: Option<Uuid>) -> Option<Prepared> {
         let mut pending = Prepared {
-            account,
+            account: Account {
+                id: Uuid::new_v4(),
+                suffix: session.suffix().into(),
+                country: session.country().into(),
+                status: Status::Ready,
+            },
             previous,
             secrets: Some(self.secrets.clone()),
         };
@@ -258,7 +264,12 @@ impl AccountStore for Storage {
     }
 
     async fn save(&self, id: Uuid, session: SavedSession) -> Result<(), ()> {
-        let bytes = serde_json::to_vec(&Record { id, session }).map_err(|_| ())?;
+        let mut record = Record { id, session };
+        let mut bytes = serde_json::to_vec(&record).map_err(|_| ())?;
+        if bytes.len() > MAX_SECRET {
+            record.session.discard_pass_token();
+            bytes = serde_json::to_vec(&record).map_err(|_| ())?;
+        }
         if bytes.len() > MAX_SECRET {
             return Err(());
         }

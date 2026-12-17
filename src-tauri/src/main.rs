@@ -5,7 +5,7 @@ mod accounts;
 mod state;
 
 use accounts::DesktopStore;
-use miio::{accounts::Account, Answer, Device, ReqwestTransport};
+use miio::{accounts::Account, Answer, Device, QrProgress, ReqwestTransport};
 use serde_json::Value;
 use state::{AppState, AttemptId, CommandError, Prompt, SessionInfo, Startup};
 use std::sync::Arc;
@@ -31,6 +31,21 @@ async fn login(
     state
         .login(attempt, &email, &password, country, remember, |prompt| {
             prompts.send(prompt).is_ok()
+        })
+        .await
+}
+
+#[tauri::command]
+async fn login_qr(
+    state: State<'_, AppState>,
+    attempt: AttemptId,
+    country: String,
+    remember: bool,
+    prompts: Channel<QrProgress>,
+) -> Result<SessionInfo, CommandError> {
+    state
+        .login_qr(attempt, country, remember, |progress| {
+            prompts.send(progress).is_ok()
         })
         .await
 }
@@ -96,12 +111,34 @@ async fn set_country(
     state.set_country(session_id, country).await
 }
 
+// A protected credential rotation may change the picker's opaque key. Keep
+// session metadata outside the untrusted RPC value, even for JSON null.
+#[derive(serde::Serialize)]
+struct DeviceReply<T> {
+    session: SessionInfo,
+    result: Result<T, CommandError>,
+}
+
+async fn device_reply<T>(
+    state: &AppState,
+    session_id: u64,
+    result: Result<T, CommandError>,
+) -> Result<DeviceReply<T>, CommandError> {
+    match result {
+        Ok(_) | Err(CommandError::CommandInterrupted) => Ok(DeviceReply {
+            session: state.session_info(session_id).await?,
+            result,
+        }),
+        Err(error) => Err(error),
+    }
+}
+
 #[tauri::command]
 async fn get_devices(
     state: State<'_, AppState>,
     session_id: u64,
-) -> Result<Vec<Device>, CommandError> {
-    state.get_devices(session_id).await
+) -> Result<DeviceReply<Vec<Device>>, CommandError> {
+    device_reply(&state, session_id, state.get_devices(session_id).await).await
 }
 
 #[tauri::command]
@@ -109,8 +146,8 @@ async fn get_device(
     state: State<'_, AppState>,
     session_id: u64,
     did: String,
-) -> Result<Vec<Device>, CommandError> {
-    state.get_device(session_id, &did).await
+) -> Result<DeviceReply<Vec<Device>>, CommandError> {
+    device_reply(&state, session_id, state.get_device(session_id, &did).await).await
 }
 
 #[tauri::command]
@@ -120,10 +157,11 @@ async fn call_device(
     did: String,
     method: String,
     params: Option<String>,
-) -> Result<Value, CommandError> {
-    state
+) -> Result<DeviceReply<Value>, CommandError> {
+    let result = state
         .call_device(session_id, &did, &method, params.as_deref())
-        .await
+        .await;
+    device_reply(&state, session_id, result).await
 }
 
 fn main() {
@@ -159,6 +197,7 @@ fn main() {
             restore_account,
             forget_account,
             login,
+            login_qr,
             cancel_login,
             answer_challenge,
             logout,

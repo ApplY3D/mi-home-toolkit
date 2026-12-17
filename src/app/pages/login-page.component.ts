@@ -8,7 +8,7 @@ import { IconComponent } from '../icon/icon.component'
 @Component({
   template: `
     <form class="flex flex-col gap-2 w-80" (ngSubmit)="login()" [formGroup]="form">
-      @if (auth.supportsSavedAccounts && auth.accounts().length) {
+      @if (!auth.qr() && auth.supportsSavedAccounts && auth.accounts().length) {
         <fieldset
           class="flex flex-col gap-2"
           [disabled]="auth.loading() || !!auth.forgetting()"
@@ -55,72 +55,112 @@ import { IconComponent } from '../icon/icon.component'
             computer.
           </p>
         </fieldset>
-        <div class="divider text-sm">Sign in with a password</div>
+        <div class="divider text-sm">Sign in to another account</div>
       }
-      <fieldset
-        class="flex flex-col gap-2"
-        [disabled]="auth.loading() || !!auth.forgetting()"
-      >
-        <label class="input flex items-center gap-2">
-          <span class="label"><app-icon icon="email" class="w-4 h-4" /></span>
-          <input
-            formControlName="email"
-            type="text"
-            placeholder="Email/Phone/Xiaomi Account"
-            autocomplete="username"
-            autocorrect="off"
-            autocapitalize="none"
-          />
-        </label>
-        <label class="input flex items-center gap-2">
-          <span class="label"><app-icon icon="password" class="w-4 h-4" /></span>
-          <input
-            formControlName="password"
-            type="password"
-            placeholder="Password"
-            autocomplete="current-password"
-          />
-        </label>
-
-        <select class="select" formControlName="country" aria-label="Server location">
-          @for (country of auth.countries(); track country[0]) {
-            <option [value]="country[0]">{{ country[1] }}</option>
+      @if (auth.qr(); as qr) {
+        <section class="flex flex-col gap-3 text-center">
+          <h2 class="font-semibold">Sign in with QR code</h2>
+          <p class="text-sm">
+            Device server · {{ auth.countryName(form.controls.country.value) }}
+          </p>
+          <div role="status" class="text-sm">
+            @if (qr.kind === 'Scan') {
+              <img
+                class="mx-auto mb-3"
+                width="256"
+                height="256"
+                [src]="qr.image"
+                alt="Xiaomi sign-in QR code"
+              />
+              Scan with the Xiaomi Home app and confirm sign-in on your phone. Keep this
+              code private.
+            } @else if (qr.kind !== 'Stopped') {
+              <span class="loading loading-spinner loading-xs"></span>
+              {{
+                qr.kind === 'Loading'
+                  ? 'Getting a code…'
+                  : 'Approved. Checking your session…'
+              }}
+            }
+          </div>
+          @if (qr.kind === 'Scan' || qr.kind === 'Stopped') {
+            <button type="button" class="btn" (click)="loginQr()">Get a new code</button>
           }
-          <option disabled>If not listed, try matching from above</option>
-        </select>
-
-        @if (auth.supportsSavedAccounts) {
-          <label class="label my-1">
-            <input
-              class="checkbox checkbox-sm"
-              type="checkbox"
-              formControlName="remember"
-            />
-            Remember me on this computer
-          </label>
-        }
-
-        <button
-          [disabled]="form.invalid || auth.loading()"
-          type="submit"
-          class="btn w-full"
+          <button type="button" class="btn btn-ghost" (click)="auth.cancel()">
+            {{ auth.loading() ? 'Cancel and use password' : 'Use password' }}
+          </button>
+        </section>
+      } @else {
+        <fieldset
+          class="flex flex-col gap-2"
+          [disabled]="auth.loading() || !!auth.forgetting()"
         >
-          @if (auth.loading() && !auth.restoring()) {
-            <span class="loading loading-spinner loading-xs"></span>
-          } @else {
-            <app-icon icon="login" class="w-4 h-4" />
+          <label class="input flex items-center gap-2">
+            <span class="label"><app-icon icon="email" class="w-4 h-4" /></span>
+            <input
+              formControlName="email"
+              type="text"
+              placeholder="Email/Phone/Xiaomi Account"
+              autocomplete="username"
+              autocorrect="off"
+              autocapitalize="none"
+            />
+          </label>
+          <label class="input flex items-center gap-2">
+            <span class="label"><app-icon icon="password" class="w-4 h-4" /></span>
+            <input
+              formControlName="password"
+              type="password"
+              placeholder="Password"
+              autocomplete="current-password"
+            />
+          </label>
+
+          <select class="select" formControlName="country" aria-label="Server location">
+            @for (country of auth.countries(); track country[0]) {
+              <option [value]="country[0]">{{ country[1] }}</option>
+            }
+            <option disabled>If not listed, try matching from above</option>
+          </select>
+
+          @if (auth.supportsSavedAccounts) {
+            <label class="label my-1">
+              <input
+                class="checkbox checkbox-sm"
+                type="checkbox"
+                formControlName="remember"
+              />
+              Remember me on this computer
+            </label>
           }
-          Login
-        </button>
-      </fieldset>
-      @if (auth.loading()) {
-        @if (auth.restoring()) {
-          <p role="status" class="text-sm text-center">Checking saved session…</p>
+
+          <button
+            [disabled]="form.invalid || auth.loading()"
+            type="submit"
+            class="btn w-full"
+          >
+            @if (auth.loading() && !auth.restoring()) {
+              <span class="loading loading-spinner loading-xs"></span>
+            } @else {
+              <app-icon icon="login" class="w-4 h-4" />
+            }
+            Login
+          </button>
+          <button type="button" class="btn btn-ghost" (click)="loginQr()">
+            Sign in with QR code
+          </button>
+        </fieldset>
+        @if (auth.loading()) {
+          @if (auth.restoring()) {
+            <p role="status" class="text-sm text-center">Checking saved session…</p>
+          }
+          <button type="button" class="btn" (click)="auth.cancel()">
+            Cancel sign-in
+          </button>
+        } @else if (auth.session()) {
+          <a routerLink="/devices" class="btn btn-link">Return to devices</a>
+          <button type="button" class="btn" (click)="auth.logout()">Sign out</button>
         }
-        <button type="button" class="btn" (click)="auth.cancel()">Cancel sign-in</button>
-      } @else if (auth.session()) {
-        <a routerLink="/devices" class="btn btn-link">Return to devices</a>
-        <button type="button" class="btn" (click)="auth.logout()">Sign out</button>
       }
 
       @if (auth.notice(); as notice) {
@@ -242,6 +282,14 @@ export class LoginPageComponent implements OnDestroy {
     country: ['cn', Validators.required],
     remember: false,
   })
+
+  loginQr() {
+    const { country, remember, password } = this.form.controls
+    if (country.invalid || this.auth.forgetting()) return
+    if (this.auth.loading() && this.auth.qr()?.kind !== 'Scan') return
+    password.reset()
+    return this.auth.loginQr(country.value, remember.value)
+  }
 
   login() {
     if (this.form.invalid || this.auth.loading() || this.auth.forgetting()) return

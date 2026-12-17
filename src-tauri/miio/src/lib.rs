@@ -10,12 +10,14 @@ use uuid::Uuid;
 use web_time::{SystemTime, UNIX_EPOCH};
 
 pub mod accounts;
+mod renewal;
+pub use renewal::RenewalError;
 mod session;
 pub use session::SavedSession;
 use session::{AGENT_PREFIX, AGENT_SUFFIX};
 
 mod login;
-pub use login::{Answer, Challenge, Delivery, LoginIssue};
+pub use login::{Answer, Challenge, Delivery, LoginIssue, QrProgress};
 
 pub mod transport;
 pub use transport::{CookieJar, HttpRequest, HttpResponse, HttpTransport, TransportError};
@@ -40,6 +42,8 @@ impl std::error::Error for SessionExpired {}
 struct Session {
     user_id: String,
     service_token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pass_token: Option<String>,
     ssecurity: Vec<u8>,
 }
 
@@ -81,6 +85,7 @@ pub const COUNTRIES: &[(&str, &str)] = &[
 pub struct MiCloudProtocol<T: HttpTransport> {
     transport: T,
     session: Option<Session>,
+    renewal: renewal::Renewal,
     country: String,
     user_agent: String,
     client_id: String,
@@ -92,7 +97,7 @@ struct DeviceListResponse {
     list: Vec<Device>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Device {
     #[serde(rename = "adminFlag")]
     admin_flag: Number,
@@ -126,6 +131,12 @@ pub struct Device {
     uid: Number,
 }
 
+impl Device {
+    pub fn matches_id(&self, did: &str) -> bool {
+        self.did == did
+    }
+}
+
 // Keep Debug useful to callers of Result::unwrap_err without dumping device
 // tokens, passwords, local network details or identifiers.
 impl std::fmt::Debug for Device {
@@ -149,6 +160,7 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
         Self {
             transport,
             session: None,
+            renewal: Default::default(),
             country: "cn".to_string(),
             user_agent: format!("{AGENT_PREFIX}{agent_id}{AGENT_SUFFIX}"),
             client_id,
@@ -216,7 +228,10 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
         self.transport
             .execute(req.header("User-Agent", &self.user_agent))
             .await
-            .map_err(|err| anyhow!("{stage}: {err}"))
+            .map_err(|err| {
+                let message = format!("{stage}: {err}");
+                anyhow!(err).context(message)
+            })
     }
 
     async fn request(

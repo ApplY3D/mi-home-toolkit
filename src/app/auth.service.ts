@@ -3,14 +3,20 @@ import { Router } from '@angular/router'
 import { QueryClient } from '@tanstack/angular-query-experimental'
 import { command, CommandError } from './command'
 import { platform } from './platform/platform'
-import type { Answer, Attempt, Prompt } from './platform/types'
+import type { Answer, Attempt, Prompt, QrProgress } from './platform/types'
 
 export type { Prompt } from './platform/types'
 
 const saveWarning =
   'Signed in, but saved accounts could not be updated. Check your system credential store.'
 
-type Session = { id: number; country: string; account: string | null; warning: boolean }
+export type Session = {
+  id: number
+  revision: number
+  country: string
+  account: string | null
+  warning: boolean
+}
 type Account = {
   id: string
   suffix: string
@@ -48,6 +54,7 @@ export class AuthService {
   countries = signal<[string, string][]>([])
   loading = computed(() => !!this.active())
   prompt = signal<Prompt | null>(null)
+  qr = signal<QrProgress | { kind: 'Loading' | 'Stopped' } | null>(null)
   notice = signal('')
 
   async init() {
@@ -87,7 +94,16 @@ export class AuthService {
     }
   }
 
+  private async switchSession(session: Session | null) {
+    const previous = this.session()
+    this.replaceSession(session)
+    // An outgoing saved session may have rotated before its last reply arrived.
+    if (previous?.account || previous?.warning || session?.account || session?.warning)
+      await this.refreshAccounts()
+  }
+
   private async refreshAccounts() {
+    if (!this.supportsSavedAccounts) return
     // The picker outlives sign-out. Only a newer read or frontend supersedes it.
     const frontend = this.frontend
     const read = ++this.accountRead
@@ -100,7 +116,8 @@ export class AuthService {
       if (
         this.frontend === frontend &&
         this.accountRead === read &&
-        this.sequence === sequence
+        this.sequence === sequence &&
+        !this.notice()
       )
         this.notice.set('Could not refresh saved accounts.')
     }
@@ -114,6 +131,7 @@ export class AuthService {
     const attempt = this.nextAttempt()
     this.active.set(attempt)
     this.prompt.set(null)
+    this.qr.set(null)
     this.notice.set('')
     this.lastPrompt = 0
     this.retry.set(null)
@@ -146,6 +164,19 @@ export class AuthService {
     )
   }
 
+  loginQr(country: string, remember: boolean) {
+    const attempt = this.begin()
+    this.qr.set({ kind: 'Loading' })
+    // Each command owns its channel. Never accept a late image from an old ticket.
+    const progress = (event: QrProgress) => {
+      if (this.active() === attempt && this.qr()?.kind !== 'Verifying') this.qr.set(event)
+    }
+    return this.signIn(
+      attempt,
+      command<Session, QrProgress>('login_qr', { attempt, country, remember }, progress)
+    )
+  }
+
   restore(accountId: string) {
     const attempt = this.begin()
     this.restoring.set(accountId)
@@ -162,9 +193,15 @@ export class AuthService {
     } catch (error) {
       if (this.active() !== attempt) return
       const accountId = this.restoring()
+      const qr = this.qr()
       this.resetAttempt()
       if (!(error instanceof CommandError) || error.kind === 'Cancelled') return
-      this.notice.set(error.message)
+      if (qr) this.qr.set({ kind: 'Stopped' })
+      this.notice.set(
+        qr && error.kind === 'LoginFailed'
+          ? 'Could not verify QR sign-in. Check your connection or use your password.'
+          : error.message
+      )
       if (accountId && error.kind === 'SessionExpired') {
         this.markExpired(accountId)
       } else if (accountId) {
@@ -174,21 +211,13 @@ export class AuthService {
     }
     if (this.active() !== attempt) {
       // Cancel may have reconciled a published session before cleanup finished.
-      if (
-        this.frontend === attempt.frontend &&
-        this.sequence === attempt.sequence &&
-        this.session()?.id === session.id
-      ) {
-        this.session.set(session)
-        if (session.warning) this.notice.set(saveWarning)
-        if (session.account || session.warning) await this.refreshAccounts()
-      }
+      if (this.frontend === attempt.frontend && this.sequence === attempt.sequence)
+        await this.syncAccount(session.id, session)
       return
     }
     this.resetAttempt()
-    this.replaceSession(session)
-    if (session.account || session.warning) await this.refreshAccounts()
-    if (this.sequence === attempt.sequence && this.session() === session)
+    await this.switchSession(session)
+    if (this.sequence === attempt.sequence && this.session()?.id === session.id)
       await this.router.navigateByUrl('/devices')
   }
 
@@ -234,9 +263,15 @@ export class AuthService {
     this.active.set(null)
     this.restoring.set(null)
     this.prompt.set(null)
+    this.qr.set(null)
   }
 
   cancel(prompt?: Prompt) {
+    if (!prompt && this.qr()?.kind === 'Stopped') {
+      this.qr.set(null)
+      this.notice.set('')
+      return
+    }
     const attempt = this.active()
     if (!attempt || (prompt && this.prompt() !== prompt)) return
     const previous = this.session()
@@ -246,15 +281,23 @@ export class AuthService {
       promptId: prompt?.id,
     }).then(
       async (completed) => {
-        if (this.sequence !== attempt.sequence || this.session() !== previous) return
+        if (
+          this.frontend !== attempt.frontend ||
+          this.sequence !== attempt.sequence ||
+          this.session()?.id !== previous?.id
+        )
+          return
         if (completed && completed.id !== previous?.id) {
           this.notice.set('Sign-in finished before it could be cancelled.')
-          this.replaceSession(completed)
-          if (completed.account || completed.warning) await this.refreshAccounts()
+          await this.switchSession(completed)
         }
       },
       (error: CommandError) => {
-        if (this.sequence === attempt.sequence && error.kind !== 'Cancelled') {
+        if (
+          this.frontend === attempt.frontend &&
+          this.sequence === attempt.sequence &&
+          error.kind !== 'Cancelled'
+        ) {
           this.notice.set(error.message)
         }
       }
@@ -280,6 +323,7 @@ export class AuthService {
   }
 
   async logout() {
+    const previous = this.session()
     const attempt = this.nextAttempt()
     this.resetAttempt()
     this.replaceSession(null)
@@ -294,22 +338,43 @@ export class AuthService {
           'Sign-out could not be confirmed. Automatic sign-in may still be enabled.'
         )
       }
+    } finally {
+      if (
+        previous &&
+        this.sequence === attempt.sequence &&
+        (previous.account || previous.warning || this.accounts().length)
+      )
+        await this.refreshAccounts()
     }
   }
 
   async setCountry(sessionId: number, country: string) {
+    if (this.qr() && this.session()?.id === sessionId) void this.cancel()
     const session = await command<Session>('set_country', { sessionId, country })
     if (this.session()?.id !== sessionId) return
-    this.replaceSession(session)
-    if (session.account || session.warning) await this.refreshAccounts()
+    await this.switchSession(session)
+  }
+
+  async syncAccount(sessionId: number, current: Session) {
+    const active = this.session()
+    if (
+      active?.id !== sessionId ||
+      current.id !== sessionId ||
+      current.revision <= active.revision
+    )
+      return
+    // A renewal keeps the account, region, and device cache. Only the protected
+    // record's key and storage warning can change.
+    this.session.set(current)
+    if (current.warning) this.notice.set(saveWarning)
+    await this.refreshAccounts()
   }
 
   expire(sessionId: number, error: CommandError) {
     if (this.session()?.id !== sessionId) return
-    const account = this.session()?.account
-    if (account) this.markExpired(account)
-    else this.replaceSession(null)
     this.notice.set(error.message)
+    const refreshed = this.switchSession(null)
     if (!this.loading()) void this.router.navigateByUrl('/login')
+    return refreshed
   }
 }

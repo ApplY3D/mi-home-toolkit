@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises'
 import { test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { Window } from 'happy-dom'
-import { direct, image, inventory, response, sign, token } from './fixtures.mjs'
+import { direct, image, inventory, key, response, sign, sts, token } from './fixtures.mjs'
 
 const build = new URL('../../dist/mi-home-toolkit-web/browser/', import.meta.url)
 
@@ -32,8 +32,11 @@ test('the production browser bundle starts, signs in and signs out without persi
     response({ captchaUrl: '/pass/getCode' }),
     image('sample', 0),
     sign(),
-    direct(),
+    response({ code: 0, userId: 42, ssecurity: key, location: sts, passToken: 'demo-pass' }),
     token(),
+    response({ code: 0, message: 'SERVICETOKEN_EXPIRED' }, [], { 'x-uproxy-status': '426' }),
+    direct(),
+    token('fresh'),
     inventory(),
   ]
   const requests = []
@@ -89,6 +92,9 @@ test('the production browser bundle starts, signs in and signs out without persi
   code.form.requestSubmit()
   await waitFor(() => document.body.textContent.includes('No devices found for China'))
   assert.equal(location.pathname, '/devices')
+  assert.equal(window.localStorage.length, 0)
+  assert.equal(window.sessionStorage.length, 0)
+  assert.doesNotMatch(document.body.textContent, /demo-pass|passToken/)
   Array.from(document.querySelectorAll('button'))
     .find((button) => button.textContent.trim() === 'Sign out')
     .click()
@@ -103,5 +109,38 @@ test('the production browser bundle starts, signs in and signs out without persi
     '/pass/serviceLoginAuth2',
     '/sts',
     '/app/home/device_list',
+    '/pass/serviceLogin',
+    '/sts',
+    '/app/home/device_list',
   ])
+
+  // Drive the real QR button through the production WASM adapter. Keep the
+  // mock poll open until Angular has displayed the local image.
+  const poll = Promise.withResolvers()
+  replies.push(
+    response({
+      loginUrl: 'https://c3.account.xiaomi.com/longPolling/login?ticket=scan-only&sid=xiaomiio',
+      lp: 'https://c3.lp.account.xiaomi.com/lp/s?k=poll-only',
+    }),
+    poll.promise,
+    token(),
+    inventory()
+  )
+  Array.from(document.querySelectorAll('button'))
+    .find((button) => button.textContent.trim() === 'Sign in with QR code')
+    .click()
+  await waitFor(() => document.querySelector('img[alt="Xiaomi sign-in QR code"]'))
+  assert.match(document.querySelector('img').src, /^data:image\/svg\+xml;base64,/)
+  assert.doesNotMatch(document.body.innerHTML, /scan-only|poll-only|Remember me/)
+  assert.equal(window.localStorage.length + window.sessionStorage.length, 0)
+  poll.resolve(direct())
+  await waitFor(() => document.body.textContent.includes('No devices found for China'))
+  assert.equal(location.pathname, '/devices')
+  assert.deepEqual(requests.slice(9), [
+    '/longPolling/loginUrl',
+    '/lp/s',
+    '/sts',
+    '/app/home/device_list',
+  ])
+  assert.equal(window.localStorage.length + window.sessionStorage.length, 0)
 })

@@ -3,7 +3,7 @@
 mod transport;
 
 use js_sys::{Function, JSON};
-use miio::{Answer, LoginIssue, MiCloudProtocol};
+use miio::{Answer, Device, LoginIssue, MiCloudProtocol, RenewalError};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{cell::RefCell, rc::Rc};
@@ -26,11 +26,14 @@ pub enum Failure {
     InvalidCountry,
     InvalidParams,
     LoginFailed,
+    QrExpired,
+    QrRejected,
     VerificationRequired,
     RateLimited,
     TimedOut,
     TooManyAnswers,
     RequestFailed,
+    CommandInterrupted,
 }
 
 impl From<Failure> for JsValue {
@@ -67,6 +70,10 @@ enum Command {
         password: String,
         country: String,
     },
+    LoginQr {
+        attempt: AttemptId,
+        country: String,
+    },
     CancelLogin {
         attempt: AttemptId,
         prompt_id: Option<u32>,
@@ -100,6 +107,7 @@ enum Command {
 
 struct Attempt {
     id: AttemptId,
+    qr: bool,
     _cancel: oneshot::Sender<()>,
     prompt_id: u32,
     reply: Option<oneshot::Sender<Answer>>,
@@ -125,6 +133,7 @@ impl Session {
     fn info(&self) -> Result<JsValue> {
         output(&json!({
             "id": self.id,
+            "revision": 0,
             "country": self.country,
             "account": null,
             "warning": false
@@ -139,6 +148,7 @@ struct State {
     revision: u32,
     attempt: Option<Attempt>,
     session: Option<Session>,
+    verified_devices: Option<Vec<Device>>,
 }
 
 impl State {
@@ -146,9 +156,16 @@ impl State {
         if id.frontend != self.frontend || id.sequence <= self.sequence {
             return Err(Cancelled);
         }
+        self.cancel_renewal();
         self.sequence = id.sequence;
         self.attempt = None;
         Ok(())
+    }
+
+    fn cancel_renewal(&self) {
+        if let Some(session) = &self.session {
+            session.client.cancel_renewal();
+        }
     }
 
     fn attempt(&mut self, id: AttemptId) -> Result<&mut Attempt> {
@@ -171,6 +188,7 @@ impl State {
         client: Rc<Client>,
         country: String,
     ) -> Result<JsValue> {
+        self.verified_devices = None;
         self.revision += 1;
         self.session
             .insert(Session {
@@ -217,9 +235,11 @@ impl Browser {
         match command {
             Command::FrontendReady => {
                 let mut state = self.state.borrow_mut();
+                state.cancel_renewal();
                 state.frontend += 1;
                 state.sequence = 0;
                 state.attempt = None;
+                state.verified_devices = None;
                 state.session = None;
                 output(&json!({
                     "frontend": state.frontend,
@@ -236,8 +256,11 @@ impl Browser {
                 password,
                 country,
             } => {
-                self.login(attempt, &email, &password, country, prompts)
+                self.login(attempt, Some((&email, &password)), country, prompts)
                     .await
+            }
+            Command::LoginQr { attempt, country } => {
+                self.login(attempt, None, country, prompts).await
             }
             Command::CancelLogin { attempt, prompt_id } => {
                 self.state.borrow_mut().cancel(attempt, prompt_id)
@@ -258,6 +281,7 @@ impl Browser {
             Command::Logout { attempt } => {
                 let mut state = self.state.borrow_mut();
                 state.advance(attempt)?;
+                state.verified_devices = None;
                 state.session = None;
                 Ok(JsValue::UNDEFINED)
             }
@@ -270,18 +294,40 @@ impl Browser {
                 if !session.client.is_country_supported(&country) {
                     return Err(InvalidCountry);
                 }
+                state.cancel_renewal();
+                if state.attempt.as_ref().is_some_and(|a| a.qr) {
+                    state.attempt = None;
+                }
                 state.publish(session.owner, session.client, country)
             }
             Command::GetDevices { session_id } => {
-                self.request(session_id, async |s| {
-                    s.client.get_devices(None, Some(&s.country)).await
-                })
+                {
+                    let mut state = self.state.borrow_mut();
+                    state.session(session_id)?;
+                    if let Some(list) = state.verified_devices.take() {
+                        return output(&list);
+                    }
+                }
+                self.request(
+                    session_id,
+                    async |s| s.client.get_devices(None, Some(&s.country)).await,
+                    |list| output(&list),
+                )
                 .await
             }
             Command::GetDevice { session_id, did } => {
-                self.request(session_id, async |s| {
-                    s.client.get_device(&did, Some(&s.country)).await
-                })
+                self.request(
+                    session_id,
+                    async |s| s.client.get_device(&did, Some(&s.country)).await,
+                    |list| {
+                        output(
+                            &list
+                                .iter()
+                                .filter(|d| d.matches_id(&did))
+                                .collect::<Vec<_>>(),
+                        )
+                    },
+                )
                 .await
             }
             Command::CallDevice {
@@ -295,11 +341,15 @@ impl Browser {
                     .map(serde_json::from_str)
                     .transpose()
                     .map_err(|_| InvalidParams)?;
-                self.request(session_id, async |s| {
-                    s.client
-                        .call_device(&did, &method, params, Some(&s.country))
-                        .await
-                })
+                self.request(
+                    session_id,
+                    async |s| {
+                        s.client
+                            .call_device(&did, &method, params, Some(&s.country))
+                            .await
+                    },
+                    |_| Err(CommandInterrupted),
+                )
                 .await
             }
         }
@@ -310,8 +360,7 @@ impl Browser {
     async fn login(
         &self,
         id: AttemptId,
-        email: &str,
-        password: &str,
+        credentials: Option<(&str, &str)>,
         country: String,
         prompts: Option<Function>,
     ) -> Result<JsValue> {
@@ -323,6 +372,7 @@ impl Browser {
         let (cancel, cancelled) = oneshot::channel();
         self.state.borrow_mut().attempt = Some(Attempt {
             id,
+            qr: credentials.is_none(),
             _cancel: cancel,
             prompt_id: 0,
             reply: None,
@@ -347,22 +397,43 @@ impl Browser {
                 let _ = self.state.borrow_mut().cancel(id, Some(prompt_id));
             }
         };
+        let authenticate = async {
+            if let Some((email, password)) = credentials {
+                client
+                    .login_with_challenges(email, password, &handler)
+                    .await?;
+                Ok(None)
+            } else {
+                let notify = |progress| {
+                    let Some(callback) = &prompts else {
+                        return false;
+                    };
+                    output(&progress)
+                        .is_ok_and(|value| callback.call1(&JsValue::NULL, &value).is_ok())
+                };
+                client.login_qr(&country, notify).await.map(Some)
+            }
+        };
         let result = tokio::select! {
             biased;
             _ = cancelled => return Err(Cancelled),
-            result = client.login_with_challenges(email, password, &handler) => result,
+            result = authenticate => result,
         };
         let mut state = self.state.borrow_mut();
         state.attempt(id)?;
         state.attempt = None;
-        result.map_err(|err| match err.downcast_ref::<LoginIssue>() {
+        let devices = result.map_err(|err| match err.downcast_ref::<LoginIssue>() {
+            Some(LoginIssue::QrExpired) => QrExpired,
+            Some(LoginIssue::QrRejected) => QrRejected,
             Some(LoginIssue::VerificationRequired) => VerificationRequired,
             Some(LoginIssue::RateLimited) => RateLimited,
             Some(LoginIssue::TimedOut) => TimedOut,
             Some(LoginIssue::TooManyAnswers) => TooManyAnswers,
             None => LoginFailed,
         })?;
-        state.publish(id, Rc::new(client), country)
+        let info = state.publish(id, Rc::new(client), country)?;
+        state.verified_devices = devices;
+        Ok(info)
     }
 
     // Snapshot account and region together. Never repeat a possibly successful write.
@@ -370,18 +441,58 @@ impl Browser {
         &self,
         id: u32,
         run: impl AsyncFnOnce(&Session) -> anyhow::Result<R>,
+        recover: impl FnOnce(&[Device]) -> Result<JsValue>,
     ) -> Result<JsValue> {
         let snapshot = self.state.borrow().session(id)?.clone();
+        self.state.borrow_mut().verified_devices = None;
+        let sequence = self.state.borrow().sequence;
         let result = run(&snapshot).await;
+        let renewal = {
+            let state = self.state.borrow();
+            let current = state.session(id)?;
+            let error = match result {
+                Ok(value) => return output(&value),
+                Err(error) => error,
+            };
+            let expired = error
+                .downcast_ref::<miio::SessionExpired>()
+                .ok_or(RequestFailed)?;
+            if state.sequence != sequence || state.attempt.is_some() {
+                return Err(StaleSession);
+            }
+            snapshot
+                .client
+                .renew(expired, &current.client, &snapshot.country, async |fresh| {
+                    let mut state = self.state.borrow_mut();
+                    if state.sequence != sequence || state.attempt.is_some() {
+                        return false;
+                    }
+                    let Some(session) = state
+                        .session
+                        .as_mut()
+                        .filter(|s| s.id == id && Rc::ptr_eq(&s.client, &snapshot.client))
+                    else {
+                        return false;
+                    };
+                    session.client = Rc::new(fresh);
+                    true
+                })
+        };
+        let outcome = renewal.await;
         let mut state = self.state.borrow_mut();
-        state.session(id)?;
-        match result {
-            Ok(value) => output(&value),
-            Err(err) if err.is::<miio::SessionExpired>() => {
+        let current = state.session(id)?;
+        match outcome {
+            Ok(list) => recover(&list),
+            Err(RenewalError::RetryLater) => Err(RequestFailed),
+            Err(RenewalError::Superseded) => Err(StaleSession),
+            Err(RenewalError::SignIn)
+                if state.sequence == sequence && Rc::ptr_eq(&current.client, &snapshot.client) =>
+            {
+                state.verified_devices = None;
                 state.session = None;
                 Err(SessionExpired)
             }
-            Err(_) => Err(RequestFailed),
+            Err(RenewalError::SignIn) => Err(StaleSession),
         }
     }
 }

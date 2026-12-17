@@ -1,15 +1,7 @@
 use super::*;
 use regex::Regex;
-use web_time::{SystemTime, UNIX_EPOCH};
 
 const MAX_VERIFICATIONS: usize = 5;
-
-fn timestamp() -> Result<String> {
-    Ok(SystemTime::now()
-        .duration_since(UNIX_EPOCH)?
-        .as_millis()
-        .to_string())
-}
 
 impl<T: HttpTransport> Login<'_, T> {
     /// A notificationUrl starts email or phone verification. Deliver once,
@@ -17,7 +9,7 @@ impl<T: HttpTransport> Login<'_, T> {
     pub(super) async fn two_factor(&self, notification: &str) -> Result<Session> {
         let start = account_url(notification)?;
         let context = parameter(&start, "context").context("2FA: missing context")?;
-        self.follow(start, "2FA start").await?;
+        self.follow(start, "2FA start", None).await?;
 
         let req = HttpRequest::get(account_url("/identity/list")?.as_str())
             .query("sid", "xiaomiio")
@@ -181,6 +173,7 @@ impl<T: HttpTransport> Login<'_, T> {
                         "2FA result/check: HTTP {}",
                         response.status
                     );
+                    self.renewal_cookies.store_response(&next, &response);
                     next = checked_url(
                         &next,
                         response
@@ -252,6 +245,7 @@ impl<T: HttpTransport> Login<'_, T> {
                 Some(url)
             })
             .context("2FA end: missing STS redirect")?;
-        self.exchange_token(location, id, key).await
+        self.renewal_cookies.store_response(url, &response);
+        self.exchange_token(location, id, key, &data).await
     }
 }

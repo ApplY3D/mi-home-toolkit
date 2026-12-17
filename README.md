@@ -22,12 +22,15 @@ A versatile tool for managing Mi Home smart devices.
 Sign in with your Xiaomi account and choose the server location for your devices.
 Leave **Remember me** unchecked to use the session only until the app closes.
 On a trusted computer, check it to keep the session in macOS Keychain, Windows
-Credential Manager, or a persistent Linux Secret Service. The app keeps a local
-list of masked account IDs and regions. It never saves your password.
+Credential Manager, or a persistent Linux Secret Service. This protected session
+may include an account renewal token. The app keeps a local list of masked
+account IDs and regions. It never saves your password.
 
 At startup, the app checks the last selected saved session by requesting its
-device list. If the check fails, retry from the account picker or sign in with
-a password. An expired session requires a new sign-in.
+device list. If Xiaomi reports an expired session, the app tries to renew it
+when Xiaomi has supplied a renewal token. It verifies the new session with a
+device list request and never repeats a device command. If verification fails,
+retry from the account picker or sign in again.
 
 - **Switch account** lets you choose a saved session or sign in with a password.
 - **Sign out** stops automatic sign-in. Anyone using this OS account can still

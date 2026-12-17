@@ -14,7 +14,33 @@ pub struct SavedSession {
     session: Session,
 }
 
+pub(super) fn cookie_value(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !matches!(b, b';' | b',' | b'"' | b'\\'))
+}
+
+pub(super) fn valid_user_id(id: &str) -> bool {
+    id.parse::<u64>()
+        .is_ok_and(|n| n > 0 && n.to_string() == id)
+}
+
+pub(super) fn valid_pass_token(value: &str) -> bool {
+    // Cap the outgoing cookie independently of the desktop record limit.
+    value.len() <= 4096
+        && cookie_value(value)
+        && !["deleted", "delete", "null", "expired"]
+            .iter()
+            .any(|s| value.eq_ignore_ascii_case(s))
+}
+
 impl SavedSession {
+    /// An optional renewal cookie may put a normal session over the OS size limit.
+    pub fn discard_pass_token(&mut self) {
+        self.session.pass_token = None;
+    }
+
     pub fn country(&self) -> &str {
         &self.country
     }
@@ -36,16 +62,10 @@ impl SavedSession {
         let session = &self.session;
         self.version == 1
             && COUNTRIES.iter().any(|&(code, _)| code == self.country)
-            && session
-                .user_id
-                .parse::<u64>()
-                .is_ok_and(|n| n > 0 && n.to_string() == session.user_id)
+            && valid_user_id(&session.user_id)
             && !session.ssecurity.is_empty()
-            && !session.service_token.is_empty()
-            && session
-                .service_token
-                .bytes()
-                .all(|b| b.is_ascii_graphic() && !matches!(b, b';' | b',' | b'"' | b'\\'))
+            && cookie_value(&session.service_token)
+            && session.pass_token.as_deref().is_none_or(valid_pass_token)
             && self
                 .client_id
                 .strip_prefix("android_")
@@ -81,6 +101,7 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
         saved.is_valid().then_some(Self {
             transport,
             session: Some(saved.session),
+            renewal: Default::default(),
             country: saved.country,
             client_id: saved.client_id,
             user_agent: saved.user_agent,
