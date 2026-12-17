@@ -98,6 +98,10 @@ enum Command {
         #[serde(default)]
         refresh: bool,
     },
+    InvokeAction {
+        session_id: u32,
+        invocation: miio::miot::Invocation,
+    },
     SetProperty {
         session_id: u32,
         change: miio::miot::Change,
@@ -341,16 +345,30 @@ impl Browser {
                 self.state.borrow().session(session_id)?;
                 output(&spec.map_err(|_| RequestFailed)?)
             }
+            Command::InvokeAction {
+                session_id,
+                invocation,
+            } => {
+                self.request(
+                    session_id,
+                    async |s| {
+                        s.client
+                            .invoke_action(&self.catalog, &s.country, &invocation, || {
+                                self.current_client(session_id, s)
+                            })
+                            .await
+                    },
+                    |_, _| output(&miio::miot::ActionResult::Renewed),
+                )
+                .await
+            }
             Command::SetProperty { session_id, change } => {
                 self.request(
                     session_id,
                     async |s| {
                         s.client
                             .set_property(&self.catalog, &s.country, &change, || {
-                                self.state
-                                    .borrow()
-                                    .session(session_id)
-                                    .is_ok_and(|live| Rc::ptr_eq(&live.client, &s.client))
+                                self.current_client(session_id, s)
                             })
                             .await
                     },
@@ -372,12 +390,7 @@ impl Browser {
                                 &s.country,
                                 &target,
                                 refresh_spec,
-                                || {
-                                    self.state
-                                        .borrow()
-                                        .session(session_id)
-                                        .is_ok_and(|live| Rc::ptr_eq(&live.client, &s.client))
-                                },
+                                || self.current_client(session_id, s),
                             )
                             .await
                     },
@@ -519,6 +532,13 @@ impl Browser {
         let info = state.publish(id, Rc::new(client), country)?;
         state.verified_devices = devices;
         Ok(info)
+    }
+
+    fn current_client(&self, id: u32, s: &Session) -> bool {
+        self.state
+            .borrow()
+            .session(id)
+            .is_ok_and(|live| Rc::ptr_eq(&live.client, &s.client))
     }
 
     // Snapshot account and region together. Never repeat a possibly successful write.

@@ -103,7 +103,7 @@ import { injectQuery } from '@tanstack/angular-query-experimental'
               [attr.aria-expanded]="panel() === 'readings'"
               (click)="panel.set(panel() === 'readings' ? null : 'readings')"
             >
-              Readings
+              Readings &amp; actions
             </button>
             <button
               type="button"

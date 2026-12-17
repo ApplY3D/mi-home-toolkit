@@ -1,5 +1,5 @@
 //! Ephemeral authority lives with the signed inventory, never in the catalog.
-//! Each ticket is bound to one displayed property and consumed before sending.
+//! Each ticket is bound to one displayed property or action and consumed before sending.
 pub use super::policy::Domain;
 use super::{
     decode, policy::domain, property_rows, success_message, Inventory, Item, ReadTarget,
@@ -100,6 +100,26 @@ impl<'a> Operation<'a> {
             .insert(did.to_owned())
             .then(|| Self { inventory, did })
     }
+
+    pub(super) fn claim(
+        &self,
+        target: &ReadTarget,
+        order: u64,
+        catalog: &Catalog<impl Store>,
+        matches: impl FnOnce(&Snapshot) -> bool,
+    ) -> Option<(Snapshot, Selection)> {
+        let snapshot = self.inventory.take_controls(target, order)?;
+        if !snapshot.fresh(catalog) {
+            return None;
+        }
+        // A delayed duplicate must not consume a newer view's tickets.
+        if !matches(&snapshot) {
+            self.inventory.publish(target, order, snapshot);
+            return None;
+        }
+        let selection = snapshot.selection()?;
+        Some((snapshot, selection))
+    }
 }
 
 impl Drop for Operation<'_> {
@@ -121,18 +141,19 @@ pub(super) struct Snapshot {
     record: Weak<Record<Published>>,
     created: Instant,
     wall: Duration,
+    pub(super) actions: HashMap<(u32, u32), String>,
     grants: HashMap<(u32, u32), Grant>,
 }
 
 impl Snapshot {
     pub(super) fn issue(
         selection: &Selection,
-        services: &mut [ReadingService],
+        services: &mut Vec<ReadingService>,
         wall: Duration,
     ) -> Self {
         let created = Instant::now();
         let mut grants = HashMap::new();
-        for service in services {
+        for service in services.iter_mut() {
             for row in &mut service.properties {
                 let ReadingState::Value { value, .. } = &row.state else {
                     continue;
@@ -159,13 +180,14 @@ impl Snapshot {
             record: Arc::downgrade(&selection.record),
             created,
             wall,
+            actions: super::actions::issue(&selection.record.data.spec, services),
             grants,
         }
     }
 
     // Monotonic time can pause during sleep. Either clock going backwards
     // or reaching the original deadline invalidates the entire snapshot.
-    fn fresh(&self, catalog: &Catalog<impl Store>) -> bool {
+    pub(super) fn fresh(&self, catalog: &Catalog<impl Store>) -> bool {
         catalog
             .wall_time()
             .and_then(|now| now.checked_sub(self.wall))
@@ -226,25 +248,16 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
         let Some((order, true)) = self.inventory.member(country, target) else {
             return Ok(Stale);
         };
-        let Some(_operation) = Operation::begin(&self.inventory, &target.did) else {
+        let Some(operation) = Operation::begin(&self.inventory, &target.did) else {
             return Ok(Busy);
         };
-        let Some(mut snapshot) = self.inventory.take_controls(target, order) else {
-            return Ok(Stale);
-        };
-        if !snapshot.fresh(catalog) {
-            return Ok(Stale);
-        }
-        // A delayed duplicate must not consume a newer view's tickets.
-        let Some(grant) = snapshot
-            .grants
-            .get(&(*siid, *piid))
-            .filter(|g| &g.ticket == ticket)
-        else {
-            self.inventory.publish(target, order, snapshot);
-            return Ok(Stale);
-        };
-        let Some(selection) = snapshot.selection() else {
+        let key = (*siid, *piid);
+        let Some((mut snapshot, selection)) = operation.claim(target, order, catalog, |snapshot| {
+            snapshot
+                .grants
+                .get(&key)
+                .is_some_and(|g| &g.ticket == ticket)
+        }) else {
             return Ok(Stale);
         };
         let valid = || {
@@ -256,7 +269,7 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
         let Some((property, domain)) = domain(spec, *siid, *piid) else {
             return Ok(Stale);
         };
-        if !domain.contains(value) || *value == grant.reported {
+        if !domain.contains(value) || *value == snapshot.grants[&key].reported {
             return Ok(Invalid);
         }
         let item = json!({"did":target.did, "siid":siid, "piid":piid,"value":value});

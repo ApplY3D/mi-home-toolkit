@@ -748,6 +748,33 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
         spec.map_err(|_| CommandError::RequestFailed)
     }
 
+    fn current_client(&self, id: u64, s: &Session<T>) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .session(id)
+            .is_ok_and(|live| Arc::ptr_eq(&live.client, &s.client))
+    }
+
+    pub async fn invoke_action(
+        &self,
+        id: u64,
+        invocation: &miio::miot::Invocation,
+    ) -> Result<miio::miot::ActionResult> {
+        self.request(
+            id,
+            async |s| {
+                s.client
+                    .invoke_action(&self.catalog, &s.info.country, invocation, || {
+                        self.current_client(id, s)
+                    })
+                    .await
+            },
+            |_, _| Ok(miio::miot::ActionResult::Renewed),
+        )
+        .await
+    }
+
     pub async fn set_property(
         &self,
         id: u64,
@@ -758,11 +785,7 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
             async |s| {
                 s.client
                     .set_property(&self.catalog, &s.info.country, change, || {
-                        self.inner
-                            .lock()
-                            .unwrap()
-                            .session(id)
-                            .is_ok_and(|live| Arc::ptr_eq(&live.client, &s.client))
+                        self.current_client(id, s)
                     })
                     .await
             },
@@ -782,11 +805,7 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
             async |s| {
                 s.client
                     .read_properties(&self.catalog, &s.info.country, target, refresh_spec, || {
-                        self.inner
-                            .lock()
-                            .unwrap()
-                            .session(id)
-                            .is_ok_and(|live| Arc::ptr_eq(&live.client, &s.client))
+                        self.current_client(id, s)
                     })
                     .await
             },

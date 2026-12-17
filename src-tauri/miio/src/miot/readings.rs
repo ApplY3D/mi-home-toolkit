@@ -1,9 +1,11 @@
 //! One explicitly requested snapshot. Keep inventory authority on the signed
 //! client, separate from both the public catalog and the caller's view.
+mod actions;
 mod controls;
 mod policy;
 use super::{spec, Catalog, Property, Selection, Store, Unavailable, INDEX_TTL, SPEC_TTL};
 use crate::{Device, HttpTransport, MiCloudProtocol, SessionExpired};
+pub use actions::{ActionControl, ActionInput, ActionKind, ActionResult, Argument, Invocation};
 pub use controls::{Change, Check, Control, Domain, WriteResult};
 use controls::{Operation, Snapshot};
 use serde::{Deserialize, Serialize};
@@ -202,6 +204,8 @@ pub struct ReadingService {
     pub siid: u32,
     pub label: String,
     pub properties: Vec<Reading>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<ActionControl>,
 }
 
 #[derive(Serialize)]
@@ -327,13 +331,11 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
                 }
             }
         }
-        if plan.is_empty() {
-            return Ok(Readings::Unsupported);
-        }
         let truncated = plan.len() > MAX_PROPERTIES;
         plan.truncate(MAX_PROPERTIES);
         let valid = || device_current() && selection.eligible(catalog, target);
         let mut services: Vec<ReadingService> = Vec::new();
+        let mut batch_failed = false;
         for (i, batch) in plan.chunks(BATCH).enumerate() {
             if !valid() {
                 return Ok(Readings::Stale);
@@ -352,6 +354,7 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
                 Err(_) => {
                     // Keep the completed batches, but don't repeat a failed
                     // round trip for each remaining group of properties.
+                    batch_failed = true;
                     append_batch(&mut services, &target.did, &plan[i * BATCH..], Vec::new());
                     break;
                 }
@@ -363,13 +366,17 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
         if !valid() {
             return Ok(Readings::Stale);
         }
-        // An offline response can contradict an earlier successful batch.
-        // Keep its values visible, but require a fresh snapshot to control.
+        // An offline item or a failed batch makes the whole snapshot
+        // read-only, including actions without companion readings.
         let offline = services
             .iter()
             .flat_map(|s| &s.properties)
             .any(|row| matches!(row.state, ReadingState::Offline));
-        if !verify_spec && !offline {
+        let spec = &selection.record.data.spec;
+        if services.is_empty() && !actions::supported(spec) {
+            return Ok(Readings::Unsupported);
+        }
+        if !verify_spec && !offline && !batch_failed {
             let Some(now) = catalog.wall_time() else {
                 return Ok(Readings::Stale);
             };
@@ -430,16 +437,26 @@ fn success_message(message: &Value) -> bool {
 }
 
 fn property_rows(response: crate::HttpResponse) -> anyhow::Result<Vec<Item>> {
-    // Expiry may arrive with a non-array result. Inspect the explicit
+    let rows: Vec<Item> = cloud_result(response)?;
+    if rows.len() > 4 * BATCH {
+        return Err(Unavailable.into());
+    }
+    Ok(rows)
+}
+
+fn cloud_result<R: serde::de::DeserializeOwned>(
+    response: crate::HttpResponse,
+) -> anyhow::Result<R> {
+    // Expiry may arrive with a different result shape. Inspect the explicit
     // marker before requiring a successful response shape.
     #[derive(Deserialize)]
     #[serde(untagged)]
-    enum ResultField {
-        Rows(Vec<Item>),
+    enum ResultField<R> {
+        Parsed(R),
         Other(serde::de::IgnoredAny),
     }
     #[derive(Deserialize)]
-    struct Envelope {
+    struct Envelope<R> {
         #[serde(flatten)]
         _extra: serde::de::IgnoredAny,
         #[serde(default)]
@@ -448,12 +465,12 @@ fn property_rows(response: crate::HttpResponse) -> anyhow::Result<Vec<Item>> {
         message: Value,
         #[serde(default)]
         error: Value,
-        result: Option<ResultField>,
+        result: Option<ResultField<R>>,
     }
     if response.body.len() > RESPONSE_LIMIT {
         return Err(Unavailable.into());
     }
-    let body: Envelope = serde_json::from_slice(&response.body).map_err(|_| Unavailable)?;
+    let body: Envelope<R> = serde_json::from_slice(&response.body).map_err(|_| Unavailable)?;
     if body.message == "SERVICETOKEN_EXPIRED" {
         return Err(SessionExpired.into());
     }
@@ -465,7 +482,7 @@ fn property_rows(response: crate::HttpResponse) -> anyhow::Result<Vec<Item>> {
         return Err(Unavailable.into());
     }
     match body.result {
-        Some(ResultField::Rows(rows)) if rows.len() <= 4 * BATCH => Ok(rows),
+        Some(ResultField::Parsed(result)) => Ok(result),
         _ => Err(Unavailable.into()),
     }
 }
@@ -493,6 +510,7 @@ fn append_batch(
                 siid: s.iid,
                 label: s.label.clone(),
                 properties: Vec::new(),
+                actions: Vec::new(),
             });
         }
         let row = matches.remove(&(s.iid, p.iid)).flatten();

@@ -1,7 +1,15 @@
 import { inject, Injectable } from '@angular/core'
 import { AuthService, type Session } from './auth.service'
 import { command, CommandError } from './command'
-import { Device, GetDevicesResponse, Readings, Specification, WriteResult } from './types'
+import {
+  ActionRequest,
+  ActionResult,
+  Device,
+  GetDevicesResponse,
+  Readings,
+  Specification,
+  WriteResult,
+} from './types'
 
 type DeviceReply<T> = {
   session: Session
@@ -53,6 +61,16 @@ export class MiService {
     return this.request<Readings>('get_readings', {
       target: { did, model, specType: spec_type },
       refreshSpec,
+    })
+  }
+
+  invokeAction(
+    { did, model, spec_type }: Device,
+    siid: number,
+    { action: { aiid, ticket }, inputs }: ActionRequest
+  ) {
+    return this.request<ActionResult>('invoke_action', {
+      invocation: { target: { did, model, specType: spec_type }, siid, aiid, ticket, inputs },
     })
   }
 

@@ -178,12 +178,18 @@ async fn only_exact_typed_numeric_readback_can_rotate_a_ticket() {
 
 #[tokio::test]
 async fn an_ineligible_standard_sibling_can_still_make_a_control_ambiguous() {
-    for suffix in ["dummy-demo:1:1", "other:1"] {
+    for sibling in [
+        "miot-spec-v2:property:on:00000006:dummy-demo:1:1",
+        "miot-spec-v2:property:on:00000006:other:1",
+        "miot-spec-v2:property:On:00000009",
+        "vendor-spec:property:on:00000001",
+        "miot-spec-v2:property:unrelated:00000006",
+    ] {
         let mut spec: Value = serde_json::from_str(SPEC).unwrap();
         let props = &mut spec["services"][0]["properties"];
         let mut other = props[0].clone();
         other["iid"] = json!(4);
-        other["type"] = json!(format!("urn:miot-spec-v2:property:on:00000006:{suffix}"));
+        other["type"] = json!(format!("urn:{sibling}"));
         other["description"] = json!("Switch");
         props[2] = other;
         let (mi, catalog) = lamp(&spec.to_string()).await;
@@ -195,7 +201,7 @@ async fn an_ineligible_standard_sibling_can_still_make_a_control_ambiguous() {
         let rows = &view["services"][0]["properties"];
         for i in [0, 2] {
             assert!(rows[i]["state"]["value"].is_boolean());
-            assert!(rows[i].get("control").is_none(), "{suffix}");
+            assert!(rows[i].get("control").is_none(), "{sibling}");
         }
         assert_eq!(rows[1]["control"]["domain"]["kind"], "Range");
         mi.transport.finish();

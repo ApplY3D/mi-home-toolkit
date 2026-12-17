@@ -6,6 +6,7 @@ import { clearMocks, mockIPC } from '@tauri-apps/api/mocks'
 import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from 'vitest'
 import { loggedInGuardWithRedirect } from './app.routes'
 import { AuthService, Prompt } from './auth.service'
+import { DeviceActionsComponent } from './card/device-actions.component'
 import { DeviceReadingsComponent } from './card/device-readings.component'
 import type { QrProgress } from './platform/types'
 import { MiService } from './mi.service'
@@ -37,7 +38,7 @@ describe('desktop sign-in and devices', () => {
   const dispatch: Parameters<typeof mockIPC>[0] = async (command, args) => {
     const session = auth.session()
     const value = await ipc(command, args)
-    if (['get_devices', 'get_device', 'get_readings', 'set_property', 'call_device'].includes(command)) {
+    if (['get_devices', 'get_device', 'get_readings', 'set_property', 'invoke_action', 'call_device'].includes(command)) {
       return { session, result: { Ok: value } }
     }
     return value
@@ -488,6 +489,336 @@ describe('desktop sign-in and devices', () => {
       page.querySelector<HTMLButtonElement>(`button[aria-label="Apply Left · ${name}"]`)!
     return { page, fixture, apply }
   }
+
+  const transition = {
+    kind: 'Transition', aiid: 3, label: 'Set Brightness', ticket: 'fade',
+    inputs: [
+      { piid: 3, label: 'Brightness', unit: 'percentage', domain: { kind: 'Range', min: 5, max: 100, step: 5 } },
+      { piid: 2, label: 'Gradual Duration', unit: 'minutes', domain: { kind: 'Range', min: 1, max: 30, step: 1 } },
+    ],
+  }
+
+  const identify = {
+    siid: 5, label: 'Identify', properties: [],
+    actions: [{ kind: 'Identify', aiid: 3, label: 'Identify', ticket: 'locate', inputs: [] }],
+  }
+
+  async function openActions() {
+    const { page, fixture } = await renderLamp()
+    ipc.mockReturnValueOnce({ ...editable, services: [
+      { ...editable.services[0], actions: [transition, {
+        kind: 'Adjust', aiid: 4, label: 'Color Temperature Up', ticket: 'increase',
+        inputs: [{ piid: 15, label: 'Color Temperature Delta', unit: 'kelvin',
+          domain: { kind: 'Range', min: 100, max: 500, step: 100 } }],
+      }] },
+      identify,
+    ] })
+    button(page, 'Readings').click()
+    await expect.poll(() => page.textContent).toContain('Set Brightness gradually')
+    return { page, fixture }
+  }
+
+  it('requires explicit confirmation of the displayed service and ordered, stepped values', async () => {
+    const { page, fixture } = await openActions()
+    const trigger = button(page, 'Set Brightness')
+    trigger.focus()
+    trigger.click()
+    await fixture.whenStable()
+    const dialog = page.querySelector<HTMLDialogElement>('app-device-actions dialog')!
+    expect(dialog.open).toBe(true)
+    for (const value of [lamp.name, lamp.model, 'Left', 'SIID 2', 'AIID 3', 'minutes']) {
+      expect(dialog.textContent).toContain(value)
+    }
+    expect(page.textContent).not.toContain(lamp.token)
+    const confirm = button(dialog, 'Confirm Set Brightness')
+    const [level, minutes] = Array.from(dialog.querySelectorAll('input'))
+    const edit = (input: HTMLInputElement, value: string) => {
+      input.value = value
+      input.dispatchEvent(new Event('input'))
+    }
+    expect(confirm.disabled).toBe(true)
+    edit(minutes, '3')
+    for (const value of ['0', '55.5', '56', '105', '']) {
+      edit(level, value)
+      await fixture.whenStable()
+      expect(confirm.disabled).toBe(true)
+    }
+    edit(level, '55')
+    minutes.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+    await fixture.whenStable()
+    expect(confirm.disabled).toBe(false)
+    expect(ipc).toHaveBeenCalledTimes(3)
+    const next = pending<unknown>()
+    const reload = pending<unknown>()
+    ipc.mockReturnValueOnce(next.promise).mockReturnValueOnce(reload.promise)
+    confirm.focus()
+    confirm.click()
+    confirm.click()
+    button(page, 'Refresh readings').click()
+    await expect.poll(() => dialog.open).toBe(false)
+    await expect.poll(() => page.textContent).toContain('Sending…')
+    expect(document.activeElement === trigger).toBe(true)
+    expect(trigger.getAttribute('aria-disabled')).toBe('true')
+    expect(trigger.getAttribute('aria-busy')).toBe('true')
+    expect(page.querySelector<HTMLInputElement>('input.toggle')!.disabled).toBe(true)
+    trigger.click()
+    expect(ipc).toHaveBeenCalledTimes(4)
+    expect(ipc).toHaveBeenLastCalledWith('invoke_action', { sessionId: 1, invocation: {
+      target: { did: lamp.did, model: lamp.model, specType: lamp.spec_type },
+      siid: 2, aiid: 3, ticket: 'fade', inputs: [{ piid: 3, value: 55 }, { piid: 2, value: 3 }],
+    } })
+    next.resolve({ kind: 'Pending' })
+    await expect.poll(() => page.textContent).toContain('Loading readings')
+    expect(document.activeElement === button(page, 'Refresh readings')).toBe(true)
+    reload.resolve(readings)
+    await expect.poll(() => page.textContent).toContain('Right light')
+    expect(page.textContent).toContain('Gradual Duration 3 min')
+    expect(page.textContent).toContain('pending. Completion unverified')
+    expect(document.activeElement).toBe(button(page, 'Refresh readings'))
+    expect(ipc.mock.calls.slice(3).map(([name]) => name)).toEqual(['invoke_action', 'get_readings'])
+  })
+
+  it('immediately reopens a clean draft after Cancel, Escape or backdrop and sends only the new choice', async () => {
+    const { page, fixture } = await openActions()
+    const fade = button(page, 'Set Brightness')
+    const adjust = button(page, 'Color Temperature Up')
+    fade.click()
+    await fixture.whenStable()
+    const dialog = page.querySelector<HTMLDialogElement>('app-device-actions dialog[open]')!
+    const [level, minutes] = Array.from(dialog.querySelectorAll('input'))
+    for (const [field, value] of [[level, '55'], [minutes, '2']] as const) {
+      field.value = value
+      field.dispatchEvent(new Event('input'))
+    }
+    await fixture.whenStable()
+    expect(button(dialog, 'Confirm').disabled).toBe(false)
+
+    // Leave no intervening render between each dismissal and its next opening.
+    button(dialog, 'Cancel').click()
+    fade.click()
+    await fixture.whenStable()
+    expect(dialog.open).toBe(true)
+    expect(Array.from(dialog.querySelectorAll('input'), el => el.value)).toEqual(['', ''])
+    expect(document.activeElement === dialog.querySelector('input')).toBe(true)
+    expect(button(dialog, 'Confirm').disabled).toBe(true)
+
+    dialog.dispatchEvent(new Event('cancel', { cancelable: true }))
+    adjust.click()
+    await fixture.whenStable()
+    expect(dialog.open).toBe(true)
+    expect(document.activeElement === dialog.querySelector('select')).toBe(true)
+    const select = dialog.querySelector('select')!
+    select.value = '200'
+    select.dispatchEvent(new Event('change'))
+    dialog.click()
+    adjust.click()
+    await fixture.whenStable()
+    // A native close event can arrive after the new modal is already visible.
+    dialog.dispatchEvent(new Event('close'))
+    await fixture.whenStable()
+    expect(dialog.open).toBe(true)
+    const choice = dialog.querySelector('select')!
+    expect(choice.value).toBe('')
+    expect(document.activeElement === choice).toBe(true)
+    // The backdrop handler must not cancel a click inside the editor.
+    const click = new MouseEvent('click', { bubbles: true, cancelable: true })
+    expect(choice.dispatchEvent(click)).toBe(true)
+    const confirm = button(dialog, 'Confirm Color Temperature Up')
+    expect(confirm.disabled).toBe(true)
+    choice.value = '400'
+    choice.dispatchEvent(new Event('change'))
+    await fixture.whenStable()
+    expect(ipc).toHaveBeenCalledTimes(3)
+    ipc.mockReturnValueOnce({ kind: 'Rejected' })
+    confirm.focus()
+    confirm.click()
+    confirm.click()
+    adjust.click()
+    await fixture.whenStable()
+    expect(dialog.open).toBe(false)
+    expect(document.activeElement === adjust).toBe(true)
+    expect(ipc).toHaveBeenCalledTimes(4)
+    expect(ipc).toHaveBeenLastCalledWith('invoke_action', { sessionId: 1, invocation: {
+      target: { did: lamp.did, model: lamp.model, specType: lamp.spec_type },
+      siid: 2, aiid: 4, ticket: 'increase', inputs: [{ piid: 15, value: 400 }],
+    } })
+    expect(page.textContent).toContain('Refresh before using controls again')
+  })
+
+  it('retires an open confirmation on service replacement and focuses safe Cancel without inputs', async () => {
+    const fixture = TestBed.createComponent(DeviceActionsComponent)
+    const page: HTMLElement = fixture.nativeElement
+    fixture.componentRef.setInput('device', lamp)
+    fixture.componentRef.setInput('blocked', false)
+    fixture.componentRef.setInput('service', identify)
+    const run = vi.fn()
+    fixture.componentInstance.run.subscribe(run)
+    await fixture.whenStable()
+    button(page, 'Identify').click()
+    await fixture.whenStable()
+    const dialog = page.querySelector<HTMLDialogElement>('dialog')!
+    const oldConfirm = button(dialog, 'Confirm')
+    expect(document.activeElement === button(dialog, 'Cancel')).toBe(true)
+    fixture.componentRef.setInput('service', { ...identify, siid: 8 })
+    await fixture.whenStable()
+    expect(dialog.open).toBe(false)
+    oldConfirm.click()
+    button(page, 'Identify').click()
+    await fixture.whenStable()
+    expect(dialog.open).toBe(true)
+    expect(dialog.textContent).toContain('SIID 8')
+    expect(run).not.toHaveBeenCalled()
+  })
+
+  it('keeps keyboard selection local and clears a cancelled action draft', async () => {
+    const { page, fixture } = await openActions()
+    const trigger = button(page, 'Color Temperature Up')
+    trigger.focus()
+    trigger.click()
+    await fixture.whenStable()
+    const dialog = page.querySelector<HTMLDialogElement>('app-device-actions dialog[open]')!
+    const select = dialog.querySelector('select')!
+    expect(Array.from(select.options, item => item.value)).toEqual(['', '100', '200', '300', '400', '500'])
+    select.value = '300'
+    select.dispatchEvent(new Event('change'))
+    await fixture.whenStable()
+    expect(button(dialog, 'Confirm').disabled).toBe(false)
+    select.value = ''
+    select.dispatchEvent(new Event('change'))
+    await fixture.whenStable()
+    expect(button(dialog, 'Confirm').disabled).toBe(true)
+    select.value = '300'
+    select.dispatchEvent(new Event('change'))
+    const cancel = button(dialog, 'Cancel')
+    cancel.focus()
+    cancel.click()
+    await fixture.whenStable()
+    expect(document.activeElement === trigger).toBe(true)
+    expect(dialog.hasAttribute('aria-label')).toBe(false)
+    trigger.click()
+    await fixture.whenStable()
+    expect(dialog.querySelector('select')!.value).toBe('')
+    expect(button(dialog, 'Confirm').disabled).toBe(true)
+    expect(ipc).toHaveBeenCalledTimes(3)
+  })
+
+  it('cancels without sending, then submits only the chosen no-input action and redacts failure', async () => {
+    const { page, fixture } = await openActions()
+    const trigger = button(page, 'Identify')
+    trigger.focus()
+    trigger.click()
+    await fixture.whenStable()
+    const dialog = page.querySelector<HTMLDialogElement>('app-device-actions dialog[open]')!
+    expect(dialog.textContent).toContain('SIID 5')
+    expect(dialog.textContent).toContain('sound or flash')
+    for (const event of ['cancel', 'click']) {
+      button(dialog, 'Cancel').focus()
+      dialog.dispatchEvent(new Event(event, { cancelable: true }))
+      await fixture.whenStable()
+      expect(dialog.open).toBe(false)
+      expect(document.activeElement === trigger).toBe(true)
+      expect(ipc).toHaveBeenCalledTimes(3)
+      trigger.click()
+      await fixture.whenStable()
+    }
+    ipc.mockRejectedValueOnce(new Error('private'))
+    const confirm = button(dialog, 'Confirm Identify')
+    confirm.focus()
+    confirm.click()
+    await expect.poll(() => page.textContent).toContain('Outcome unknown. No retry.')
+    expect(ipc).toHaveBeenLastCalledWith('invoke_action', { sessionId: 1, invocation: {
+      target: { did: lamp.did, model: lamp.model, specType: lamp.spec_type },
+      siid: 5, aiid: 3, ticket: 'locate', inputs: [],
+    } })
+    expect(document.activeElement === trigger).toBe(true)
+    expect(page.textContent).not.toContain('private')
+    trigger.click()
+    await fixture.whenStable()
+    expect(dialog.open).toBe(false)
+    expect(ipc).toHaveBeenCalledTimes(4)
+  })
+
+  for (const destination of ['Color Temperature Up', 'Apply', 'Refresh readings']) {
+    it(`keeps focus on Refresh through reload after moving to ${destination} during Sending`, async () => {
+      const { page, fixture } = await openActions()
+      const ack = pending<unknown>()
+      const reload = pending<unknown>()
+      ipc.mockReturnValueOnce(ack.promise).mockReturnValueOnce(reload.promise)
+      button(page, 'Identify').click()
+      await fixture.whenStable()
+      const confirm = button(page, 'Confirm Identify')
+      confirm.focus()
+      confirm.click()
+      await expect.poll(() => page.textContent).toContain('Sending…')
+      const refresh = button(page, 'Refresh readings')
+      const moved = button(page, destination)
+      moved.focus()
+      expect(document.activeElement === moved).toBe(true)
+      ack.resolve({ kind: destination === 'Apply' ? 'Pending' : 'Acknowledged' })
+      await expect.poll(() => page.textContent).toContain('Loading readings')
+      expect(document.activeElement === refresh).toBe(true)
+      if (destination === 'Apply') reload.reject({ kind: 'RequestFailed' })
+      else reload.resolve(readings)
+      await expect.poll(() => page.textContent).toContain(
+        destination === 'Apply' ? 'Readings unavailable' : 'Right light'
+      )
+      expect(document.activeElement === refresh).toBe(true)
+      expect(ipc.mock.calls.slice(3).map(([name]) => name)).toEqual(['invoke_action', 'get_readings'])
+    })
+  }
+
+  for (const moved of [false, true]) {
+    it(`keeps focus on ${moved ? 'Details' : 'Refresh'} if an action-only reload fails`, async () => {
+      const { page, fixture } = await renderLamp()
+      const ack = pending<unknown>()
+      const reload = pending<unknown>()
+      ipc.mockReturnValueOnce({ ...editable, services: [identify] })
+        .mockReturnValueOnce(ack.promise).mockReturnValueOnce(reload.promise)
+      button(page, 'Readings').click()
+      await expect.poll(() => page.textContent).toContain('Identify')
+      expect(page.textContent).not.toContain('Values may be cached')
+      const trigger = button(page, 'Identify')
+      trigger.focus()
+      trigger.click()
+      await fixture.whenStable()
+      const confirm = button(page, 'Confirm Identify')
+      confirm.focus()
+      confirm.click()
+      await expect.poll(() => page.textContent).toContain('Sending…')
+      expect(document.activeElement === trigger).toBe(true)
+      const focus = button(page, moved ? 'Details' : 'Refresh readings')
+      if (moved) focus.focus()
+      ack.resolve({ kind: 'Acknowledged' })
+      await expect.poll(() => page.textContent).toContain('Loading readings')
+      expect(document.activeElement === focus).toBe(true)
+      reload.reject({ kind: 'RequestFailed' })
+      await expect.poll(() => page.textContent).toContain('Readings unavailable')
+      expect(document.activeElement === focus).toBe(true)
+      expect(page.textContent).toContain('Completion unverified')
+      expect(ipc.mock.calls.slice(3).map(([name]) => name)).toEqual(['invoke_action', 'get_readings'])
+    })
+  }
+
+  it('a late cloud acknowledgement cannot reopen, refresh or repeat a closed action', async () => {
+    const { page, fixture } = await openActions()
+    const next = pending<unknown>()
+    ipc.mockReturnValueOnce(next.promise)
+    button(page, 'Identify').click()
+    await fixture.whenStable()
+    const confirm = button(page, 'Confirm Identify')
+    confirm.focus()
+    confirm.click()
+    await expect.poll(() => page.textContent).toContain('Sending…')
+    const close = button(page, 'Readings')
+    close.focus()
+    close.click()
+    await expect.poll(() => page.querySelector('app-device-readings')).toBeNull()
+    next.resolve({ kind: 'Acknowledged' })
+    await fixture.whenStable()
+    expect(ipc).toHaveBeenCalledTimes(4)
+    expect(page.textContent).not.toContain('acknowledged')
+    expect(document.activeElement === close).toBe(true)
+  })
 
   it('keeps drafts separate and commits only once even on duplicate or competing activation', async () => {
     const { page, fixture, apply } = await openControls()

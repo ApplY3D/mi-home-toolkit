@@ -1,6 +1,14 @@
 import { Component, DestroyRef, inject, input, linkedSignal, resource } from '@angular/core'
 import { MiService } from '../mi.service'
-import type { Device, Reading, WriteResult } from '../types'
+import type {
+  ActionRequest,
+  ActionResult,
+  Device,
+  Reading,
+  ReadingService,
+  WriteResult,
+} from '../types'
+import { DeviceActionsComponent } from './device-actions.component'
 import { PropertyControlComponent } from './property-control.component'
 
 const units = new Map([
@@ -15,6 +23,7 @@ const units = new Map([
   ['lux', ' lx'],
   ['second', ' s'],
   ['minute', ' min'],
+  ['minutes', ' min'],
   ['hour', ' h'],
 ])
 
@@ -29,7 +38,7 @@ const outcomes = {
 
 @Component({
   selector: 'app-device-readings',
-  imports: [PropertyControlComponent],
+  imports: [PropertyControlComponent, DeviceActionsComponent],
   template: `
     <section aria-label="Device readings" class="text-sm wrap-anywhere">
       @if (!device().isOnline) {
@@ -51,7 +60,7 @@ const outcomes = {
               <p role="status">No matching specification. Refresh to check for new releases.</p>
             }
             @case ('Unsupported') {
-              <p role="status">No supported readable properties for this device.</p>
+              <p role="status">No supported readable properties or actions for this device.</p>
             }
             @case ('Stale') {
               <p role="status">
@@ -65,7 +74,9 @@ const outcomes = {
               <p role="status">Session renewed. Refresh to request new readings.</p>
             }
             @case ('Available') {
-              <p class="text-xs">Cloud snapshot · Values may be cached</p>
+              @if (hasReadings(result.services)) {
+                <p class="text-xs">Cloud snapshot · Values may be cached</p>
+              }
               @if (result.verifySpec) {
                 <p role="status">Refresh readings to check the specification for controls.</p>
               }
@@ -106,6 +117,19 @@ const outcomes = {
                     }
                   }
                 </dl>
+                @if (service.actions?.length) {
+                  <app-device-actions
+                    [device]="device()"
+                    [service]="service"
+                    [blocked]="blocked()"
+                    [sending]="
+                      operation()?.busy && operation()?.siid === service.siid
+                        ? operation()?.aiid
+                        : undefined
+                    "
+                    (run)="invoke(service, $event, refreshButton)"
+                  />
+                }
               }
               @if (result.truncated) {
                 <p role="status">
@@ -115,7 +139,18 @@ const outcomes = {
             }
           }
         }
+        @if (operation(); as op) {
+          @if (op.aiid !== undefined) {
+            <p role="status">
+              {{ op.requested }}. {{ op.message }}
+              @if (op.refresh) {
+                Refresh before using controls again.
+              }
+            </p>
+          }
+        }
         <button
+          #refreshButton
           type="button"
           class="btn btn-sm btn-outline mt-2 aria-disabled:opacity-60"
           [attr.aria-disabled]="readings.isLoading() || !!operation()?.busy"
@@ -137,13 +172,18 @@ export class DeviceReadingsComponent {
     source: this.device,
     computation: (): {
       siid: number
-      piid: number
+      piid?: number
+      aiid?: number
       requested: string
       message: string
       busy: boolean
       refresh: boolean
     } | null => null,
   })
+
+  hasReadings(services: ReadingService[]) {
+    return services.some((service) => service.properties.length > 0)
+  }
 
   blocked() {
     const op = this.operation()
@@ -158,6 +198,67 @@ export class DeviceReadingsComponent {
       return this.mi.getReadings(params, refreshSpec)
     },
   })
+
+  async invoke(service: ReadingService, request: ActionRequest, refreshButton: HTMLButtonElement) {
+    if (this.destroyRef.destroyed || this.blocked()) return
+    const snapshot = this.readings.value()
+    const device = this.device()
+    const { action, inputs } = request
+    if (
+      snapshot?.kind !== 'Available' ||
+      !device.isOnline ||
+      !snapshot.services.includes(service) ||
+      !service.actions?.includes(action)
+    )
+      return
+
+    const summary = inputs.map(({ value }, index) => {
+      const { label, unit } = action.inputs[index]
+      return label + ' ' + value + this.suffix(unit)
+    })
+    const requested = [service.label, action.label, ...summary].join(' · ')
+    const op = {
+      siid: service.siid,
+      aiid: action.aiid,
+      requested,
+      busy: true,
+      message: 'Sending…',
+      refresh: false,
+    }
+    this.operation.set(op)
+    const result = await this.mi
+      .invokeAction(device, service.siid, request)
+      .catch((): ActionResult => ({ kind: 'Unknown' }))
+    if (
+      this.destroyRef.destroyed ||
+      this.device() !== device ||
+      this.operation() !== op ||
+      this.readings.value() !== snapshot
+    )
+      return
+
+    const messages = {
+      Busy: 'Device busy. Action was not sent.',
+      Stale: 'This action expired or changed and was not sent.',
+      Invalid: 'Invalid inputs. Action was not sent.',
+      Rejected: 'Cloud rejected the action.',
+      Renewed: outcomes.Renewed,
+      Unknown: outcomes.Unknown,
+      Pending: 'Cloud accepted the request as pending. Completion unverified.',
+      Acknowledged: 'Cloud acknowledged the request. Completion unverified.',
+    }
+    const reload = result.kind === 'Acknowledged' || result.kind === 'Pending'
+    this.operation.set({ ...op, busy: false, refresh: !reload, message: messages[result.kind] })
+    // A relative change, track skip or gradual transition has no immediate
+    // verifiable target. Replace the consumed view with one ordinary snapshot.
+    if (reload) {
+      const focused = document.activeElement
+      if (focused !== refreshButton && refreshButton.parentElement?.contains(focused)) {
+        refreshButton.focus()
+      }
+      this.readings.reload()
+    }
+  }
 
   async write(siid: number, property: Reading, value: boolean | number) {
     const { control, state, piid } = property
