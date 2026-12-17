@@ -10,7 +10,7 @@ A versatile tool for managing Mi Home smart devices.
 ## Features
 
 - View device information, such as `token`, `ip`, `did`
-- Enable LAN mode for bulbs
+- Read, enable and disable LAN Control on supported Yeelight devices
 - Execute device commands
 - Handle login for 2FA-enabled Xiaomi accounts
 - Solve captcha during login
@@ -41,6 +41,17 @@ retry from the account picker or sign in again.
 ![Login Screen](.github/images/login-screen.png)
 
 ### 2. Use the app
+
+On supported Wi-Fi Yeelight cards, choose **Read LAN Control**. Firmware
+support varies. Enable or Disable appears only after Xiaomi Cloud reports
+the current setting. Enabling it allows control from the local network.
+
+Open **Readings & actions** to see supported lighting controls. Adjust a value
+and choose **Apply**. The toolkit sends one change and checks the reported
+value once if the cloud acknowledges it. Cloud data may be cached. Check the
+light itself if the result is uncertain. On devices with both MIoT and
+Yeelight controls, choose **Refresh readings** after a MIoT change to
+update the Yeelight controls.
 
 ![Devices screen](.github/images/devices-screen.png)
 ![Execute command](.github/images/execute-command.png)

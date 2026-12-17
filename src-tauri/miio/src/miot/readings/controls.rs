@@ -2,8 +2,8 @@
 //! Each ticket is bound to one displayed property or action and consumed before sending.
 pub use super::policy::Domain;
 use super::{
-    decode, policy::domain, property_rows, success_message, Inventory, Item, ReadTarget,
-    ReadingService, ReadingState, Row, RESPONSE_LIMIT,
+    decode, policy::domain, property_rows, success_message, Inventory, Item, LightField,
+    ReadTarget, ReadingService, ReadingState, Row, RESPONSE_LIMIT,
 };
 use crate::miot::{Catalog, Index, Published, Record, Selection, SpecEntry, Store};
 use crate::{HttpTransport, MiCloudProtocol, SessionExpired};
@@ -66,7 +66,7 @@ pub enum Check {
 
 // Retain the acknowledgement through the existing typed expiry path.
 #[derive(Debug)]
-struct Accepted(bool);
+pub(super) struct Accepted(pub(super) bool);
 
 impl std::fmt::Display for Accepted {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -86,7 +86,7 @@ impl WriteResult {
     }
 }
 
-pub(super) struct Operation<'a> {
+pub(crate) struct Operation<'a> {
     inventory: &'a Inventory,
     did: &'a str,
 }
@@ -108,17 +108,15 @@ impl<'a> Operation<'a> {
         catalog: &Catalog<impl Store>,
         matches: impl FnOnce(&Snapshot) -> bool,
     ) -> Option<(Snapshot, Selection)> {
-        let snapshot = self.inventory.take_controls(target, order)?;
+        // A delayed duplicate must not consume a newer view's tickets.
+        let snapshot = self
+            .inventory
+            .update(target, order, |m| m.controls.take_if(|s| matches(s)))??;
         if !snapshot.fresh(catalog) {
             return None;
         }
-        // A delayed duplicate must not consume a newer view's tickets.
-        if !matches(&snapshot) {
-            self.inventory.publish(target, order, snapshot);
-            return None;
-        }
         let selection = snapshot.selection()?;
-        Some((snapshot, selection))
+        Some((*snapshot, selection))
     }
 }
 
@@ -128,17 +126,39 @@ impl Drop for Operation<'_> {
     }
 }
 
-struct Grant {
-    ticket: String,
-    reported: Value,
+pub(super) struct Grant {
+    pub(super) ticket: String,
+    pub(super) reported: Value,
+}
+
+impl Grant {
+    pub(super) fn issue(value: &Value, domain: Domain) -> (Self, Control) {
+        let ticket = Uuid::new_v4().to_string();
+        (
+            Self {
+                ticket: ticket.clone(),
+                reported: value.clone(),
+            },
+            Control { ticket, domain },
+        )
+    }
+}
+
+enum Binding {
+    Lan,
+    Unmapped(Weak<Record<Index>>),
+    // Pointer identity binds *all* displayed metadata, even if a release
+    // keeps its URN and timestamp. Don't pin entries against eviction.
+    Published {
+        index: Weak<Record<Index>>,
+        entry: Weak<SpecEntry>,
+        record: Weak<Record<Published>>,
+    },
 }
 
 pub(super) struct Snapshot {
-    // Pointer identity binds *all* displayed metadata, even if a release
-    // keeps its URN and timestamp. Don't pin entries against eviction.
-    index: Weak<Record<Index>>,
-    entry: Weak<SpecEntry>,
-    record: Weak<Record<Published>>,
+    binding: Binding,
+    pub(super) lights: HashMap<LightField, Grant>,
     created: Instant,
     wall: Duration,
     pub(super) actions: HashMap<(u32, u32), String>,
@@ -146,13 +166,39 @@ pub(super) struct Snapshot {
 }
 
 impl Snapshot {
+    fn new(wall: Duration, binding: Binding) -> Self {
+        Self {
+            created: Instant::now(),
+            wall,
+            binding,
+            lights: HashMap::new(),
+            actions: HashMap::new(),
+            grants: HashMap::new(),
+        }
+    }
+
+    pub(super) fn lan(wall: Duration) -> Self {
+        Self::new(wall, Binding::Lan)
+    }
+
+    pub(super) fn unmapped(catalog: &Catalog<impl Store>, wall: Duration) -> Option<Self> {
+        let index = catalog.index.ready()?;
+        Some(Self::new(wall, Binding::Unmapped(Arc::downgrade(&index))))
+    }
+
     pub(super) fn issue(
         selection: &Selection,
         services: &mut Vec<ReadingService>,
         wall: Duration,
     ) -> Self {
-        let created = Instant::now();
-        let mut grants = HashMap::new();
+        let mut view = Self::new(
+            wall,
+            Binding::Published {
+                index: Arc::downgrade(&selection.index),
+                entry: Arc::downgrade(&selection.entry),
+                record: Arc::downgrade(&selection.record),
+            },
+        );
         for service in services.iter_mut() {
             for row in &mut service.properties {
                 let ReadingState::Value { value, .. } = &row.state else {
@@ -163,26 +209,13 @@ impl Snapshot {
                 else {
                     continue;
                 };
-                let ticket = Uuid::new_v4().to_string();
-                grants.insert(
-                    (service.siid, row.piid),
-                    Grant {
-                        ticket: ticket.clone(),
-                        reported: value.clone(),
-                    },
-                );
-                row.control = Some(Control { ticket, domain });
+                let (grant, control) = Grant::issue(value, domain);
+                view.grants.insert((service.siid, row.piid), grant);
+                row.control = Some(control);
             }
         }
-        Self {
-            index: Arc::downgrade(&selection.index),
-            entry: Arc::downgrade(&selection.entry),
-            record: Arc::downgrade(&selection.record),
-            created,
-            wall,
-            actions: super::actions::issue(&selection.record.data.spec, services),
-            grants,
-        }
+        view.actions = super::actions::issue(&selection.record.data.spec, services);
+        view
     }
 
     // Monotonic time can pause during sleep. Either clock going backwards
@@ -197,35 +230,69 @@ impl Snapshot {
                 .is_some_and(|age| age < CONTROL_TTL)
     }
 
+    pub(super) fn eligible(&self, catalog: &Catalog<impl Store>, target: &ReadTarget) -> bool {
+        match &self.binding {
+            Binding::Lan => true,
+            Binding::Published { .. } => self
+                .selection()
+                .is_some_and(|s| s.eligible(catalog, target)),
+            Binding::Unmapped(previous) => catalog.index.ready().is_some_and(|index| {
+                previous.ptr_eq(&Arc::downgrade(&index))
+                    && index.verified
+                    && !index.retry
+                    && index.fresh(catalog.now(), super::INDEX_TTL)
+                    && matches!(index.data.resolve(&target.model, None), Ok(None))
+            }),
+        }
+    }
+
     fn selection(&self) -> Option<Selection> {
+        let Binding::Published {
+            index,
+            entry,
+            record,
+        } = &self.binding
+        else {
+            return None;
+        };
         Some(Selection {
-            index: self.index.upgrade()?,
-            entry: self.entry.upgrade()?,
-            record: self.record.upgrade()?,
+            index: index.upgrade()?,
+            entry: entry.upgrade()?,
+            record: record.upgrade()?,
             stale: false,
         })
     }
 }
 
 impl Inventory {
-    pub(super) fn take_controls(&self, target: &ReadTarget, order: u64) -> Option<Snapshot> {
+    pub(crate) fn manual_command<'a>(&'a self, did: &'a str) -> anyhow::Result<Operation<'a>> {
+        let operation =
+            Operation::begin(self, did).ok_or_else(|| anyhow::anyhow!("Device busy"))?;
+        // A manual method may affect either view even if its reply is lost.
+        if let Some((_, member)) = self.list.lock().unwrap().members.get_mut(did) {
+            member.controls = None;
+            member.lan = None;
+        }
+        Ok(operation)
+    }
+
+    pub(super) fn update<R>(
+        &self,
+        target: &ReadTarget,
+        order: u64,
+        update: impl FnOnce(&mut super::Member) -> R,
+    ) -> Option<R> {
         let mut list = self.list.lock().unwrap();
         let (_, member) = list
             .members
             .get_mut(&target.did)
             .filter(|(n, _)| *n == order)?;
-        member.controls.take()
+        Some(update(member))
     }
 
-    pub(super) fn publish(&self, target: &ReadTarget, order: u64, snapshot: Snapshot) {
-        let mut list = self.list.lock().unwrap();
-        if let Some((_, member)) = list
-            .members
-            .get_mut(&target.did)
-            .filter(|(n, _)| *n == order)
-        {
-            member.controls = Some(snapshot);
-        }
+    pub(super) fn publish(&self, target: &ReadTarget, order: u64, snapshot: Snapshot) -> bool {
+        self.update(target, order, |m| m.controls = Some(Box::new(snapshot)))
+            .is_some()
     }
 }
 
@@ -320,18 +387,18 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
                     .map_or(ReadingState::Unavailable, |row| decode(property, row));
                 match &state {
                     ReadingState::Value { value: actual, .. } if actual == value => {
-                        let ticket = (!pending && snapshot.fresh(catalog)).then(|| {
-                            let ticket = Uuid::new_v4().to_string();
-                            snapshot.grants.insert(
-                                (*siid, *piid),
-                                Grant {
-                                    ticket: ticket.clone(),
-                                    reported: actual.clone(),
-                                },
-                            );
-                            self.inventory.publish(target, order, snapshot);
-                            ticket
-                        });
+                        let ticket = if !pending && snapshot.fresh(catalog) {
+                            // MIoT can change the mode or power required by legacy
+                            // controls. Keep the other MIoT grants and their deadline.
+                            snapshot.lights.clear();
+                            let (grant, control) = Grant::issue(actual, domain);
+                            snapshot.grants.insert(key, grant);
+                            self.inventory
+                                .publish(target, order, snapshot)
+                                .then_some(control.ticket)
+                        } else {
+                            None
+                        };
                         Check::Matched { state, ticket }
                     }
                     ReadingState::Value { .. } => Check::Different { state },

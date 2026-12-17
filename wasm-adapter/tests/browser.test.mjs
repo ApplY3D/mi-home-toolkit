@@ -2040,3 +2040,190 @@ test('restored action metadata requires fresh verification and monotonic rollbac
   mono++
   assert.deepEqual(await run(ticket), { kind: 'Stale' })
 })
+
+// Synthetic signed cloud RPCs. See miio/src/tests/e2e_yeelight.rs for the
+// corresponding HTTP transcripts and the distinction between miIO and LAN.
+const color5 = { ...lamp, model: 'yeelink.light.color5', spec_type: undefined }
+const lightReply = (...result) => response({ code: 0, message: 'ok', result })
+const rpcData = calls => calls.filter(c => c.url.endsWith('/home/rpc/d1')).map(c => {
+  assert.equal(c.target, 'https://us.api.io.mi.com')
+  assert.equal(c.method, 'POST')
+  assert.equal(Buffer.from(c.fields.get('signature'), 'base64').length, 32)
+  return JSON.parse(c.fields.get('data'))
+})
+
+async function yeelight(t, device, ...steps) {
+  const { invoke, login, calls } = await fixture(
+    t, sign(), renewable(), token(), inventory(device), ...steps
+  )
+  const { id: sessionId } = await login().result
+  const target = { did: device.did, model: device.model }
+  const read = () => invoke('read_lan_control', { sessionId, target })
+  assert.deepEqual(await read(), { kind: 'Stale' })
+  const [card] = await invoke('get_devices', { sessionId })
+  assert.equal(card.lanControl, true)
+  const readings = () => invoke('get_readings', { sessionId, target, refreshSpec: false })
+  const write = (ticket, value, field = 'Lan', patch = {}) =>
+    invoke('set_light', { sessionId, change: { target, field, ticket, value, ...patch } })
+  return { invoke, sessionId, calls, read, readings, write }
+}
+
+test('mixed snapshots rotate MIoT tickets only on a settled match and retire legacy RGB', async (t) => {
+  const type = 'urn:miot-spec-v2:device:light:0000A001:yeelink-color5:1'
+  const brightness = { ...spec.services[0].properties[0], iid: 2,
+    type: 'urn:miot-spec-v2:property:brightness:0000000D:yeelink-color5:1' }
+  const service = { iid: 2, type: 'urn:miot-spec-v2:service:light:00007802:yeelink-color5:1',
+    properties: [brightness] }
+  const row = (value, code = 0) => response({ code: 0, result: [{ ...reading, piid: 2, value, code }] })
+  const { invoke, sessionId, readings, write, calls } = await yeelight(t, color5,
+    response({ instances: [{ model: color5.model, type, version: 1 }] }),
+    response({ type, services: [service] }), row(45), lightReply('on', '4000', '65280'),
+    row(), row(55), row(undefined, 1), row(65)
+  )
+  const target = { did: color5.did, model: color5.model }
+  const apply = (ticket, value) => invoke('set_property', {
+    sessionId, change: { target, siid: 2, piid: 2, ticket, value },
+  })
+  const { lights, services } = await readings()
+  const rgb = lights.find(light => light.field === 'Rgb').control.ticket
+  const first = services[0].properties[0].control.ticket
+  const { check } = await apply(first, 55)
+  assert.equal(typeof check.ticket, 'string')
+  assert.notEqual(check.ticket, first)
+  assert.deepEqual(await write(rgb, 1, 'Rgb'), { kind: 'Stale' })
+  const pending = await apply(check.ticket, 65)
+  assert.equal(pending.pending, true)
+  assert.equal(pending.check.kind, 'Matched')
+  assert.equal(pending.check.ticket, undefined)
+  assert.deepEqual(await apply(check.ticket, 75), { kind: 'Stale' })
+  assert.deepEqual(rpcData(calls), [{ method: 'get_prop', params: ['power', 'ct', 'rgb'] }])
+})
+
+test('classic Wi-Fi LAN reads grant only the exact device and never add lighting controls', async (t) => {
+  const classic = { ...color5, model: 'yeelink.light.mono4' }
+  const { calls, read, readings, write } = await yeelight(t, classic,
+    response(index), lightReply(''), lightReply('1', '0'), lightReply('1'),
+    lightReply('ok'), lightReply('0')
+  )
+  assert.deepEqual(await readings(), { kind: 'NoSpec' })
+  assert.deepEqual(rpcData(calls), [])
+  assert.deepEqual(await read(), { kind: 'Unavailable' })
+  assert.deepEqual(await read(), { kind: 'Unavailable' })
+  assert.deepEqual(await write('forged', false), { kind: 'Stale' })
+  const { ticket } = await read()
+  assert.deepEqual(await write(ticket, false, 'Power'), { kind: 'Stale' })
+  assert.equal((await write(ticket, false)).check.kind, 'Matched')
+  const get = { method: 'get_prop', params: ['lan_ctrl'] }
+  assert.deepEqual(rpcData(calls), [
+    get, get, get, { method: 'set_ps', params: ['cfg_lan_ctrl', '0'] }, get,
+  ])
+})
+
+test('LAN inventory ignores lookalikes and injected flags before any RPC', async (t) => {
+  const devices = ['color50', 'ceiling22', 'virtual', 'mono4.extra', 'mesh1'].map((suffix, i) => ({
+    ...color5, did: 'd' + i, model: 'yeelink.light.' + suffix, lanControl: true,
+  }))
+  const { invoke, login } = await fixture(t, sign(), direct(), token(), inventory(...devices))
+  const { id: sessionId } = await login().result
+  const cards = await invoke('get_devices', { sessionId })
+  assert.equal(cards.length, devices.length)
+  for (const { did, model, lanControl } of cards) {
+    assert.equal(lanControl, undefined)
+    assert.deepEqual(await invoke('read_lan_control', { sessionId, target: { did, model } }),
+      { kind: 'Unavailable' })
+  }
+})
+
+test('LAN settings use a single signed write, fresh grant and bounded verification', async (t) => {
+  const started = Promise.withResolvers()
+  const delayed = Promise.withResolvers()
+  const { read, readings, write, calls } = await yeelight(t, color5,
+    lightReply(false), lightReply('0'),
+    () => { started.resolve(); return delayed.promise },
+    lightReply('1'), lightReply('ok'), lightReply('private')
+  )
+  assert.deepEqual(await read(), { kind: 'Unavailable' })
+  const { enabled, ticket } = await read()
+  assert.equal(enabled, false)
+  await rejects(write(ticket, true, 'Lan', { method: 'toggle' }), 'InvalidParams')
+  assert.deepEqual(await write(ticket, true, 'Power'), { kind: 'Stale' })
+  const applying = write(ticket, true)
+  await Promise.race([started.promise, applying.then(() => assert.fail('missing write'))])
+  assert.deepEqual(await read(), { kind: 'Busy' })
+  assert.deepEqual(await readings(), { kind: 'Busy' })
+  assert.deepEqual(await write(ticket, true), { kind: 'Busy' })
+  delayed.resolve(lightReply('ok'))
+  const { check } = await applying
+  assert.equal(check.kind, 'Matched')
+  assert.equal(check.state.value, true)
+  assert.notEqual(check.ticket, ticket)
+  assert.deepEqual(await write(ticket, true), { kind: 'Stale' })
+  assert.deepEqual(await write(check.ticket, false), {
+    kind: 'Acknowledged', pending: false, check: { kind: 'Unavailable' },
+  })
+  assert.deepEqual(await write(check.ticket, false), { kind: 'Stale' })
+  const get = { method: 'get_prop', params: ['lan_ctrl'] }
+  assert.deepEqual(rpcData(calls), [
+    get, get, { method: 'set_ps', params: ['cfg_lan_ctrl', '1'] }, get,
+    { method: 'set_ps', params: ['cfg_lan_ctrl', '0'] }, get,
+  ])
+})
+
+test('Lamp15 background uses integer RGB, no HSV or aggregate switch, no replay on renewal', async (t) => {
+  const device = { ...color5, model: 'yeelink.light.lamp15' }
+  const state = () => lightReply('off', '50', '5000', 'on', '22', '3500', '65280')
+  const { calls, readings, write } = await yeelight(t, device, response(index),
+    state(), state(), lightReply('ok'), expired(), renewed(), token('fresh'), inventory(device)
+  )
+  const first = await readings()
+  assert.equal(first.lights[0].state.value, false)
+  assert.equal(first.lights[1].control, undefined)
+  assert.equal(first.lights[3].state.value, true)
+  const apply = (ticket, value) => write(ticket, value, 'BackgroundRgb')
+  assert.deepEqual(await apply(first.lights[6].control.ticket, '16711680'), { kind: 'Invalid' })
+  const { lights } = await readings()
+  const { ticket } = lights[6].control
+  await rejects(write(ticket, 0, 'BackgroundHsv'), 'InvalidParams')
+  assert.deepEqual(await apply(ticket, 16711680), {
+    kind: 'Acknowledged', pending: false, check: { kind: 'Renewed' },
+  })
+  assert.deepEqual(await apply(ticket, 16711680), { kind: 'Stale' })
+  const get = {
+    method: 'get_prop', params: ['main_power', 'bright', 'ct', 'bg_power', 'bg_bright', 'bg_ct', 'bg_rgb'],
+  }
+  assert.deepEqual(rpcData(calls), [
+    get, get, { method: 'bg_set_rgb', params: [16711680, 'smooth', 300] },
+    { method: 'get_prop', params: ['bg_rgb'] },
+  ])
+})
+
+for (const end of ['renewal', 'inventory', 'region', 'ambiguous']) {
+  test('LAN write never falls back or starts a stale check after ' + end, async (t) => {
+    const started = Promise.withResolvers()
+    const delayed = Promise.withResolvers()
+    const steps = {
+      renewal: [renewed(), token('fresh'), inventory(color5)],
+      inventory: [inventory(color5)], region: [], ambiguous: [],
+    }
+    const { read, write, calls, sessionId, invoke } = await yeelight(
+      t, color5, lightReply('1'), () => { started.resolve(); return delayed.promise }, ...steps[end]
+    )
+    const { ticket } = await read()
+    const applying = write(ticket, false)
+    await Promise.race([started.promise, applying.then(() => assert.fail('missing write'))])
+    if (end === 'inventory') await invoke('get_devices', { sessionId })
+    if (end === 'region') await invoke('set_country', { sessionId, country: 'de' })
+    if (end === 'renewal') delayed.resolve(expired())
+    else if (end === 'ambiguous') delayed.resolve(lightReply('ok', 'private'))
+    else delayed.resolve(lightReply('ok'))
+    if (end === 'region') await rejects(applying, 'StaleSession')
+    else {
+      assert.deepEqual(await applying, { kind: end === 'renewal' ? 'Renewed' : 'Unknown' })
+      assert.deepEqual(await write(ticket, false), { kind: 'Stale' })
+    }
+    assert.deepEqual(rpcData(calls), [
+      { method: 'get_prop', params: ['lan_ctrl'] },
+      { method: 'set_ps', params: ['cfg_lan_ctrl', '0'] },
+    ])
+  })
+}

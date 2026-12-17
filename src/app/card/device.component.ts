@@ -8,7 +8,6 @@ import {
   linkedSignal,
   output,
   signal,
-  untracked,
 } from '@angular/core'
 import { Device } from '../types'
 import { DeviceReadingsComponent } from './device-readings.component'
@@ -17,7 +16,7 @@ import { CommonModule } from '@angular/common'
 import { deviceToImageMap } from '../constants'
 import { IconComponent } from '../icon/icon.component'
 import { MiService } from '../mi.service'
-import { FormsModule } from '@angular/forms'
+import { LanControlComponent } from './lan-control.component'
 import { injectQuery } from '@tanstack/angular-query-experimental'
 
 @Component({
@@ -74,27 +73,11 @@ import { injectQuery } from '@tanstack/angular-query-experimental'
               }
             </div>
           </h2>
-          @if ((source() === 'query' && deviceQuery.isError()) || lanModeError()) {
+          @if (source() === 'query' && deviceQuery.isError()) {
             <p role="alert" class="text-error">Device request failed. Refresh to check its status.</p>
           }
-          @if (lanModeAvailable()) {
-            <label
-              class="label cursor-pointer justify-start text-inherit"
-              (click)="lanModeChange()"
-            >
-              LAN Control
-
-              @if (lanModeLoading()) {
-                <span class="loading loading-spinner loading-md"></span>
-              } @else {
-                <input
-                  [ngModel]="lanMode()"
-                  type="checkbox"
-                  checked="checked"
-                  class="toggle"
-                />
-              }
-            </label>
+          @if (device.isOnline && device.lanControl) {
+            <app-lan-control [device]="device" />
           }
           <div class="flex flex-wrap gap-2">
             <button
@@ -129,7 +112,7 @@ import { injectQuery } from '@tanstack/angular-query-experimental'
     }
   `,
   changeDetection: ChangeDetectionStrategy.Eager,
-  imports: [CommonModule, IconComponent, FormsModule, DeviceDetailsComponent, DeviceReadingsComponent],
+  imports: [CommonModule, IconComponent, LanControlComponent, DeviceDetailsComponent, DeviceReadingsComponent],
 })
 export class DeviceComponent {
   miService = inject(MiService)
@@ -176,45 +159,4 @@ export class DeviceComponent {
   deviceImage = computed(() =>
     deviceToImageMap.get(this.deviceComputed().model)
   )
-
-  lanMode = signal(false)
-  lanModeAvailable = computed(
-    () =>
-      !this.unavailable() &&
-      this.deviceComputed().isOnline &&
-      this.deviceComputed().model.startsWith('yeelink.light')
-  )
-  lanModeError = signal(false)
-  lanModeLoading = signal(false)
-  lanModeEffect = effect(() => {
-    const device = this.deviceComputed()
-    const lanModeLoading = untracked(() => this.lanModeLoading())
-    const lanModeAvailable = this.lanModeAvailable()
-    if (lanModeAvailable && !lanModeLoading) {
-      this.lanModeLoading.set(true)
-      this.lanModeError.set(false)
-      this.miService
-        .getProp({ did: device.did, name: ['lan_ctrl'] })
-        .then((res) => this.lanMode.set(Array.isArray(res) && res[0] === '1'))
-        .catch(() => this.lanModeError.set(true))
-        .finally(() => this.lanModeLoading.set(false))
-    }
-  })
-  lanModeChange() {
-    const lanModeLoading = this.lanModeLoading()
-    if (lanModeLoading) return
-    this.lanModeLoading.set(true)
-    this.lanModeError.set(false)
-    const device = this.deviceComputed()
-    const lanMode = this.lanMode()
-    this.miService
-      .setProp({
-        did: device.did,
-        name: 'cfg_lan_ctrl',
-        value: lanMode ? '0' : '1',
-      })
-      .then(() => this.lanMode.set(!lanMode))
-      .catch(() => this.lanModeError.set(true))
-      .finally(() => this.lanModeLoading.set(false))
-  }
 }

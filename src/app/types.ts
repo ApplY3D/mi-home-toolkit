@@ -5,7 +5,8 @@ export type Device = {
   did: string
   extra: Record<string, any>
   family_id: number
-  isOnline: Boolean
+  isOnline: boolean
+  lanControl?: boolean
   latitude: string
   localip: string
   longitude: string
@@ -62,6 +63,7 @@ export type Control = {
   ticket: string
   domain:
     | { kind: 'Toggle' }
+    | { kind: 'Rgb' }
     | { kind: 'Range'; min: number; max: number; step: number }
     | { kind: 'Choice'; options: { value: number; label: string }[] }
 }
@@ -86,6 +88,24 @@ export type WriteResult =
         | { kind: 'Unavailable' | 'Renewed' }
     }
 
+export type LanControl =
+  | { kind: 'Available'; enabled: boolean; ticket: string }
+  | { kind: 'Busy' | 'Unavailable' | 'Renewed' | 'Stale' }
+
+export type LightReading = {
+  field:
+    | 'Power'
+    | 'Brightness'
+    | 'Temperature'
+    | 'Rgb'
+    | 'BackgroundPower'
+    | 'BackgroundBrightness'
+    | 'BackgroundTemperature'
+    | 'BackgroundRgb'
+  state: ReadingState
+  control?: Control
+}
+
 export type Readings =
   | {
       kind: 'Busy' | 'NoSpec' | 'Unsupported' | 'Offline' | 'Stale' | 'SpecUnavailable' | 'Renewed'
@@ -95,6 +115,7 @@ export type Readings =
       truncated: boolean
       verifySpec: boolean
       services: ReadingService[]
+      lights?: LightReading[]
     }
 
 export type ActionControl = {

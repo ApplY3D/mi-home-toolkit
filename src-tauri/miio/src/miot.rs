@@ -5,10 +5,11 @@ mod cache;
 mod files;
 mod index;
 mod readings;
-pub(crate) use readings::Inventory;
+pub(crate) use readings::{supports_lan, Inventory};
 pub use readings::{
     ActionControl, ActionInput, ActionKind, ActionResult, Argument, Change, Check, Control, Domain,
-    Invocation, ReadTarget, Reading, ReadingService, ReadingState, Readings, WriteResult,
+    Invocation, LanControl, LightChange, LightField, LightReading, ReadTarget, Reading,
+    ReadingService, ReadingState, Readings, WriteResult,
 };
 mod spec;
 mod store;

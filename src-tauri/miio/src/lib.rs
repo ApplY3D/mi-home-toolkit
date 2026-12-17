@@ -116,6 +116,12 @@ pub struct Device {
     mac: String,
     model: String,
     #[serde(
+        skip_deserializing,
+        rename = "lanControl",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    lan_control: bool,
+    #[serde(
         default,
         deserialize_with = "spec_hint",
         skip_serializing_if = "Option::is_none"
@@ -219,8 +225,11 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
         let result = self
             .request("/home/device_list", req, Some(country), "Device list")
             .await?;
-        let devices: DeviceListResponse =
+        let mut devices: DeviceListResponse =
             serde_json::from_value(result).map_err(|_| anyhow!("Invalid device list response"))?;
+        for device in &mut devices.list {
+            device.lan_control = miot::supports_lan(&device.model, &device.did);
+        }
         inventory.apply(country, device_ids, &devices.list);
         Ok(devices.list)
     }
@@ -238,6 +247,7 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
         params: Option<Value>,
         country: Option<&str>,
     ) -> Result<Value> {
+        let _operation = self.inventory.manual_command(device_id)?;
         let data = json!({ "method": method, "params": params });
         self.request(
             &format!("/home/rpc/{device_id}"),

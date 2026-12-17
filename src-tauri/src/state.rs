@@ -775,6 +775,44 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
         .await
     }
 
+    pub async fn read_lan_control(
+        &self,
+        id: u64,
+        target: &ReadTarget,
+    ) -> Result<miio::miot::LanControl> {
+        self.request(
+            id,
+            async |s| {
+                s.client
+                    .read_lan_control(&self.catalog, &s.info.country, target, || {
+                        self.current_client(id, s)
+                    })
+                    .await
+            },
+            |_, _| Ok(miio::miot::LanControl::Renewed),
+        )
+        .await
+    }
+
+    pub async fn set_light(
+        &self,
+        id: u64,
+        change: &miio::miot::LightChange,
+    ) -> Result<miio::miot::WriteResult> {
+        self.request(
+            id,
+            async |s| {
+                s.client
+                    .set_light(&self.catalog, &s.info.country, change, || {
+                        self.current_client(id, s)
+                    })
+                    .await
+            },
+            |_, error| Ok(miio::miot::WriteResult::renewed(error)),
+        )
+        .await
+    }
+
     pub async fn set_property(
         &self,
         id: u64,

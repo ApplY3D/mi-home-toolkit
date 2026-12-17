@@ -6,6 +6,8 @@ import {
   ActionResult,
   Device,
   GetDevicesResponse,
+  LanControl,
+  LightReading,
   Readings,
   Specification,
   WriteResult,
@@ -104,13 +106,20 @@ export class MiService {
     })
   }
 
-  getProp({ did, name }: { did: string; name: string | string[] }) {
-    const params = JSON.stringify(Array.isArray(name) ? name : [name])
-    return this.callDevice({ did, method: 'get_prop', params })
+  readLanControl({ did, model, spec_type }: Device) {
+    return this.request<LanControl>('read_lan_control', {
+      target: { did, model, specType: spec_type },
+    })
   }
 
-  setProp({ did, name, value }: { did: string; name: string; value: string }) {
-    const params = JSON.stringify([name, value])
-    return this.callDevice({ did, method: 'set_ps', params })
+  setLight(
+    { did, model, spec_type }: Device,
+    field: 'Lan' | LightReading['field'],
+    ticket: string,
+    value: boolean | number
+  ) {
+    return this.request<WriteResult>('set_light', {
+      change: { target: { did, model, specType: spec_type }, field, ticket, value },
+    })
   }
 }

@@ -1,6 +1,10 @@
 import { Component, input, linkedSignal, output } from '@angular/core'
 import type { Control } from '../types'
 
+export function rgbHex(value: string | number | boolean) {
+  return '#' + Number(value).toString(16).padStart(6, '0').toUpperCase()
+}
+
 @Component({
   selector: 'app-property-control',
   template: `
@@ -36,6 +40,22 @@ import type { Control } from '../types'
             />
           </div>
           <span>Set to {{ draft() }}{{ unit() }}</span>
+        }
+        @case ('Rgb') {
+          <input
+            #color
+            type="color"
+            class="h-9 w-14 cursor-pointer rounded border border-base-300"
+            [attr.aria-label]="label()"
+            [value]="rgbHex(draft())"
+            [disabled]="blocked()"
+            (input)="draft.set(parseColor(color.value))"
+          />
+          @if (draft() === 0) {
+            <span>Use power to turn off. Choose a color other than black.</span>
+          } @else {
+            <span>Set to {{ rgbHex(draft()) }}</span>
+          }
         }
         @case ('Choice') {
           <span>Set to</span>
@@ -75,6 +95,12 @@ export class PropertyControlComponent {
   apply = output<boolean | number>()
   draft = linkedSignal(this.reported)
 
+  rgbHex = rgbHex
+
+  parseColor(value: string) {
+    return /^#[0-9a-f]{6}$/i.test(value) ? Number.parseInt(value.slice(1), 16) : 0
+  }
+
   select(value: string) {
     const domain = this.control().domain
     if (domain.kind !== 'Choice') return
@@ -85,6 +111,7 @@ export class PropertyControlComponent {
   candidate() {
     const value = this.draft()
     if (this.blocked() || value === this.reported()) return
+    if (this.control().domain.kind === 'Rgb' && value === 0) return
     if (typeof value === 'boolean') return value
     return typeof value === 'number' && Number.isSafeInteger(value) ? value : undefined
   }
