@@ -6,7 +6,10 @@ mod files;
 mod index;
 mod readings;
 pub(crate) use readings::Inventory;
-pub use readings::{ReadTarget, Reading, ReadingService, ReadingState, Readings};
+pub use readings::{
+    Change, Check, Control, Domain, ReadTarget, Reading, ReadingService, ReadingState, Readings,
+    WriteResult,
+};
 mod spec;
 mod store;
 
@@ -18,8 +21,8 @@ use index::{Index, Release};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 pub use spec::{Action, Choice, Property, Service, Specification};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 pub use store::{Slot, Store};
-use web_time::{SystemTime, UNIX_EPOCH};
 
 const INSTANCES: &str = "https://miot-spec.org/miot-spec-v2/instances";
 const INSTANCE: &str = "https://miot-spec.org/miot-spec-v2/instance";
@@ -90,6 +93,10 @@ enum Failure {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Record<T> {
+    // Local stores are for inspection and reads. Only this process's
+    // successful public GETs can establish a mapping for a write.
+    #[serde(skip)]
+    verified: bool,
     format: u8,
     fetched_at: u64,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -114,6 +121,7 @@ impl<T: Serialize> Record<T> {
             return None;
         }
         let text = serde_json::to_string(&Record {
+            verified: false,
             format: FORMAT,
             fetched_at: self.fetched_at,
             retry: true,
@@ -133,6 +141,7 @@ struct Published {
 }
 
 struct Selection {
+    index: Arc<Record<Index>>,
     entry: Arc<SpecEntry>,
     record: Arc<Record<Published>>,
     stale: bool,
@@ -166,14 +175,29 @@ impl<S: Store> Catalog<S> {
     }
 
     fn now(&self) -> u64 {
+        self.wall_time().unwrap_or_default().as_secs()
+    }
+
+    fn wall_time(&self) -> Option<Duration> {
         #[cfg(test)]
         if let Some(now) = self.clock {
-            return now;
+            return (now > 0).then_some(Duration::from_secs(now));
         }
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs()
+        #[cfg(not(target_arch = "wasm32"))]
+        let time = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?;
+        #[cfg(target_arch = "wasm32")]
+        let time = {
+            // web-time 1.1 panics on negative JS timestamps. Reject invalid
+            // dates before signing, including non-finite or out-of-range ones.
+            let ms = js_sys::Date::now();
+            if !(0.0..=8.64e15).contains(&ms) || ms.fract() != 0.0 {
+                return None;
+            }
+            Duration::from_millis(ms as u64)
+        };
+        (!time.is_zero()).then_some(time)
     }
 
     /// A single early retry budget for the registry, even if many different
@@ -207,6 +231,7 @@ impl<S: Store> Catalog<S> {
         match request.await {
             Ok(data) => {
                 let record = Record {
+                    verified: true,
                     format: FORMAT,
                     fetched_at: self.now(),
                     retry: false,
@@ -377,6 +402,7 @@ impl<S: Store> Catalog<S> {
             return Err(Unavailable);
         }
         Ok(Some(Selection {
+            index,
             entry: shared,
             record,
             stale,

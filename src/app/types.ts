@@ -58,20 +58,43 @@ type ReadingState =
   | { kind: 'Value'; value: boolean | number | string; choice: string | null }
   | { kind: 'Unavailable' | 'Unsupported' | 'Offline' }
 
+export type Control = {
+  ticket: string
+  domain:
+    | { kind: 'Toggle' }
+    | { kind: 'Range'; min: number; max: number; step: number }
+    | { kind: 'Choice'; options: { value: number; label: string }[] }
+}
+
+export type Reading = {
+  piid: number
+  label: string
+  format: string
+  unit: string | null
+  state: ReadingState
+  control?: Control
+}
+
+export type WriteResult =
+  | { kind: 'Busy' | 'Stale' | 'Invalid' | 'Rejected' | 'Unknown' | 'Renewed' }
+  | {
+      kind: 'Acknowledged'
+      pending: boolean
+      check:
+        | { kind: 'Matched'; state: ReadingState; ticket?: string }
+        | { kind: 'Different'; state: ReadingState }
+        | { kind: 'Unavailable' | 'Renewed' }
+    }
+
 export type Readings =
   | { kind: 'Busy' | 'NoSpec' | 'Unsupported' | 'Offline' | 'Stale' | 'SpecUnavailable' | 'Renewed' }
   | {
       kind: 'Available'
       truncated: boolean
+      verifySpec: boolean
       services: {
         siid: number
         label: string
-        properties: {
-          piid: number
-          label: string
-          format: string
-          unit: string | null
-          state: ReadingState
-        }[]
+        properties: Reading[]
       }[]
     }

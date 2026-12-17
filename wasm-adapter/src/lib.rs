@@ -98,6 +98,10 @@ enum Command {
         #[serde(default)]
         refresh: bool,
     },
+    SetProperty {
+        session_id: u32,
+        change: miio::miot::Change,
+    },
     GetReadings {
         session_id: u32,
         target: miio::miot::ReadTarget,
@@ -337,6 +341,23 @@ impl Browser {
                 self.state.borrow().session(session_id)?;
                 output(&spec.map_err(|_| RequestFailed)?)
             }
+            Command::SetProperty { session_id, change } => {
+                self.request(
+                    session_id,
+                    async |s| {
+                        s.client
+                            .set_property(&self.catalog, &s.country, &change, || {
+                                self.state
+                                    .borrow()
+                                    .session(session_id)
+                                    .is_ok_and(|live| Rc::ptr_eq(&live.client, &s.client))
+                            })
+                            .await
+                    },
+                    |_, error| output(&miio::miot::WriteResult::renewed(error)),
+                )
+                .await
+            }
             Command::GetReadings {
                 session_id,
                 target,
@@ -360,7 +381,7 @@ impl Browser {
                             )
                             .await
                     },
-                    |_| output(&miio::miot::Readings::Renewed),
+                    |_, _| output(&miio::miot::Readings::Renewed),
                 )
                 .await
             }
@@ -375,7 +396,7 @@ impl Browser {
                 self.request(
                     session_id,
                     async |s| s.client.get_devices(None, Some(&s.country)).await,
-                    |list| output(&list),
+                    |list, _| output(&list),
                 )
                 .await
             }
@@ -383,7 +404,7 @@ impl Browser {
                 self.request(
                     session_id,
                     async |s| s.client.get_device(&did, Some(&s.country)).await,
-                    |list| {
+                    |list, _| {
                         output(
                             &list
                                 .iter()
@@ -412,7 +433,7 @@ impl Browser {
                             .call_device(&did, &method, params, Some(&s.country))
                             .await
                     },
-                    |_| Err(CommandInterrupted),
+                    |_, _| Err(CommandInterrupted),
                 )
                 .await
             }
@@ -505,19 +526,22 @@ impl Browser {
         &self,
         id: u32,
         run: impl AsyncFnOnce(&Session) -> anyhow::Result<R>,
-        recover: impl FnOnce(&[Device]) -> Result<JsValue>,
+        recover: impl FnOnce(&[Device], &anyhow::Error) -> Result<JsValue>,
     ) -> Result<JsValue> {
         let snapshot = self.state.borrow().session(id)?.clone();
         self.state.borrow_mut().verified_devices = None;
         let sequence = self.state.borrow().sequence;
         let result = run(&snapshot).await;
+        let error = match result {
+            Ok(value) => {
+                self.state.borrow().session(id)?;
+                return output(&value);
+            }
+            Err(error) => error,
+        };
         let renewal = {
             let state = self.state.borrow();
             let current = state.session(id)?;
-            let error = match result {
-                Ok(value) => return output(&value),
-                Err(error) => error,
-            };
             let expired = error
                 .downcast_ref::<miio::SessionExpired>()
                 .ok_or(RequestFailed)?;
@@ -546,7 +570,7 @@ impl Browser {
         let mut state = self.state.borrow_mut();
         let current = state.session(id)?;
         match outcome {
-            Ok(list) => recover(&list),
+            Ok(list) => recover(&list, &error),
             Err(RenewalError::RetryLater) => Err(RequestFailed),
             Err(RenewalError::Superseded) => Err(StaleSession),
             Err(RenewalError::SignIn)

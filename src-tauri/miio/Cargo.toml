@@ -26,6 +26,7 @@ web-time = "1"
 # rand 0.8 and uuid v4 each need their JavaScript randomness backend.
 getrandom = {version = "0.2", features = ["js"]}
 gloo-timers = {version = "0.4", features = ["futures"]}
+js-sys = "0.3"
 uuid = {version = "1.17.0", features = ["js"]}
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]

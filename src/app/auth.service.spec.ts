@@ -37,7 +37,7 @@ describe('desktop sign-in and devices', () => {
   const dispatch: Parameters<typeof mockIPC>[0] = async (command, args) => {
     const session = auth.session()
     const value = await ipc(command, args)
-    if (['get_devices', 'get_device', 'get_readings', 'call_device'].includes(command)) {
+    if (['get_devices', 'get_device', 'get_readings', 'set_property', 'call_device'].includes(command)) {
       return { session, result: { Ok: value } }
     }
     return value
@@ -462,6 +462,174 @@ describe('desktop sign-in and devices', () => {
     }],
   }
 
+  const editable = {
+    kind: 'Available', truncated: false, verifySpec: false,
+    services: [{
+      siid: 2, label: 'Left', properties: [
+        { piid: 1, label: 'Power', state: { kind: 'Value', value: false },
+          control: { ticket: 'one', domain: { kind: 'Toggle' } } },
+        { piid: 3, label: 'Brightness', unit: 'percentage', state: { kind: 'Value', value: 50 },
+          control: { ticket: 'three', domain: { kind: 'Range', min: 5, max: 100, step: 5 } } },
+        { piid: 4, label: 'Mode', state: { kind: 'Value', value: 2, choice: 'Night' },
+          control: { ticket: 'four', domain: { kind: 'Choice', options: [
+            { value: 0, label: 'Day' }, { value: 2, label: 'Night' },
+          ] } } },
+        { piid: 5, label: 'Unknown', state: { kind: 'Unavailable' } },
+      ],
+    }],
+  }
+
+  async function openControls() {
+    const { page, fixture } = await renderLamp()
+    ipc.mockReturnValueOnce(editable)
+    button(page, 'Readings').click()
+    await expect.poll(() => page.querySelector('input[type=range]')).toBeTruthy()
+    const apply = (name: string) =>
+      page.querySelector<HTMLButtonElement>(`button[aria-label="Apply Left · ${name}"]`)!
+    return { page, fixture, apply }
+  }
+
+  it('keeps drafts separate and commits only once even on duplicate or competing activation', async () => {
+    const { page, fixture, apply } = await openControls()
+    expect(page.querySelectorAll('app-property-control')).toHaveLength(3)
+    const slider = page.querySelector<HTMLInputElement>('input[type=range]')!
+    expect([slider.min, slider.max, slider.step, slider.value]).toEqual(['5', '100', '5', '50'])
+    const submit = apply('Brightness')
+    submit.click()
+    for (const value of ['55', '60', '65']) {
+      slider.value = value
+      slider.dispatchEvent(new Event('input'))
+    }
+    page.querySelector<HTMLInputElement>('app-property-control input[type=checkbox]')!.click()
+    await fixture.whenStable()
+    expect(page.textContent).toContain('50%')
+    expect(page.textContent).toContain('Set to 65')
+    expect(ipc).toHaveBeenCalledTimes(3)
+    const next = pending<unknown>()
+    ipc.mockReturnValueOnce(next.promise)
+    submit.focus()
+    submit.click()
+    submit.click()
+    apply('Power').click()
+    button(page, 'Refresh readings').click()
+    await expect.poll(() => page.textContent).toContain('Requested 65%')
+    expect(ipc).toHaveBeenCalledTimes(4)
+    expect(ipc).toHaveBeenLastCalledWith('set_property', { sessionId: 1, change: {
+      target: { did: lamp.did, model: lamp.model, specType: lamp.spec_type },
+      siid: 2, piid: 3, ticket: 'three', value: 65,
+    } })
+    expect(slider.disabled).toBe(true)
+    next.resolve({ kind: 'Acknowledged', pending: false, check: {
+      kind: 'Matched', state: { kind: 'Value', value: 65 }, ticket: 'new',
+    } })
+    await expect.poll(() => page.textContent).toContain('Cloud value matches')
+    expect(page.textContent).not.toContain('50%')
+    expect(page.querySelector('input[type=range]')).toBe(slider)
+    expect(document.activeElement).toBe(submit)
+    submit.click()
+    expect(ipc).toHaveBeenCalledTimes(4)
+    slider.value = '70'
+    slider.dispatchEvent(new Event('input'))
+    ipc.mockReturnValueOnce({ kind: 'Rejected' })
+    submit.click()
+    await expect.poll(() => page.textContent).toContain('Cloud rejected')
+    expect(ipc.mock.calls.at(-1)?.[1]).toMatchObject({ change: { ticket: 'new', value: 70 } })
+    ipc.mockReturnValueOnce(readings)
+    button(page, 'Refresh readings').click()
+    await expect.poll(() => page.textContent).toContain('Right light')
+    expect(page.textContent).not.toContain('Cloud rejected')
+  })
+
+  it.each([true, false])('requires refresh after a match without a ticket (pending %s)', async (pending) => {
+    const { page, apply } = await openControls()
+    const toggle = page.querySelector<HTMLInputElement>('input.toggle')!
+    toggle.click()
+    ipc.mockReturnValueOnce({ kind: 'Acknowledged', pending, check: {
+      kind: 'Matched', state: { kind: 'Value', value: true },
+    } })
+    apply('Power').click()
+    await expect.poll(() => page.textContent).toContain('Cloud value matches')
+    expect(page.textContent).toContain(pending ? 'pending' : 'acknowledged')
+    expect(page.textContent).toContain('Refresh readings before another change')
+    expect(page.querySelector('dd')!.textContent!.trim()).toBe('On')
+    expect(toggle.disabled).toBe(true)
+    expect(page.querySelector<HTMLInputElement>('input[type=range]')!.disabled).toBe(true)
+    toggle.click()
+    apply('Power').click()
+    expect(ipc).toHaveBeenCalledTimes(4)
+    ipc.mockReturnValueOnce(editable)
+    button(page, 'Refresh readings').click()
+    await expect.poll(() => page.querySelector<HTMLInputElement>('input.toggle')?.disabled).toBe(false)
+  })
+
+  it('disables Apply for a non-finite slider draft', async () => {
+    const { page, fixture, apply } = await openControls()
+    const slider = page.querySelector<HTMLInputElement>('input[type=range]')!
+    Object.defineProperty(slider, 'valueAsNumber', { value: NaN })
+    slider.dispatchEvent(new Event('input'))
+    await fixture.whenStable()
+    ipc.mockReturnValueOnce({ kind: 'Invalid' })
+    apply('Brightness').click()
+    expect(ipc).toHaveBeenCalledTimes(3)
+    expect(apply('Brightness').getAttribute('aria-disabled')).toBe('true')
+  })
+
+  it('sends choice zero as a number, then displays conflicting cloud data until refresh', async () => {
+    const { page, apply } = await openControls()
+    const select = page.querySelector<HTMLSelectElement>('app-property-control select')!
+    expect(select.value).toBe('2')
+    select.value = '0'
+    select.dispatchEvent(new Event('change'))
+    expect(ipc).toHaveBeenCalledTimes(3)
+    ipc.mockReturnValueOnce({ kind: 'Acknowledged', pending: true, check: {
+      kind: 'Different', state: { kind: 'Value', value: 2, choice: 'Night' },
+    } })
+    apply('Mode').click()
+    await expect.poll(() => page.textContent).toContain('different value')
+    expect(ipc.mock.calls.at(-1)?.[1]).toMatchObject({ change: { piid: 4, value: 0 } })
+    expect(page.textContent).toContain('Requested Day (0)')
+    expect(page.textContent).toContain('Night (2)')
+    expect(page.textContent).toContain('pending')
+    apply('Mode').click()
+    expect(ipc).toHaveBeenCalledTimes(4)
+  })
+
+  it('keeps the old report after an interrupted toggle, hides errors and requires refresh', async () => {
+    const { page, apply } = await openControls()
+    const toggle = page.querySelector<HTMLInputElement>('input.toggle')!
+    toggle.click()
+    expect(ipc).toHaveBeenCalledTimes(3)
+    ipc.mockRejectedValueOnce(new Error('private'))
+    apply('Power').click()
+    await expect.poll(() => page.textContent).toContain('Outcome unknown')
+    expect(page.textContent).not.toContain('private')
+    expect(page.querySelector('dd')!.textContent!.trim()).toBe('Off')
+    expect(ipc.mock.calls.at(-1)?.[1]).toMatchObject({ change: { value: true } })
+    expect(toggle.disabled).toBe(true)
+  })
+
+  it('drops a late write when the input device is replaced', async () => {
+    const late = pending<unknown>()
+    ipc.mockReturnValueOnce(first).mockReturnValueOnce(editable).mockReturnValueOnce(late.promise)
+      .mockReturnValueOnce(readings)
+    await auth.login(credentials)
+    const fixture = TestBed.createComponent(DeviceReadingsComponent)
+    const page: HTMLElement = fixture.nativeElement
+    fixture.componentRef.setInput('device', lamp)
+    await fixture.whenStable()
+    page.querySelector<HTMLInputElement>('input.toggle')!.click()
+    page.querySelector<HTMLButtonElement>('button[aria-label^=Apply]')!.click()
+    await expect.poll(() => page.textContent).toContain('Sending')
+    fixture.componentRef.setInput('device', { ...lamp, did: 'replacement' })
+    await expect.poll(() => page.textContent).toContain('Right light')
+    late.resolve({ kind: 'Acknowledged', pending: false, check: {
+      kind: 'Matched', state: { kind: 'Value', value: true }, ticket: 'new',
+    } })
+    await fixture.whenStable()
+    expect(page.textContent).not.toContain('matches')
+    expect(page.querySelector('dd')!.textContent!.trim()).toBe('Off')
+  })
+
   it('opens one cloud snapshot directly and clears it during explicit refresh', async () => {
     const { page, fixture } = await renderLamp()
     const open = button(page, 'Readings')
@@ -537,7 +705,7 @@ describe('desktop sign-in and devices', () => {
     await expect.poll(() => page.textContent).toContain('No supported readable')
     for (const [refreshSpec, message] of [
       [false, 'No matching specification'],
-      [true, 'Other devices are loading'],
+      [true, 'A device request is in progress'],
       [false, 'Cloud snapshot'],
     ] as const) {
       button(page, 'Refresh readings').click()

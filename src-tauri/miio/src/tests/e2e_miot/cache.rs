@@ -944,3 +944,52 @@ async fn failed_manual_registry_refresh_retries_before_the_miss_budget() {
         }
     }
 }
+
+#[tokio::test]
+async fn restored_metadata_can_describe_readings_but_cannot_mint_controls() {
+    let store = FakeStore::default();
+    let mi = authenticated(vec![
+        inventory(vec![device("d1", "Lamp", MODEL, true)]),
+        response(200, INDEX),
+        response(200, SPEC),
+        response(
+            200,
+            r#"{"code":0,"result":[{"did":"d1","siid":2,"piid":1,"code":0,"value":true}]}"#,
+        ),
+        response(200, INDEX),
+        response(200, SPEC),
+        response(
+            200,
+            r#"{"code":0,"result":[{"did":"d1","siid":2,"piid":1,"code":0,"value":true}]}"#,
+        ),
+    ]);
+    mi.get_devices(None, Some("ru")).await.unwrap();
+    store
+        .open(0)
+        .lookup(&mi.transport, MODEL, None)
+        .await
+        .unwrap();
+    store.edit(false, |v| {
+        v["data"]["spec"]["services"][0]["description"] = json!("Other")
+    });
+    let catalog = store.open(1);
+    let target = crate::miot::ReadTarget {
+        did: "d1".into(),
+        model: MODEL.into(),
+        spec_type: None,
+    };
+    for refresh in [false, true] {
+        let view = mi
+            .read_properties(&catalog, "ru", &target, refresh, || true)
+            .await
+            .unwrap();
+        let view = serde_json::to_value(view).unwrap();
+        assert_eq!(view["verifySpec"], !refresh);
+        let service = &view["services"][0];
+        assert_eq!(service["label"], if refresh { "Left" } else { "Other" });
+        let row = &service["properties"][0];
+        assert_eq!(row["state"]["value"], true);
+        assert_eq!(row.get("control").is_some(), refresh);
+    }
+    assert_eq!(mi.transport.finish().len(), 7);
+}
