@@ -39,7 +39,7 @@ import { Device } from '../types'
         {{ notice }}
         <button
           type="button"
-          class="btn btn-sm btn-ghost"
+          class="btn btn-sm"
           (click)="authService.notice.set('')"
         >
           Dismiss
