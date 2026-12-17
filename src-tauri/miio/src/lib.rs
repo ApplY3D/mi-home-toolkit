@@ -10,6 +10,7 @@ use uuid::Uuid;
 use web_time::{SystemTime, UNIX_EPOCH};
 
 pub mod accounts;
+pub mod miot;
 mod renewal;
 pub use renewal::RenewalError;
 mod session;
@@ -113,6 +114,12 @@ pub struct Device {
     longitude: String,
     mac: String,
     model: String,
+    #[serde(
+        default,
+        deserialize_with = "spec_hint",
+        skip_serializing_if = "Option::is_none"
+    )]
+    spec_type: Option<String>,
     name: String,
     p2p_id: String,
     parent_id: String,
@@ -129,6 +136,17 @@ pub struct Device {
     ssid: String,
     token: String,
     uid: Number,
+}
+
+// Older inventories may omit spec_type or use a non-string placeholder.
+// Both IPC adapters accept an optional string. Preserve real pins verbatim.
+fn spec_hint<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    Ok(match Value::deserialize(deserializer)? {
+        Value::String(hint) if !hint.is_empty() => Some(hint),
+        _ => None,
+    })
 }
 
 impl Device {

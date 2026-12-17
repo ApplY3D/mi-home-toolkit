@@ -134,6 +134,18 @@ async fn device_reply<T>(
 }
 
 #[tauri::command]
+async fn get_spec(
+    state: State<'_, AppState>,
+    session_id: u64,
+    model: String,
+    spec_type: Option<String>,
+) -> Result<Option<miio::miot::Specification>, CommandError> {
+    state
+        .get_spec(session_id, &model, spec_type.as_deref())
+        .await
+}
+
+#[tauri::command]
 async fn get_devices(
     state: State<'_, AppState>,
     session_id: u64,
@@ -205,6 +217,7 @@ fn main() {
             set_country,
             get_device,
             get_devices,
+            get_spec,
             call_device
         ])
         .run(tauri::generate_context!())

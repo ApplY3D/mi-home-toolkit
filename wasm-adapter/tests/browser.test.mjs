@@ -58,7 +58,13 @@ async function fixture(t, ...steps) {
       assert.equal(init.headers.get('x-uproxy-headers-mode'), 'exact')
       assert.ok(init.headers.get('x-uproxy-expose-headers').split(',').includes('extension-pragma'))
       assert.equal(init.headers.has('cookie'), false)
-      assert.match(overrides['User-Agent'], /APP\/xiaomi.smarthome/)
+      if (init.headers.get('x-uproxy-target') === 'https://miot-spec.org') {
+        assert.deepEqual(overrides, {})
+        assert.equal(init.method, 'GET')
+        assert.equal(init.body, undefined)
+      } else {
+        assert.match(overrides['User-Agent'], /APP\/xiaomi.smarthome/)
+      }
     }
   })
   assert.deepEqual(await invoke('frontend_ready'), {
@@ -925,3 +931,146 @@ for (const action of [
     pending.resolve(direct())
   })
 }
+
+// Synthetic counterparts to miio/src/tests/e2e_miot.rs through the actual
+// web adapter. Only the encoded catalog URN crosses the proxy boundary.
+const model = 'dummy.light.demo'
+const specType = 'urn:miot-spec-v2:device:light:0000A001:dummy-demo:1'
+const index = { instances: [{ model, version: 1, type: specType }] }
+const spec = {
+  type: specType,
+  description: 'Lamp',
+  services: [{
+    iid: 2,
+    type: 'urn:miot-spec-v2:service:light:00007802:dummy-demo:1',
+    properties: [{
+      iid: 3,
+      type: 'urn:miot-spec-v2:property:brightness:0000000D:dummy-demo:1',
+      format: 'uint8',
+      access: ['read', 'write'],
+      unit: 'percentage',
+      'value-range': [1, 100, 1],
+    }],
+  }],
+}
+
+test('concurrent public inspections share both unsigned GETs and never send inventory', async (t) => {
+  const { calls, invoke, login } = await fixture(
+    t, sign(), direct(), token(),
+    response(index, ['serviceToken=ignored; Path=/']),
+    response(spec)
+  )
+  const { id: sessionId } = await login().result
+  const args = { sessionId, model, specType, did: 'dummy-id', token: 'secret' }
+  const [a, b] = await Promise.all([invoke('get_spec', args), invoke('get_spec', args)])
+  assert.deepEqual(a, b)
+  assert.equal(a.urn, specType)
+  assert.deepEqual(a.services[0].properties[0], {
+    iid: 3,
+    urn: spec.services[0].properties[0].type,
+    label: 'brightness',
+    format: 'uint8',
+    access: ['read', 'write'],
+    unit: 'percentage',
+    range: [1, 100, 1],
+    values: [],
+  })
+  assert.deepEqual(await invoke('get_spec', { sessionId, model }), a)
+  assert.equal(await invoke('get_spec', { sessionId, model: model + '2' }), null)
+  assert.equal(await invoke('get_spec', { ...args, specType: 'https://invalid.example/' }), null)
+  for (const call of calls.slice(3)) assert.equal(call.target, 'https://miot-spec.org')
+  assert.deepEqual(calls.slice(3).map(call => call.url), [
+    'http://localhost:1304/miot-spec-v2/instances?status=released',
+    'http://localhost:1304/miot-spec-v2/instance?type=' + encodeURIComponent(specType),
+  ])
+})
+
+test('public spec errors stay local, abort oversized streams and allow retry', async (t) => {
+  const { calls, invoke, login } = await fixture(
+    t, sign(), direct(), token(), response(index),
+    redirect('https://invalid.example/secret', []),
+    new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(new Uint8Array(512 * 1024))
+        controller.enqueue(new Uint8Array(1))
+      },
+    })),
+    response(spec)
+  )
+  const { id: sessionId } = await login().result
+  const args = { sessionId, model }
+  await rejects(invoke('get_spec', args), 'RequestFailed')
+  await rejects(invoke('get_spec', args), 'RequestFailed')
+  assert.ok(calls[5].init.signal.aborted)
+  assert.equal((await invoke('get_spec', args)).label, 'Lamp')
+  assert.ok(calls.slice(4).every(call => call.url === calls[4].url))
+})
+
+test('logout suppresses late public metadata and rejects a stale lookup before fetch', async (t) => {
+  const started = Promise.withResolvers()
+  const pending = Promise.withResolvers()
+  const { invoke, login } = await fixture(t, sign(), direct(), token(), response(index), () => {
+    started.resolve()
+    return pending.promise
+  })
+  const { id: sessionId } = await login().result
+  const late = invoke('get_spec', { sessionId, model })
+  await started.promise
+  await invoke('logout', { attempt: attempt(2) })
+  pending.resolve(response(spec))
+  await rejects(late, 'StaleSession')
+  await rejects(invoke('get_spec', { sessionId, model }), 'StaleSession')
+})
+
+test('inventory normalizes invalid spec types before get_spec and retains a valid pin', async (t) => {
+  const latest = 'urn:miot-spec-v2:device:light:0000A001:dummy-demo:2'
+  const lamp = {
+    model, name: 'Lamp', isOnline: true, adminFlag: 1, bssid: '', desc: '', extra: {},
+    family_id: 0, latitude: '', localip: '', longitude: '', mac: '', p2p_id: '',
+    parent_id: '', parent_model: '', pd_id: 0, permitLevel: 0, pid: '0', reset_flag: 0,
+    rssi: 0, shareFlag: 0, show_mode: 0, ssid: '', token: 'dummy-token', uid: 42,
+  }
+  const unknown = 'https://invalid.example/never-fetch'
+  const devices = [0, 123, false, {}, [], '', null, undefined, specType, unknown].map(
+    (spec_type, i) => ({ ...lamp, did: String(i), spec_type })
+  )
+  const { calls, invoke, login } = await fixture(
+    t, sign(), direct(), token(), inventory(...devices),
+    response({ instances: [...index.instances, { model, version: 2, type: latest }] }),
+    response({ ...spec, type: latest }), response(spec)
+  )
+  const { id: sessionId } = await login().result
+  const rows = await invoke('get_devices', { sessionId })
+  assert.equal(rows.length, devices.length)
+  for (const row of rows) {
+    const args = { sessionId, model: row.model, specType: row.spec_type }
+    const result = await invoke('get_spec', args)
+    const hint = devices[Number(row.did)].spec_type
+    if (hint === unknown) {
+      assert.equal(row.spec_type, unknown)
+      assert.equal(result, null)
+    } else {
+      assert.equal(Object.hasOwn(row, 'spec_type'), hint === specType)
+      assert.equal(result.urn, hint === specType ? specType : latest)
+    }
+  }
+  assert.deepEqual(calls.slice(5).map(call => new URL(call.url).searchParams.get('type')), [
+    latest, specType,
+  ])
+})
+
+test('published int64 bounds reach JavaScript without rounding', async (t) => {
+  // Send JSON text so the fixture itself never rounds either endpoint.
+  const { invoke, login } = await fixture(t, sign(), direct(), token(), response(index), response(`{
+    "type":"${specType}",
+    "services":[{"iid":2,"type":"urn:miot-spec-v2:service:light:00007802","properties":[
+      {"iid":3,"type":"urn:dummy-spec:property:counter:00000001:dummy-demo:1:1",
+       "format":"int64","access":["read","write"],"value-range":[-9223372036854775808,9223372036854775807,1]}
+    ]}]
+  }`))
+  const { id: sessionId } = await login().result
+  const data = await invoke('get_spec', { sessionId, model })
+  const counter = data.services[0].properties[0]
+  assert.deepEqual(counter.access, ['read', 'write'])
+  assert.deepEqual(counter.range, ['-9223372036854775808', '9223372036854775807', 1])
+})

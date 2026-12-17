@@ -68,6 +68,13 @@ impl ReqwestTransport {
     pub(crate) async fn receive(
         response: reqwest::Response,
     ) -> Result<HttpResponse, TransportError> {
+        Self::receive_limited(response, usize::MAX).await
+    }
+
+    async fn receive_limited(
+        mut response: reqwest::Response,
+        limit: usize,
+    ) -> Result<HttpResponse, TransportError> {
         let status = response.status().as_u16();
         let headers = response
             .headers()
@@ -75,17 +82,23 @@ impl ReqwestTransport {
             .filter_map(|(key, value)| Some((key.to_string(), value.to_str().ok()?.to_owned())))
             .collect();
         // The total request deadline still applies after the headers arrive.
-        let body = response.bytes().await.map_err(|err| {
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|err| {
             if err.is_timeout() {
                 TransportError::Timeout
             } else {
                 TransportError::Response
             }
-        })?;
+        })? {
+            if chunk.len() > limit - body.len() {
+                return Err(TransportError::Response);
+            }
+            body.extend_from_slice(&chunk);
+        }
         Ok(HttpResponse {
             status,
             headers,
-            body: body.to_vec(),
+            body,
         })
     }
 }
@@ -94,6 +107,7 @@ impl HttpTransport for ReqwestTransport {
     type Jar = Jar;
 
     async fn execute(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
+        let limit = request.response_limit;
         let response = self.prepare(request).send().await.map_err(|err| {
             if err.is_timeout() {
                 TransportError::Timeout
@@ -103,7 +117,10 @@ impl HttpTransport for ReqwestTransport {
                 TransportError::Request
             }
         })?;
-        Self::receive(response).await
+        match limit {
+            Some(limit) => Self::receive_limited(response, limit).await,
+            None => Self::receive(response).await,
+        }
     }
 }
 

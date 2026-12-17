@@ -11,6 +11,7 @@ export type Device = {
   longitude: string
   mac: string
   model: string
+  spec_type?: string
   name: string
   p2p_id: string
   parent_id: string
@@ -28,3 +29,26 @@ export type Device = {
 }
 
 export type GetDevicesResponse = Device[]
+
+type SpecItem = { iid: number; urn: string; label: string }
+
+// Large integer bounds are decimal strings to preserve their exact values.
+type SpecNumber = number | string
+
+export type Specification = {
+  urn: string
+  label: string
+  services: (SpecItem & {
+    properties: (SpecItem & {
+      format: string
+      access: string[]
+      unit: string | null
+      range: [SpecNumber, SpecNumber, SpecNumber] | null
+      values: { value: boolean | number | string; label: string }[]
+    })[]
+    actions: (SpecItem & {
+      inputs: number[] | null
+      outputs: number[] | null
+    })[]
+  })[]
+}

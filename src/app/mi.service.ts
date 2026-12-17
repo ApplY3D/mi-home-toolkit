@@ -1,7 +1,7 @@
 import { inject, Injectable } from '@angular/core'
 import { AuthService, type Session } from './auth.service'
 import { command, CommandError } from './command'
-import { GetDevicesResponse } from './types'
+import { Device, GetDevicesResponse, Specification } from './types'
 
 type DeviceReply<T> = {
   session: Session
@@ -37,6 +37,15 @@ export class MiService {
       }
       throw error
     }
+  }
+
+  // Public catalog replies never carry session updates or trigger renewal.
+  getSpec({ model, spec_type }: Device) {
+    return command<Specification | null>('get_spec', {
+      sessionId: this.sessionId,
+      model,
+      specType: spec_type,
+    })
   }
 
   getDevices() {

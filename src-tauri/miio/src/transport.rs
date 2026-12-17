@@ -41,6 +41,8 @@ pub struct HttpRequest {
     pub headers: Vec<(String, String)>,
     pub query: Vec<(String, String)>,
     pub body: HttpBody,
+    /// Stop reading the response as soon as it exceeds this many bytes.
+    pub response_limit: Option<usize>,
 }
 
 impl HttpRequest {
@@ -51,6 +53,7 @@ impl HttpRequest {
             headers: Vec::new(),
             query: Vec::new(),
             body: HttpBody::None,
+            response_limit: None,
         }
     }
 
