@@ -1,31 +1,44 @@
 use crate::transport::{HttpBody, HttpRequest, HttpResponse, HttpTransport, TransportError};
-use std::{collections::VecDeque, sync::Mutex};
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex},
+};
+
+#[derive(Default, Clone)]
+pub(super) struct ScriptedTransport(Arc<Script>);
 
 #[derive(Default)]
-pub(super) struct ScriptedTransport {
+struct Script {
     responses: Mutex<VecDeque<Result<HttpResponse, TransportError>>>,
     requests: Mutex<Vec<HttpRequest>>,
 }
 
 impl ScriptedTransport {
     pub fn new(responses: Vec<HttpResponse>) -> Self {
-        Self {
+        Self(Arc::new(Script {
             responses: Mutex::new(responses.into_iter().map(Ok).collect()),
-            ..Self::default()
-        }
+            ..Script::default()
+        }))
     }
 
     pub fn append_failure(&self, error: TransportError) {
-        self.responses.lock().unwrap().push_back(Err(error));
+        self.0.responses.lock().unwrap().push_back(Err(error));
+    }
+
+    pub fn append_response(&self, response: HttpResponse) {
+        self.0.responses.lock().unwrap().push_back(Ok(response));
     }
 
     pub fn count(&self) -> usize {
-        self.requests.lock().unwrap().len()
+        self.0.requests.lock().unwrap().len()
     }
 
     pub fn finish(&self) -> Vec<HttpRequest> {
-        assert!(self.responses.lock().unwrap().is_empty(), "unused response");
-        std::mem::take(&mut *self.requests.lock().unwrap())
+        assert!(
+            self.0.responses.lock().unwrap().is_empty(),
+            "unused response"
+        );
+        std::mem::take(&mut *self.0.requests.lock().unwrap())
     }
 }
 
@@ -34,8 +47,9 @@ impl HttpTransport for ScriptedTransport {
     type Jar = reqwest::cookie::Jar;
 
     async fn execute(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
-        self.requests.lock().unwrap().push(request);
-        self.responses
+        self.0.requests.lock().unwrap().push(request);
+        self.0
+            .responses
             .lock()
             .unwrap()
             .pop_front()

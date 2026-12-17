@@ -22,6 +22,7 @@ struct FakeStore {
     fail_index: AtomicBool,
     block: Mutex<Option<Gate>>,
     failing_index: Mutex<Option<Gate>>,
+    deleting: Mutex<Option<Gate>>,
 }
 
 impl FakeStore {
@@ -38,11 +39,18 @@ impl FakeStore {
         (wait, release)
     }
 
-    fn access(&self) -> std::result::Result<(), ()> {
-        if let Some((started, blocked)) = self.block.lock().unwrap().take() {
+    fn wait_at(slot: &Mutex<Option<Gate>>) -> bool {
+        let gate = slot.lock().unwrap().take();
+        if let Some((started, blocked)) = gate {
             let _ = started.send(());
             blocked.recv_timeout(Duration::from_secs(3)).unwrap();
+            return true;
         }
+        false
+    }
+
+    fn access(&self) -> std::result::Result<(), ()> {
+        Self::wait_at(&self.block);
         (!self.locked.load(Ordering::Relaxed))
             .then_some(())
             .ok_or(())
@@ -58,9 +66,7 @@ impl Backend for FakeStore {
     }
 
     fn write_index(&self, index: &Index) -> std::result::Result<(), ()> {
-        if let Some((started, blocked)) = self.failing_index.lock().unwrap().take() {
-            let _ = started.send(());
-            blocked.recv_timeout(Duration::from_secs(3)).unwrap();
+        if Self::wait_at(&self.failing_index) {
             return Err(());
         }
         if self.fail_index.load(Ordering::Relaxed) {
@@ -86,6 +92,7 @@ impl Backend for FakeStore {
 
     fn delete(&self, id: Uuid) -> std::result::Result<(), ()> {
         self.access()?;
+        Self::wait_at(&self.deleting);
         if self.fail_delete.load(Ordering::Relaxed) {
             return Err(());
         }
@@ -548,13 +555,17 @@ async fn exact_expiry_survives_context_but_ordinary_failures_never_log_out_or_re
                     "rpc" => state.call_device(id, "1", "set", None).await.map(drop),
                     _ => {
                         state
-                            .request(id, async |_| {
-                                if expired {
-                                    Err(miio::SessionExpired).context("SENTINEL")
-                                } else {
-                                    anyhow::bail!("SessionExpired SENTINEL")
-                                }
-                            })
+                            .request(
+                                id,
+                                async |_| {
+                                    if expired {
+                                        Err(miio::SessionExpired).context("SENTINEL")
+                                    } else {
+                                        anyhow::bail!("SessionExpired SENTINEL")
+                                    }
+                                },
+                                |_| Ok(()),
+                            )
                             .await
                     }
                 }
@@ -1158,3 +1169,6 @@ async fn late_cancel_waits_for_the_index_result_before_reporting_a_saved_account
     assert_eq!(bounded(login).await.unwrap(), Ok(session));
     app.check_records(&[]).await;
 }
+
+mod qr;
+mod renewal;

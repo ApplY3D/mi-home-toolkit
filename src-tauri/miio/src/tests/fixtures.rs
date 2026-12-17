@@ -191,6 +191,7 @@ pub(super) fn authenticated(responses: Vec<HttpResponse>) -> Client {
     mi.session = Some(crate::Session {
         user_id: "42".into(),
         service_token: "test-token".into(),
+        pass_token: None,
         ssecurity: b"test-secret-key!".to_vec(),
     });
     mi

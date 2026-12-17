@@ -1,20 +1,25 @@
-//! Fetch Xiaomi's `_sign`, submit it with the password hash, then complete
-//! any requested verification. Both direct and two-factor logins use the STS
-//! redirect to obtain a service token before publishing the session.
+//! Password sign-in uses Xiaomi's `_sign` and any interactive challenges.
+//! QR sign-in waits for phone approval. Both exchange the account response
+//! at STS to obtain a service token.
 
 use crate::{
-    parse_response_json, CookieJar, HttpRequest, HttpResponse, HttpTransport, MiCloudProtocol,
-    Session, BASE64,
+    parse_response_json,
+    session::{cookie_value, valid_pass_token, valid_user_id},
+    CookieJar, HttpRequest, HttpResponse, HttpTransport, MiCloudProtocol, Session, TransportError,
+    BASE64,
 };
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use base64::Engine;
 use md5::{Digest, Md5};
 use serde_json::Value;
 use url::Url;
+use web_time::{SystemTime, UNIX_EPOCH};
 
 mod challenge;
+mod qr;
 mod two_factor;
 pub use challenge::{Answer, Challenge, Delivery};
+pub use qr::QrProgress;
 
 /// Reasons a caller can act on without inspecting server text.
 #[derive(Debug)]
@@ -23,6 +28,8 @@ pub enum LoginIssue {
     RateLimited,
     TimedOut,
     TooManyAnswers,
+    QrExpired,
+    QrRejected,
 }
 
 impl std::fmt::Display for LoginIssue {
@@ -31,6 +38,8 @@ impl std::fmt::Display for LoginIssue {
             Self::VerificationRequired => "Account verification required",
             Self::RateLimited => "Sent too many codes. Try again tomorrow.",
             Self::TimedOut => "Verification timed out",
+            Self::QrExpired => "QR code expired",
+            Self::QrRejected => "QR sign-in was not approved",
             Self::TooManyAnswers => "Verification attempt limit reached",
         })
     }
@@ -85,12 +94,20 @@ const MAX_CAPTCHAS: usize = 3;
 const MAX_REFRESHES: usize = 5;
 const MAX_REDIRECTS: usize = 5;
 
+#[derive(Clone, Copy)]
+enum Identity<'a> {
+    Named(&'a str),
+    Renewal(&'a str),
+    Qr,
+}
+
 /// All login material is local to one attempt. In particular, a typed phone
 /// number is a login hint, never proof of the numeric Xiaomi account ID.
 struct Login<'a, T: HttpTransport> {
     client: &'a MiCloudProtocol<T>,
     jar: T::Jar,
-    username: &'a str,
+    renewal_cookies: T::Jar,
+    identity: Identity<'a>,
     handler: Option<&'a challenge::Handler<'a>>,
 }
 
@@ -135,10 +152,18 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
         password: &str,
         handler: Option<&challenge::Handler<'_>>,
     ) -> Result<()> {
-        let login = Login::new(self, username, handler)?;
+        let login = Login::new(self, Identity::Named(username), handler)?;
         self.session = Some(login.authenticate(password).await?);
+        self.renewal = Default::default();
         Ok(())
     }
+}
+
+fn timestamp() -> Result<String> {
+    Ok(SystemTime::now()
+        .duration_since(UNIX_EPOCH)?
+        .as_millis()
+        .to_string())
 }
 
 fn checked_url(base: &Url, target: &str) -> Result<Url> {
@@ -149,6 +174,11 @@ fn checked_url(base: &Url, target: &str) -> Result<Url> {
     ensure!(
         url.origin() == base.origin() && url.username().is_empty() && url.password().is_none(),
         "Unexpected redirect destination"
+    );
+    ensure!(
+        !url.query_pairs()
+            .any(|(key, _)| key.eq_ignore_ascii_case("passToken")),
+        "Unexpected credential in redirect"
     );
     Ok(url)
 }
@@ -247,7 +277,7 @@ fn account_id(data: &Value, cookie_header: &str) -> Result<String> {
         Value::Null => from_cookie.context("Missing userId")?.to_owned(),
         _ => bail!("Invalid userId"),
     };
-    ensure!(id.parse::<u64>().is_ok_and(|n| n > 0), "Invalid userId");
+    ensure!(valid_user_id(&id), "Invalid userId");
     ensure!(
         from_cookie.is_none_or(|value| value == id),
         "Mismatched userId"
@@ -258,13 +288,15 @@ fn account_id(data: &Value, cookie_header: &str) -> Result<String> {
 impl<'a, T: HttpTransport> Login<'a, T> {
     fn new(
         client: &'a MiCloudProtocol<T>,
-        username: &'a str,
+        identity: Identity<'a>,
         handler: Option<&'a challenge::Handler<'a>>,
     ) -> Result<Self> {
-        ensure!(
-            !username.is_empty() && !username.contains([';', '\r', '\n']),
-            "Invalid username"
-        );
+        if let Identity::Named(name) | Identity::Renewal(name) = identity {
+            ensure!(
+                !name.is_empty() && !name.contains([';', '\r', '\n']),
+                "Invalid username"
+            );
+        }
         let jar = T::Jar::default();
         jar.add_cookie(
             &format!("deviceId={}; Path=/", client.client_id),
@@ -273,7 +305,8 @@ impl<'a, T: HttpTransport> Login<'a, T> {
         Ok(Self {
             client,
             jar,
-            username,
+            renewal_cookies: T::Jar::default(),
+            identity,
             handler,
         })
     }
@@ -283,19 +316,37 @@ impl<'a, T: HttpTransport> Login<'a, T> {
         let mut cookies = self.jar.cookie_header(&url);
         // Keep the bootstrap userId out of the server jar. Otherwise a host-only
         // cookie coexists with Domain=.xiaomi.com and order depends on the jar.
-        if url.host_str() == Some("account.xiaomi.com") && cookie(&cookies, "userId")?.is_none() {
-            if !cookies.is_empty() {
-                cookies.push_str("; ");
+        if let Identity::Named(username) = self.identity {
+            if url.host_str() == Some("account.xiaomi.com") && cookie(&cookies, "userId")?.is_none()
+            {
+                if !cookies.is_empty() {
+                    cookies.push_str("; ");
+                }
+                cookies.push_str("userId=");
+                cookies.push_str(username);
             }
-            cookies.push_str("userId=");
-            cookies.push_str(self.username);
         }
         if !cookies.is_empty() {
             req = req.header("Cookie", cookies);
         }
         let response = self.client.send(req, stage).await?;
-        self.jar.store_response(&url, &response);
+        check_availability(&response, stage)?;
+        self.store_cookies(&url, &response);
         Ok(response)
+    }
+
+    // Never put a passToken in the outgoing jar, even on a same-host
+    // redirect. Only successful account exchanges populate renewal_cookies.
+    fn store_cookies(&self, url: &Url, response: &HttpResponse) {
+        for (key, value) in &response.headers {
+            if !key.eq_ignore_ascii_case("set-cookie") {
+                continue;
+            }
+            let name = value.split_once('=').map(|(name, _)| name.trim());
+            if name != Some("passToken") {
+                self.jar.add_cookie(value, url);
+            }
+        }
     }
 
     async fn send_json(&self, request: HttpRequest, stage: &'static str) -> Result<Value> {
@@ -364,6 +415,9 @@ impl<'a, T: HttpTransport> Login<'a, T> {
     }
 
     async fn authenticate(&self, password: &str) -> Result<Session> {
+        let Identity::Named(username) = self.identity else {
+            bail!("Missing username");
+        };
         let mut remaining = MAX_CAPTCHAS;
         let (mut sign, _) = self.sign(&mut remaining).await?;
         let url = account_url("/pass/serviceLoginAuth2")?;
@@ -378,13 +432,14 @@ impl<'a, T: HttpTransport> Login<'a, T> {
                 ("callback", STS),
                 ("qs", "%3Fsid%3Dxiaomiio%26_json%3Dtrue"),
                 ("_sign", sign.as_str()),
-                ("user", self.username),
+                ("user", username),
             ];
             if let Some(code) = answer.as_deref() {
                 fields.push(("captCode", code));
             }
             let req = HttpRequest::post(url.as_str()).form(&fields);
-            let data = self.send_json(req, "Login step 2").await?;
+            let response = self.send(req, "Login step 2").await?;
+            let data = json(&response, "Login step 2")?;
             if let Some(path) = field(&data, "captchaUrl") {
                 if let Some(new_sign) = field(&data, "_sign") {
                     sign = new_sign.to_owned();
@@ -411,16 +466,45 @@ impl<'a, T: HttpTransport> Login<'a, T> {
                     let id = account_id(&data, &self.jar.cookie_header(&url))?;
                     let location =
                         field(&data, "location").context("Login step 2: missing location")?;
-                    return self.exchange_token(location, id, key).await;
+                    self.renewal_cookies.store_response(&url, &response);
+                    return self.exchange_token(location, id, key, &data).await;
                 }
                 _ => return Err(code_error("Login step 2", &data)),
             }
         }
     }
 
-    async fn follow(&self, mut url: Url, stage: &'static str) -> Result<Url> {
+    async fn follow(
+        &self,
+        mut url: Url,
+        stage: &'static str,
+        sts_user: Option<&str>,
+    ) -> Result<Url> {
         for _ in 0..=MAX_REDIRECTS {
+            if let Some(id) = sts_user {
+                // The QR flow has no username or interactive redirect chain.
+                if matches!(self.identity, Identity::Qr) {
+                    ensure!(
+                        url.path() == "/sts" && url.fragment().is_none(),
+                        "Unexpected QR callback"
+                    );
+                }
+                ensure!(
+                    url.query_pairs()
+                        .all(|(name, value)| name != "userId" || value == id)
+                        && cookie(&self.jar.cookie_header(&url), "userId")?.is_none_or(|v| v == id),
+                    "STS: mismatched userId"
+                );
+                ensure!(
+                    url.query_pairs()
+                        .all(|(name, value)| name != "sid" || value == "xiaomiio"),
+                    "STS: mismatched service"
+                );
+            }
             let response = self.send(HttpRequest::get(url.as_str()), stage).await?;
+            if let Identity::Renewal(id) = self.identity {
+                check_renewal_sts(&response, &self.jar.cookie_header(&url), id)?;
+            }
             if response.is_success() {
                 return Ok(url);
             }
@@ -438,14 +522,17 @@ impl<'a, T: HttpTransport> Login<'a, T> {
         location: &str,
         user_id: String,
         ssecurity: Vec<u8>,
+        data: &Value,
     ) -> Result<Session> {
         let sts = checked_url(&Url::parse(STS)?, location)?;
         ensure!(sts.path() == "/sts", "Unexpected STS path");
-        ensure!(
-            parameter(&sts, "userId").is_none_or(|value| value == user_id),
-            "STS: mismatched userId"
-        );
-        let final_url = self.follow(sts.clone(), "STS").await?;
+        if matches!(self.identity, Identity::Qr) {
+            ensure!(
+                sts.as_str() == location && sts.query().is_some_and(|q| !q.is_empty()),
+                "Unexpected QR callback"
+            );
+        }
+        let final_url = self.follow(sts.clone(), "STS", Some(&user_id)).await?;
         // A bare cookie inherits the final URL's directory. Check both scopes
         // after redirects so an earlier /sts token is still subject to conflicts.
         let mut cookies = self.jar.cookie_header(&sts);
@@ -453,17 +540,127 @@ impl<'a, T: HttpTransport> Login<'a, T> {
             cookies.push_str("; ");
             cookies.push_str(&self.jar.cookie_header(&final_url));
         }
-        let service_token = cookie(&cookies, "serviceToken")?
-            .context("STS: missing serviceToken")?
-            .to_owned();
         ensure!(
             cookie(&cookies, "userId")?.is_none_or(|value| value == user_id),
             "STS: mismatched userId"
         );
+        let service_token = match cookie(&cookies, "serviceToken")? {
+            Some(token) => token.to_owned(),
+            None if matches!(self.identity, Identity::Renewal(_)) => {
+                return Err(TransportError::Response.into())
+            }
+            None => bail!("STS: missing serviceToken"),
+        };
+        ensure!(cookie_value(&service_token), "Invalid serviceToken");
+        // Only account cookies scoped to the renewal endpoint qualify. The jar
+        // applies Path, Domain and expiry, including the 2FA /end redirect.
+        let account = self
+            .renewal_cookies
+            .cookie_header(&account_url("/pass/serviceLogin")?);
+        let pass_token = field(data, "passToken")
+            .filter(|value| valid_pass_token(value))
+            .or_else(|| {
+                cookie(&account, "passToken")
+                    .ok()
+                    .flatten()
+                    .filter(|v| valid_pass_token(v))
+            })
+            .map(str::to_owned);
         Ok(Session {
+            pass_token,
             user_id,
             ssecurity,
             service_token,
         })
+    }
+}
+
+// Preserve retryability when an intermediary or a rate limit interrupts STS.
+fn check_availability(response: &HttpResponse, stage: &str) -> Result<()> {
+    if matches!(response.status, 408 | 429 | 500..=599) {
+        return Err(TransportError::Response)
+            .with_context(|| format!("{stage}: HTTP {}", response.status));
+    }
+    Ok(())
+}
+
+fn allows_silent_login(data: &Value) -> bool {
+    data.get("sid").is_none_or(|sid| sid == "xiaomiio")
+        && data.get("securityStatus").is_none_or(|status| status == 0)
+        && ["captchaUrl", "captchaURL", "notificationUrl"]
+            .iter()
+            .all(|&key| data[key].is_null() || data[key] == "")
+}
+
+// serviceLogin already accepted the passToken. An intermediary can block STS
+// or replace its response without telling us anything about that credential.
+fn check_renewal_sts(response: &HttpResponse, cookies: &str, id: &str) -> Result<()> {
+    use login_codes::{INVALID_CREDENTIAL, INVALID_CREDENTIAL_WITH_CAPTCHA, NEED_VERIFICATION};
+    let data = std::str::from_utf8(&response.body)
+        .ok()
+        .and_then(|text| parse_response_json(text).ok())
+        .unwrap_or(Value::Null);
+    if data.get("userId").is_some() || cookie(cookies, "userId")?.is_some() {
+        ensure!(account_id(&data, cookies)? == id, "STS: mismatched userId");
+    }
+    let rejected = matches!(
+        data["code"].as_i64(),
+        Some(INVALID_CREDENTIAL | INVALID_CREDENTIAL_WITH_CAPTCHA | NEED_VERIFICATION)
+    );
+    ensure!(
+        !rejected && data["message"] != "SERVICETOKEN_EXPIRED" && allows_silent_login(&data),
+        "Interactive sign-in required"
+    );
+    if matches!(response.status, 403 | 404) {
+        return Err(TransportError::Response.into());
+    }
+    Ok(())
+}
+
+impl<T: HttpTransport> MiCloudProtocol<T> {
+    pub(super) async fn renew_session(&self, session: &Session) -> Result<Session> {
+        let pass = session.pass_token.as_deref().context("Missing passToken")?;
+        let login = Login::new(self, Identity::Renewal(&session.user_id), None)?;
+        let url = account_url("/pass/serviceLogin")?;
+        // Do not seed the response jar with the old userId or either token.
+        // The server must independently confirm the account and issue both keys.
+        let request = HttpRequest::get(url.as_str())
+            .query("sid", "xiaomiio")
+            .query("_json", "true")
+            .header(
+                "Cookie",
+                format!(
+                    "deviceId={}; userId={}; passToken={pass}",
+                    self.client_id, session.user_id
+                ),
+            );
+        let response = self.send(request, "Renewal").await?;
+        check_availability(&response, "Renewal")?;
+        // A proxy or captive portal may return HTML with HTTP 200. It tells
+        // us nothing about whether the account credential was accepted.
+        ensure!(response.is_success(), "Renewal: HTTP {}", response.status);
+        let data = json(&response, "Renewal").map_err(|_| TransportError::Response)?;
+        ensure!(
+            data.get("code").is_none_or(|code| code == 0) && allows_silent_login(&data),
+            "Interactive sign-in required"
+        );
+        login.store_cookies(&url, &response);
+        login.renewal_cookies.store_response(&url, &response);
+        let cookies = login.jar.cookie_header(&url);
+        let id = account_id(&data, &cookies)?;
+        ensure!(
+            id == session.user_id
+                && data.get("deviceId").is_none_or(|v| v == &self.client_id)
+                && cookie(&cookies, "deviceId")? == Some(self.client_id.as_str()),
+            "Renewal identity mismatch"
+        );
+        let location = field(&data, "location").context("Renewal: missing location")?;
+        let mut fresh = login
+            .exchange_token(location, id, signing_key(&data)?, &data)
+            .await?;
+        if fresh.pass_token.is_none() {
+            fresh.pass_token.clone_from(&session.pass_token);
+        }
+        Ok(fresh)
     }
 }

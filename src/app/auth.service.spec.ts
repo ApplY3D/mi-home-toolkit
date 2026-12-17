@@ -6,6 +6,7 @@ import { clearMocks, mockIPC } from '@tauri-apps/api/mocks'
 import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from 'vitest'
 import { loggedInGuardWithRedirect } from './app.routes'
 import { AuthService, Prompt } from './auth.service'
+import type { QrProgress } from './platform/types'
 import { MiService } from './mi.service'
 import { DevicesPageComponent } from './pages/devices-page.component'
 import { LoginPageComponent } from './pages/login-page.component'
@@ -23,14 +24,23 @@ function pending<T>() {
 type Session = { id: number; country: string }
 type Login = { attempt: Prompt['attempt']; prompts: Channel<Prompt> }
 const credentials = { email: 'sample@example.invalid', password: 'dummy', country: 'cn', remember: false }
-const first = { id: 1, country: 'cn' }
-const second = { id: 2, country: 'us' }
+const first = { id: 1, country: 'cn', revision: 0 }
+const second = { id: 2, country: 'us', revision: 0 }
 
 describe('desktop sign-in and devices', () => {
   let auth: AuthService
   let queries: QueryClient
   let navigate: Mock<Router['navigateByUrl']>
   let ipc: Mock<Parameters<typeof mockIPC>[0]>
+
+  const dispatch: Parameters<typeof mockIPC>[0] = async (command, args) => {
+    const session = auth.session()
+    const value = await ipc(command, args)
+    if (['get_devices', 'get_device', 'call_device'].includes(command)) {
+      return { session, result: { Ok: value } }
+    }
+    return value
+  }
 
   beforeEach(() => {
     queries = new QueryClient()
@@ -48,7 +58,7 @@ describe('desktop sign-in and devices', () => {
           ['cn', 'China'],
           ['us', 'USA'],
         ]
-      return ipc(command, args)
+      return dispatch(command, args)
     })
     return auth.init()
   })
@@ -441,6 +451,174 @@ describe('desktop sign-in and devices', () => {
     status: 'Ready',
   } as const
   const verified = { ...second, account: saved.id, warning: false }
+  const replacement = { ...saved, id: 'new-key' }
+
+  for (const warningFirst of [false, true]) {
+    const order = warningFirst ? 'before' : 'after'
+    it('keeps a cleanup warning delivered ' + order + ' the interim key change', async () => {
+      auth.session.set(verified)
+      auth.accounts.set([saved])
+      const early = { ...verified, account: replacement.id, revision: 1 }
+      const final = { ...early, warning: true, revision: 2 }
+      const leader = pending<unknown>()
+      const other = pending<unknown>()
+      mockIPC((name) => {
+        if (name === 'get_devices') return leader.promise
+        if (name === 'get_device') return other.promise
+        if (name === 'saved_accounts') return [replacement]
+        throw new Error('Unexpected command')
+      })
+      const mi = TestBed.inject(MiService)
+      const list = mi.getDevices()
+      const device = mi.getDevice('1')
+      const finish = async () => {
+        leader.resolve({ session: final, result: { Ok: [] } })
+        await list
+      }
+      if (warningFirst) await finish()
+      other.resolve({ session: early, result: { Ok: [] } })
+      await device
+      if (!warningFirst) await finish()
+      expect(auth.session()).toEqual(final)
+      expect(auth.notice()).toContain('saved accounts could not be updated')
+      await expect.poll(() => auth.currentAccount()).toEqual(replacement)
+    })
+  }
+
+  for (const rotated of [true, false]) {
+    const outcome = rotated ? 'rotation' : 'a failed save'
+    it('uses the actual saved keys on expiry after ' + outcome, async () => {
+      auth.session.set(verified)
+      auth.accounts.set([saved])
+      const actual = rotated ? [{ ...replacement, status: 'Expired' }] : [saved]
+      const late = pending<unknown>()
+      mockIPC((name) => {
+        if (name === 'get_device') return late.promise
+        if (name === 'get_devices') throw { kind: 'SessionExpired' }
+        if (name === 'saved_accounts') return actual
+        throw new Error('Unexpected command')
+      })
+      const mi = TestBed.inject(MiService)
+      const stale = mi.getDevice('1')
+      await expect(mi.getDevices()).rejects.toMatchObject({ kind: 'SessionExpired' })
+      const account = rotated ? replacement.id : null
+      const session = { ...verified, account, warning: !rotated, revision: 1 }
+      late.resolve({ session, result: { Ok: [] } })
+      await expect(stale).rejects.toMatchObject({ kind: 'StaleSession' })
+      expect(auth.session()).toBeNull()
+      expect(auth.accounts()).toEqual(actual)
+      expect(auth.notice()).toContain('Sign in again')
+    })
+  }
+
+  it('reconciles a rotated key when switching to a memory-only account and signing out', async () => {
+    auth.session.set(verified)
+    auth.accounts.set([saved])
+    const late = pending<unknown>()
+    mockIPC((name) => {
+      if (name === 'get_device') return late.promise
+      if (name === 'login') return { ...first, account: null, warning: false }
+      if (name === 'saved_accounts') return [replacement]
+      if (name === 'logout') return
+      throw new Error('Unexpected command')
+    })
+    const stale = TestBed.inject(MiService).getDevice('1')
+    await auth.login(credentials)
+    const session = { ...verified, account: replacement.id, revision: 1 }
+    late.resolve({ session, result: { Ok: [] } })
+    await expect(stale).rejects.toMatchObject({ kind: 'StaleSession' })
+    expect(auth.accounts()).toEqual([replacement])
+    await auth.logout()
+    expect(auth.accounts()).toEqual([replacement])
+    expect(auth.session()).toBeNull()
+  })
+
+  it('retries a failed picker refresh on sign-out and preserves a sign-out warning', async () => {
+    auth.session.set(verified)
+    auth.accounts.set([saved])
+    ipc
+      .mockResolvedValueOnce({ ...first, account: null, warning: false })
+      .mockRejectedValueOnce({ kind: 'StorageUnavailable' })
+      .mockRejectedValueOnce({ kind: 'StorageUnavailable' })
+      .mockResolvedValueOnce([replacement])
+    await auth.login(credentials)
+    expect(auth.notice()).toContain('Could not refresh saved accounts')
+    await auth.logout()
+    expect(auth.accounts()).toEqual([replacement])
+    expect(auth.notice()).toContain('Automatic sign-in may still be enabled')
+    expect(ipc.mock.calls.map(([name]) => name)).toEqual([
+      'login',
+      'saved_accounts',
+      'logout',
+      'saved_accounts',
+    ])
+  })
+
+  it('ignores a delayed picker refresh after expiry and another saved sign-in', async () => {
+    auth.session.set(verified)
+    auth.accounts.set([saved])
+    const delayed = pending<unknown>()
+    const other = { ...first, account: replacement.id, warning: false }
+    ipc
+      .mockRejectedValueOnce({ kind: 'SessionExpired' })
+      .mockReturnValueOnce(delayed.promise)
+      .mockResolvedValueOnce(other)
+      .mockResolvedValueOnce([replacement])
+    const expired = TestBed.inject(MiService).getDevices()
+    await expect.poll(() => auth.session()).toBeNull()
+    await auth.login({ ...credentials, remember: true })
+    delayed.resolve([{ ...saved, status: 'Expired' }])
+    await expect(expired).rejects.toMatchObject({ kind: 'SessionExpired' })
+    expect(auth.accounts()).toEqual([replacement])
+    expect(auth.session()).toEqual(other)
+    expect(auth.notice()).toBe('')
+  })
+
+  it('updates the protected account key without replacing the device cache or replaying an RPC', async () => {
+    auth.session.set(verified)
+    auth.accounts.set([saved])
+    const next = { ...saved, id: 'new-key' }
+    const rotated = { ...verified, account: next.id, revision: 1 }
+    queries.setQueryData(['devices', verified.id], ['cached'])
+    const commands: string[] = []
+    mockIPC((name) => {
+      commands.push(name)
+      if (name === 'saved_accounts') return [next]
+      if (name === 'call_device')
+        return { session: rotated, result: { Err: { kind: 'CommandInterrupted' } } }
+      throw new Error('Unexpected command')
+    })
+    const mi = TestBed.inject(MiService)
+    await expect(mi.callDevice({ did: '1', method: 'write' })).rejects.toThrow(
+      /command was not repeated/
+    )
+    await expect.poll(() => auth.currentAccount()).toEqual(next)
+    expect(auth.session()).toEqual(rotated)
+    expect(queries.getQueryData(['devices', verified.id])).toEqual(['cached'])
+    expect(commands).toEqual(['call_device', 'saved_accounts'])
+    expect(navigate).not.toHaveBeenCalled()
+  })
+
+  it('shows a renewal storage warning and ignores late metadata for the old key', async () => {
+    auth.session.set(verified)
+    auth.accounts.set([saved])
+    const late = pending<unknown>()
+    const memory = { ...verified, account: null, warning: true, revision: 1 }
+    mockIPC((name) => {
+      if (name === 'get_device') return late.promise
+      if (name === 'get_devices') return { session: memory, result: { Ok: [] } }
+      if (name === 'saved_accounts') return [saved]
+      throw new Error('Unexpected command')
+    })
+    const mi = TestBed.inject(MiService)
+    const old = mi.getDevice('1')
+    expect(await mi.getDevices()).toEqual([])
+    late.resolve({ session: verified, result: { Ok: [] } })
+    expect(await old).toBeNull()
+    expect(auth.session()).toEqual(memory)
+    expect(auth.notice()).toContain('saved accounts could not be updated')
+    expect(navigate).not.toHaveBeenCalled()
+  })
 
   function boot(restore: string | null = saved.id) {
     mockIPC((name, args) => {
@@ -448,7 +626,7 @@ describe('desktop sign-in and devices', () => {
         return { frontend: 8, session: null, accounts: [saved], restore, warning: false }
       if (name === 'get_countries') return [['us', 'USA']]
       if (name === 'saved_accounts') return [saved]
-      return ipc(name, args)
+      return dispatch(name, args)
     })
     return auth.init()
   }
@@ -457,6 +635,106 @@ describe('desktop sign-in and devices', () => {
     return Array.from(page.querySelectorAll('button')).find((b) =>
       b.textContent.includes(text)
     )!
+  }
+
+  it('starts QR only on selection, clears the password and forwards just the region and opt-in', async () => {
+    const result = pending<Session>()
+    ipc.mockImplementation(() => result.promise)
+    const fixture = TestBed.createComponent(LoginPageComponent)
+    const page: HTMLElement = fixture.nativeElement
+    await fixture.whenStable()
+    expect(ipc).not.toHaveBeenCalled()
+    fixture.componentInstance.form.setValue({ ...credentials, country: 'us', remember: true })
+    button(page, 'Sign in with QR code').click()
+    await fixture.whenStable()
+    const { prompts } = ipc.mock.calls[0][1] as { prompts: Channel<QrProgress> }
+    expect(ipc).toHaveBeenCalledWith('login_qr', {
+      attempt: { frontend: 7, sequence: 1 },
+      country: 'us',
+      remember: true,
+      prompts,
+    })
+    expect(fixture.componentInstance.form.controls.password.value).toBe('')
+    expect(page.querySelector('input')).toBeNull()
+    expect(page.textContent).toContain('Getting a code')
+    const image = 'data:image/svg+xml;base64,PHN2Zy8+'
+    prompts.onmessage({ kind: 'Scan', image })
+    await fixture.whenStable()
+    expect(page.querySelector('img')?.src).toBe(image)
+    expect(page.textContent).toContain('Device server · USA')
+    expect(page.textContent).toContain('Xiaomi Home')
+    expect(page.querySelector('a')).toBeNull()
+    prompts.onmessage({ kind: 'Verifying' })
+    await fixture.whenStable()
+    expect(page.querySelector('img')).toBeNull()
+    expect(page.textContent).toContain('Approved')
+    expect(navigate).not.toHaveBeenCalled()
+    result.resolve(second)
+    await expect.poll(() => auth.session()).toEqual(second)
+    expect(auth.qr()).toBeNull()
+    expect(navigate).toHaveBeenCalledWith('/devices')
+  })
+
+  it('ignores old QR images and approvals after refresh or cancellation', async () => {
+    const old = pending<Session>()
+    const next = pending<Session>()
+    ipc.mockImplementationOnce(() => old.promise).mockImplementationOnce(() => next.promise)
+    const fixture = TestBed.createComponent(LoginPageComponent)
+    const page: HTMLElement = fixture.nativeElement
+    await fixture.whenStable()
+    button(page, 'Sign in with QR code').click()
+    const { prompts } = ipc.mock.calls[0][1] as { prompts: Channel<QrProgress> }
+    prompts.onmessage({ kind: 'Scan', image: 'data:image/svg+xml;base64,AA==' })
+    await fixture.whenStable()
+    button(page, 'Get a new code').click()
+    const current = ipc.mock.calls[1][1] as { prompts: Channel<QrProgress> }
+    prompts.onmessage({ kind: 'Verifying' })
+    old.resolve(first)
+    await fixture.whenStable()
+    expect(auth.qr()?.kind).toBe('Loading')
+    expect(auth.session()).toBeNull()
+    button(page, 'Cancel and use password').click()
+    expect(ipc).toHaveBeenLastCalledWith('cancel_login', {
+      attempt: { frontend: 7, sequence: 2 },
+      promptId: undefined,
+    })
+    current.prompts.onmessage({ kind: 'Scan', image: 'data:image/svg+xml;base64,AA==' })
+    next.resolve(second)
+    await fixture.whenStable()
+    expect(page.querySelector('[type=password]')).toBeTruthy()
+    expect(page.querySelector('img')).toBeNull()
+    expect(auth.qr()).toBeNull()
+    expect(auth.session()).toBeNull()
+    expect(navigate).not.toHaveBeenCalled()
+  })
+
+  for (const [kind, message] of [
+    ['QrExpired', 'expired'],
+    ['QrRejected', 'not approved'],
+    ['VerificationRequired', 'Complete verification'],
+    ['LoginFailed', 'Check your connection'],
+  ]) {
+    it('discards the QR image and safely offers retry or password on ' + kind, async () => {
+      const result = pending<Session>()
+      ipc.mockImplementation(() => result.promise)
+      const fixture = TestBed.createComponent(LoginPageComponent)
+      const page: HTMLElement = fixture.nativeElement
+      await fixture.whenStable()
+      button(page, 'Sign in with QR code').click()
+      const { prompts } = ipc.mock.calls[0][1] as { prompts: Channel<QrProgress> }
+      prompts.onmessage({ kind: 'Scan', image: 'data:image/svg+xml;base64,AA==' })
+      result.reject({ kind, message: 'SENTINEL' })
+      await expect.poll(() => auth.notice()).toContain(message)
+      await fixture.whenStable()
+      expect(page.querySelector('img')).toBeNull()
+      expect(page.textContent).not.toContain('SENTINEL')
+      expect(button(page, 'Get a new code')).toBeTruthy()
+      button(page, 'Use password').click()
+      await fixture.whenStable()
+      expect(page.querySelector('[type=password]')).toBeTruthy()
+      expect(page.querySelector('[role=alert]')).toBeNull()
+      expect(navigate).not.toHaveBeenCalled()
+    })
   }
 
   for (const remember of [false, true]) {
@@ -632,7 +910,7 @@ describe('desktop sign-in and devices', () => {
   })
 
   it('refreshes the picker when cleanup finishes after late cancellation', async () => {
-    const login = pending<Session>()
+    const login = pending<typeof verified>()
     ipc
       .mockReturnValueOnce(login.promise)
       .mockResolvedValueOnce(verified)
@@ -640,7 +918,7 @@ describe('desktop sign-in and devices', () => {
       .mockResolvedValueOnce([saved])
     const signingIn = auth.login({ ...credentials, remember: true })
     await auth.cancel()
-    login.resolve(verified)
+    login.resolve({ ...verified, revision: 1 })
     await signingIn
     expect(auth.accounts()).toEqual([saved])
     expect(navigate).not.toHaveBeenCalled()

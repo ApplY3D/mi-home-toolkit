@@ -8,6 +8,8 @@ const messages = {
   SessionExpired: 'Your Xiaomi session expired. Sign in again.',
   InvalidCountry: 'Choose a supported server location.',
   InvalidParams: 'Enter valid JSON for the command parameters.',
+  QrExpired: 'This QR code expired. Request a new code to try again.',
+  QrRejected: 'QR sign-in was not approved. Try a new code or use your password.',
   LoginFailed: 'Sign-in failed. Check your credentials and connection, then try again.',
   VerificationRequired:
     'Complete verification in your Xiaomi Account, then sign in here again.',
@@ -19,6 +21,8 @@ const messages = {
   RestoreFailed:
     'Could not verify this account. Check your connection and retry, or sign in with your password.',
   RequestFailed: 'Request failed. Check your connection and try again.',
+  CommandInterrupted:
+    'Session renewed. The command was not repeated. Check the device before trying again.',
 }
 
 export class CommandError extends Error {
@@ -28,12 +32,12 @@ export class CommandError extends Error {
 }
 
 // Reject with a local message even when IPC fails before command dispatch.
-export function command<T>(
+export function command<T, Event = Prompt>(
   name: string,
   args?: Record<string, unknown>,
-  prompts?: (prompt: Prompt) => void
+  prompts?: (prompt: Event) => void
 ): Promise<T> {
-  return platform.dispatch<T>(name, args, prompts).catch((error: unknown) => {
+  return platform.dispatch<T, Event>(name, args, prompts).catch((error: unknown) => {
     if (
       error &&
       typeof error === 'object' &&

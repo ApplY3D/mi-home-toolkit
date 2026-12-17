@@ -151,7 +151,7 @@ test('direct login, scoped cookies, signed inventory, individual refresh and RPC
   )
   assert.ok((await invoke('get_countries')).some(([id]) => id === 'us'))
   const session = await login(1, { remember: true }).result
-  assert.deepEqual(session, { id: 1, country: 'us', account: null, warning: false })
+  assert.deepEqual(session, { id: 1, revision: 0, country: 'us', account: null, warning: false })
   const [first, auth, exchange] = calls
   assert.equal(
     first.url,
@@ -459,3 +459,469 @@ test('an unanswered challenge times out and cannot be revived', async (t) => {
   await rejects(flow.result, 'TimedOut')
   await rejects(flow.answer(choose.id, { kind: 'Select', channel: 'Sms' }), 'Cancelled')
 })
+
+function renewable() {
+  return response({ code: 0, userId: 42, ssecurity: key, location: sts }, [
+    'passToken=demo-pass; Path=/pass; Secure; HttpOnly',
+  ])
+}
+
+function renewed() {
+  return response({
+    code: 0,
+    userId: '42',
+    ssecurity: 'bmV3LWtleQ==',
+    location: sts,
+    passToken: 'rotated',
+  })
+}
+
+test('one renewal handles concurrent expiry and a late write without sending it again', async (t) => {
+  const late = Promise.withResolvers()
+  const started = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  const { calls, invoke, login } = await fixture(
+    t,
+    sign(),
+    renewable(),
+    token(),
+    () => late.promise,
+    expired(),
+    expired(),
+    () => {
+      started.resolve()
+      return release.promise
+    },
+    redirect('/done', ['passToken=wrong-origin; Path=/']),
+    token('fresh'),
+    inventory(),
+    inventory(),
+    expired()
+  )
+  const session = await login().result
+  const args = { sessionId: session.id }
+  const write = invoke('call_device', { ...args, did: '1', method: 'set_ps' })
+  const list = invoke('get_devices', args)
+  const one = invoke('get_device', { ...args, did: '1' })
+  await started.promise
+  release.resolve(renewed())
+  assert.deepEqual(await list, [])
+  assert.deepEqual(await one, [])
+  late.resolve(expired())
+  await rejects(write, 'CommandInterrupted')
+  assert.deepEqual(await invoke('get_devices', args), [])
+  await rejects(invoke('get_devices', args), 'SessionExpired')
+  const get = calls[6]
+  assert.equal(get.method, 'GET')
+  assert.equal(get.target, account)
+  assert.equal(get.url, 'http://localhost:1304/pass/serviceLogin?sid=xiaomiio&_json=true')
+  assert.equal(get.body, undefined)
+  const device = calls[0].overrides.Cookie.match(/deviceId=([^;]+)/)[1]
+  assert.equal(get.overrides.Cookie, 'deviceId=' + device + '; userId=42; passToken=demo-pass')
+  assert.equal(calls.filter((c) => c.url.includes('/rpc/')).length, 1)
+  for (const call of calls) {
+    assert.equal(call.overrides['User-Agent'], get.overrides['User-Agent'])
+    assert.doesNotMatch(call.url, /passToken|demo-pass|rotated/)
+    if (call !== get) assert.doesNotMatch(JSON.stringify(call.overrides), /passToken/)
+  }
+  for (const call of calls.slice(9)) {
+    assert.equal(call.target, 'https://us.api.io.mi.com')
+    assert.match(call.overrides.Cookie, /serviceToken=fresh;/)
+  }
+  assert.deepEqual(session, { id: 1, revision: 0, country: 'us', account: null, warning: false })
+})
+
+test('RPC expiry can lead renewal but never reports success or sends a second RPC', async (t) => {
+  const { calls, invoke, login } = await fixture(
+    t,
+    sign(),
+    renewable(),
+    token(),
+    expired(),
+    renewed(),
+    token('new'),
+    inventory(),
+    inventory()
+  )
+  const { id: sessionId } = await login().result
+  await rejects(
+    invoke('call_device', { sessionId, did: '1', method: 'write' }),
+    'CommandInterrupted'
+  )
+  assert.deepEqual(await invoke('get_devices', { sessionId }), [])
+  assert.equal(calls.filter((c) => c.url.includes('/rpc/')).length, 1)
+  assert.match(calls.at(-1).overrides.Cookie, /serviceToken=new;/)
+})
+
+test('ordinary errors never renew and a network failure during renewal imposes a cooldown', async (t) => {
+  const { calls, invoke, login } = await fixture(
+    t,
+    sign(),
+    renewable(),
+    token(),
+    response({ message: 'INVALID_SIGNATURE' }),
+    response({ message: 'other' }, [], { 'x-uproxy-status': '426' }),
+    expired(),
+    () => {
+      throw new Error('SENTINEL')
+    },
+    expired()
+  )
+  const { id: sessionId } = await login().result
+  for (let i = 0; i < 4; i++) {
+    await rejects(invoke('get_devices', { sessionId }), 'RequestFailed')
+  }
+  assert.equal(calls.filter((c) => c.overrides.Cookie?.includes('passToken=')).length, 1)
+})
+
+test('an STS outage cools down renewal without rotating credentials or replaying a write', async (t) => {
+  let now = 1000
+  t.mock.method(performance, 'now', () => now)
+  const { login, invoke, calls } = await fixture(
+    t,
+    sign(),
+    renewable(),
+    token(),
+    expired(),
+    renewed(),
+    response('Forbidden', [], { 'x-uproxy-status': '403' }),
+    expired(),
+    expired(),
+    renewed(),
+    token('fresh'),
+    inventory()
+  )
+  const { id: sessionId } = await login().result
+  await rejects(invoke('call_device', { sessionId, did: '1', method: 'write' }), 'RequestFailed')
+  now += 29000
+  await rejects(invoke('get_devices', { sessionId }), 'RequestFailed')
+  assert.equal(calls.length, 7)
+  now += 2000
+  assert.deepEqual(await invoke('get_devices', { sessionId }), [])
+  assert.equal(calls.filter((c) => c.url.includes('/rpc/')).length, 1)
+  for (const i of [4, 8]) {
+    assert.match(calls[i - 1].overrides.Cookie, /serviceToken=sample-token;/)
+    assert.match(calls[i].overrides.Cookie, /passToken=demo-pass/)
+    assert.equal(calls[i + 1].target, new URL(sts).origin)
+  }
+  assert.match(calls.at(-1).overrides.Cookie, /serviceToken=fresh;/)
+})
+
+test('a verification challenge stops renewal and clears the in-memory session', async (t) => {
+  const { login, invoke } = await fixture(
+    t,
+    sign(),
+    renewable(),
+    token(),
+    expired(),
+    response({ notificationUrl: '/identity/start?context=SENTINEL' })
+  )
+  const { id: sessionId } = await login().result
+  await rejects(invoke('get_devices', { sessionId }), 'SessionExpired')
+  await rejects(invoke('get_devices', { sessionId }), 'StaleSession')
+})
+
+for (const action of ['logout', 'set_country', 'frontend_ready']) {
+  test(action + ' interrupts verification before it can publish a renewed session', async (t) => {
+    const started = Promise.withResolvers()
+    const blocked = Promise.withResolvers()
+    const { login, invoke } = await fixture(
+      t,
+      sign(),
+      renewable(),
+      token(),
+      expired(),
+      renewed(),
+      token('new'),
+      ({ signal }) => {
+        started.resolve(signal)
+        return blocked.promise
+      }
+    )
+    const { id: sessionId } = await login().result
+    const read = invoke('get_devices', { sessionId })
+    const signal = await started.promise
+    await invoke(action, { sessionId, country: 'cn', attempt: attempt(2) })
+    await rejects(read, 'StaleSession')
+    assert.equal(signal.aborted, true)
+    blocked.resolve(inventory())
+    await rejects(invoke('get_devices', { sessionId }), 'StaleSession')
+  })
+}
+
+test('after the cooldown a later renewal uses the rotated in-memory token', async (t) => {
+  let now = 1000
+  t.mock.method(performance, 'now', () => now)
+  const { calls, invoke, login } = await fixture(
+    t,
+    sign(),
+    renewable(),
+    token(),
+    expired(),
+    renewed(),
+    token('new'),
+    inventory(),
+    expired(),
+    direct(),
+    token('newer'),
+    inventory()
+  )
+  const { id: sessionId } = await login().result
+  assert.deepEqual(await invoke('get_devices', { sessionId }), [])
+  now += 31000
+  assert.deepEqual(await invoke('get_devices', { sessionId }), [])
+  assert.match(calls[4].overrides.Cookie, /passToken=demo-pass/)
+  assert.match(calls[8].overrides.Cookie, /passToken=rotated/)
+  assert.match(calls[10].overrides.Cookie, /serviceToken=newer;/)
+})
+
+test('a delayed 502 after a failed account switch is still a request failure', async (t) => {
+  const blocked = Promise.withResolvers()
+  const { login, invoke } = await fixture(
+    t,
+    sign(),
+    renewable(),
+    token(),
+    () => blocked.promise,
+    sign(),
+    response({ code: 70002 }),
+    inventory()
+  )
+  const { id: sessionId } = await login().result
+  const read = invoke('get_devices', { sessionId })
+  await rejects(login(2).result, 'LoginFailed')
+  blocked.resolve(new Response('unavailable', { status: 502 }))
+  await rejects(read, 'RequestFailed')
+  assert.deepEqual(await invoke('get_devices', { sessionId }), [])
+})
+
+test('an HTML response is transient and changing region respects the cooldown', async (t) => {
+  let now = 1000
+  t.mock.method(performance, 'now', () => now)
+  const { login, invoke, calls } = await fixture(
+    t,
+    sign(),
+    renewable(),
+    token(),
+    expired(),
+    response('<html>Network login</html>'),
+    expired(),
+    expired(),
+    renewed(),
+    token('fresh'),
+    inventory()
+  )
+  const { id } = await login().result
+  await rejects(invoke('get_devices', { sessionId: id }), 'RequestFailed')
+  const { id: sessionId } = await invoke('set_country', { sessionId: id, country: 'de' })
+  await rejects(invoke('get_devices', { sessionId }), 'RequestFailed')
+  assert.equal(calls.length, 6)
+  now += 31000
+  assert.deepEqual(await invoke('get_devices', { sessionId }), [])
+  assert.equal(calls.at(-1).target, 'https://de.api.io.mi.com')
+})
+
+function ticket(overrides = {}) {
+  return response(
+    {
+      code: 0,
+      loginUrl: 'https://ak.account.xiaomi.com/longPolling/login?sid=xiaomiio&ticket=sample',
+      lp: 'https://ak.lp.account.xiaomi.com/lp/s?k=poll%2Bkey',
+      qr: 'https://example.invalid/unused.svg',
+      timeout: 120,
+      ...overrides,
+    },
+    [
+      'flow=qr; Domain=.account.xiaomi.com; Path=/lp; Secure',
+      'passToken=ignored; Domain=.account.xiaomi.com; Path=/',
+    ]
+  )
+}
+
+function qrLogin(invoke, sequence = 1, notify = () => {}) {
+  return invoke('login_qr', { attempt: attempt(sequence), country: 'us' }, notify)
+}
+
+test('QR uses a local image, scoped proxy exchanges and one verified inventory before renewal', async (t) => {
+  const { calls, invoke } = await fixture(
+    t,
+    ticket(),
+    response({ userId: 42, ssecurity: key, location: sts, passToken: 'qr-pass' }),
+    token('qr-service'),
+    inventory(),
+    expired(),
+    renewed(),
+    token('rotated'),
+    inventory()
+  )
+  const events = []
+  const session = await qrLogin(invoke, 1, (event) => events.push(event))
+  assert.deepEqual(session, { id: 1, revision: 0, country: 'us', account: null, warning: false })
+  assert.deepEqual(events, [{ kind: 'Scan', image: events[0].image }, { kind: 'Verifying' }])
+  assert.match(events[0].image, /^data:image\/svg\+xml;base64,/)
+  const svg = Buffer.from(events[0].image.split(',')[1], 'base64').toString()
+  assert.match(svg, /<path /)
+  assert.doesNotMatch(svg, /href|script|sample|poll|xiaomi/)
+  assert.equal(calls.length, 4)
+  assert.equal(calls[0].target, account)
+  assert.equal(new URL(calls[0].url).searchParams.get('sid'), 'xiaomiio')
+  assert.match(calls[0].overrides.Cookie, /^deviceId=android_[\da-f-]+$/)
+  assert.equal(calls[1].target, 'https://ak.lp.account.xiaomi.com')
+  assert.match(calls[1].url, /\/lp\/s\?k=poll%2Bkey&_=\d+$/)
+  assert.equal(calls[1].overrides.Cookie, 'flow=qr')
+  assert.equal(calls[2].target, 'https://sts.api.io.mi.com')
+  assert.equal(calls[2].overrides.Cookie, undefined)
+  assert.equal(calls[3].target, 'https://us.api.io.mi.com')
+  assert.match(calls[3].overrides.Cookie, /serviceToken=qr-service;/)
+  assert.deepEqual(await invoke('get_devices', { sessionId: 1 }), [])
+  assert.equal(calls.length, 4)
+  assert.deepEqual(await invoke('get_devices', { sessionId: 1 }), [])
+  assert.match(calls[5].overrides.Cookie, /userId=42; passToken=qr-pass$/)
+  for (const { url } of calls) assert.doesNotMatch(url, /passToken|qr-pass|sample|qr-service/)
+  assert.equal((await invoke('frontend_ready')).session, null)
+  await rejects(invoke('get_devices', { sessionId: 1 }), 'StaleSession')
+})
+
+test('a stalled QR poll reconnects immediately after the browser deadline', async (t) => {
+  let now = 1000
+  let expireRequest
+  const schedule = globalThis.setTimeout
+  const waits = []
+  t.mock.method(performance, 'now', () => now)
+  t.mock.method(globalThis, 'setTimeout', (fn, delay, ...args) => {
+    if (delay === 30000) {
+      const timer = schedule(fn, delay, ...args)
+      expireRequest = () => {
+        clearTimeout(timer)
+        now += delay
+        fn(...args)
+      }
+      return timer
+    }
+    if (delay === 3000) waits.push(delay)
+    return schedule(fn, delay === 3000 ? 0 : delay, ...args)
+  })
+
+  const reading = Promise.withResolvers()
+  const pending = Promise.withResolvers()
+  const { calls, invoke } = await fixture(
+    t,
+    ticket({
+      loginUrl: 'https://eu.account.xiaomi.com/longPolling/login?sid=xiaomiio&ticket=sample&dc=eu',
+      lp: 'https://eu.lp.account.xiaomi.com/lp/s?k=sample',
+      timeInterval: null,
+    }),
+    () => ({
+      arrayBuffer() {
+        reading.resolve()
+        return pending.promise
+      },
+    }),
+    direct(),
+    token(),
+    inventory()
+  )
+  const result = qrLogin(invoke)
+  await Promise.race([reading.promise, result.then(() => assert.fail('expected a poll'))])
+  expireRequest()
+  assert.equal((await result).country, 'us')
+  assert.equal(calls[1].init.signal.aborted, true)
+  assert.equal(calls[1].target, 'https://eu.lp.account.xiaomi.com')
+  assert.equal(calls[2].target, calls[1].target)
+  assert.equal(calls[4].target, 'https://us.api.io.mi.com')
+  assert.deepEqual(waits, [])
+  pending.resolve(new ArrayBuffer(0))
+})
+
+test('QR keeps the scan and poll in the same login region', async (t) => {
+  const loginUrl = 'https://ru.account.xiaomi.com/longPolling/login?sid=xiaomiio&ticket=sample'
+  const { calls, invoke } = await fixture(
+    t,
+    ticket({ loginUrl, lp: 'https://eu.lp.account.xiaomi.com/lp/s?k=sample' }),
+    ticket({ loginUrl, lp: 'https://ru.lp.account.xiaomi.com/lp/s?k=sample' }),
+    direct(),
+    token(),
+    inventory()
+  )
+  await rejects(qrLogin(invoke), 'LoginFailed')
+  assert.equal((await qrLogin(invoke, 2)).country, 'us')
+  assert.equal(calls[2].target, 'https://ru.lp.account.xiaomi.com')
+})
+
+test('QR rejects untrusted targets, manual redirects, verification and denial without leaking details', async (t) => {
+  const { invoke } = await fixture(
+    t,
+    ticket({ lp: 'https://example.invalid/lp/s?k=secret' }),
+    ticket(),
+    redirect('https://example.invalid/secret'),
+    ticket(),
+    response({ status: 'denied', desc: 'secret' }),
+    ticket(),
+    response({ notificationUrl: 'https://example.invalid/secret' }),
+    ticket(),
+    direct(),
+    redirect('/secret')
+  )
+  await rejects(qrLogin(invoke), 'LoginFailed')
+  await rejects(qrLogin(invoke, 2), 'LoginFailed')
+  await rejects(qrLogin(invoke, 3), 'QrRejected')
+  await rejects(qrLogin(invoke, 4), 'VerificationRequired')
+  await rejects(qrLogin(invoke, 5), 'LoginFailed')
+})
+
+test('QR expiry aborts even a stalled body read and ignores a late response', async (t) => {
+  const schedule = globalThis.setTimeout
+  t.mock.method(globalThis, 'setTimeout', (fn, delay, ...args) =>
+    schedule(fn, delay === 120000 ? 5 : delay, ...args)
+  )
+  const pending = Promise.withResolvers()
+  const { calls, invoke } = await fixture(t, ticket(), () => ({
+    arrayBuffer: () => pending.promise,
+  }))
+  await rejects(qrLogin(invoke), 'QrExpired')
+  assert.equal(calls[1].init.signal.aborted, true)
+  pending.resolve(new ArrayBuffer(0))
+  await rejects(invoke('get_devices', { sessionId: 1 }), 'StaleSession')
+})
+
+for (const action of [
+  'cancel_login',
+  'logout',
+  'set_country',
+  'frontend_ready',
+  'refresh',
+  'password',
+]) {
+  test(action + ' invalidates a QR poll and aborts the pending fetch', async (t) => {
+    const started = Promise.withResolvers()
+    const pending = Promise.withResolvers()
+    const next = action === 'refresh' ? [ticket(), direct(), token(), inventory()] : []
+    if (action === 'password') next.push(sign(), direct(), token())
+    const { invoke, login } = await fixture(
+      t,
+      sign(),
+      direct(),
+      token(),
+      ticket(),
+      ({ signal }) => {
+        started.resolve(signal)
+        return pending.promise
+      },
+      ...next
+    )
+    const { id: sessionId } = await login().result
+    const cancelled = rejects(qrLogin(invoke, 2), 'Cancelled')
+    const signal = await started.promise
+    if (action === 'refresh') assert.equal((await qrLogin(invoke, 3)).id, 2)
+    else if (action === 'password') assert.equal((await login(3).result).id, 2)
+    else
+      await invoke(action, {
+        sessionId,
+        country: 'de',
+        attempt: attempt(action === 'logout' ? 3 : 2),
+      })
+    await cancelled
+    assert.equal(signal.aborted, true)
+    pending.resolve(direct())
+  })
+}

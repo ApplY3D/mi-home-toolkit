@@ -2,12 +2,21 @@ use crate::transport::{
     CookieJar, HttpBody, HttpMethod, HttpRequest, HttpResponse, HttpTransport, TransportError,
 };
 use anyhow::anyhow;
+use cookie_store::{Cookie, CookieDomain};
 use reqwest::cookie::{CookieStore, Jar};
 use reqwest::{redirect, Client, Method, Url};
 use std::time::Duration;
 
 impl CookieJar for Jar {
     fn add_cookie(&self, cookie: &str, url: &Url) {
+        // The default Jar has no public suffix list. As in the browser,
+        // reject Domain=.com before an account cookie can reach STS.
+        let Ok(parsed) = Cookie::parse(cookie, url) else {
+            return;
+        };
+        if matches!(parsed.domain, CookieDomain::Suffix(d) if !d.contains('.')) {
+            return;
+        }
         self.add_cookie_str(cookie, url);
     }
 
@@ -55,6 +64,30 @@ impl ReqwestTransport {
                 .body(data),
         }
     }
+
+    pub(crate) async fn receive(
+        response: reqwest::Response,
+    ) -> Result<HttpResponse, TransportError> {
+        let status = response.status().as_u16();
+        let headers = response
+            .headers()
+            .iter()
+            .filter_map(|(key, value)| Some((key.to_string(), value.to_str().ok()?.to_owned())))
+            .collect();
+        // The total request deadline still applies after the headers arrive.
+        let body = response.bytes().await.map_err(|err| {
+            if err.is_timeout() {
+                TransportError::Timeout
+            } else {
+                TransportError::Response
+            }
+        })?;
+        Ok(HttpResponse {
+            status,
+            headers,
+            body: body.to_vec(),
+        })
+    }
 }
 
 impl HttpTransport for ReqwestTransport {
@@ -70,22 +103,7 @@ impl HttpTransport for ReqwestTransport {
                 TransportError::Request
             }
         })?;
-        let status = response.status().as_u16();
-        let headers = response
-            .headers()
-            .iter()
-            .filter_map(|(key, value)| Some((key.to_string(), value.to_str().ok()?.to_owned())))
-            .collect();
-        let body = response
-            .bytes()
-            .await
-            .map_err(|_| TransportError::Response)?
-            .to_vec();
-        Ok(HttpResponse {
-            status,
-            headers,
-            body,
-        })
+        Self::receive(response).await
     }
 }
 
