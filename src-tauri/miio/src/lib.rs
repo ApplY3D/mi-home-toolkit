@@ -87,6 +87,7 @@ pub struct MiCloudProtocol<T: HttpTransport> {
     transport: T,
     session: Option<Session>,
     renewal: renewal::Renewal,
+    inventory: miot::Inventory,
     country: String,
     user_agent: String,
     client_id: String,
@@ -179,6 +180,7 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
             transport,
             session: None,
             renewal: Default::default(),
+            inventory: Default::default(),
             country: "cn".to_string(),
             user_agent: format!("{AGENT_PREFIX}{agent_id}{AGENT_SUFFIX}"),
             client_id,
@@ -195,7 +197,8 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
     }
 
     pub fn set_country(&mut self, country: &str) {
-        if self.is_country_supported(country) {
+        if self.country != country && self.is_country_supported(country) {
+            self.clear_inventory();
             self.country = country.to_string();
         }
     }
@@ -205,6 +208,8 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
         device_ids: Option<&[&str]>,
         country: Option<&str>,
     ) -> Result<Vec<Device>> {
+        let country = country.unwrap_or(&self.country);
+        let inventory = self.inventory.begin();
         let req = if let Some(ids) = device_ids {
             json!({ "dids": ids })
         } else {
@@ -212,10 +217,11 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
         };
 
         let result = self
-            .request("/home/device_list", req, country, "Device list")
+            .request("/home/device_list", req, Some(country), "Device list")
             .await?;
         let devices: DeviceListResponse =
             serde_json::from_value(result).map_err(|_| anyhow!("Invalid device list response"))?;
+        inventory.apply(country, device_ids, &devices.list);
         Ok(devices.list)
     }
 
@@ -259,6 +265,12 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
         country: Option<&str>,
         stage: &'static str,
     ) -> Result<Value> {
+        let req = self.signed_post(path, data, country)?;
+        let res = self.send(req, stage).await?;
+        Ok(Self::response(res, stage)?["result"].take())
+    }
+
+    fn signed_post(&self, path: &str, data: Value, country: Option<&str>) -> Result<HttpRequest> {
         let session = self.session.as_ref().context("Not logged in")?;
         let country = country.unwrap_or(&self.country);
         if !self.is_country_supported(country) {
@@ -286,7 +298,10 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
             .header("Cookie", self.get_cookie(session))
             .raw_body("application/x-www-form-urlencoded", body);
 
-        let res = self.send(req, stage).await?;
+        Ok(req)
+    }
+
+    fn response(res: HttpResponse, stage: &'static str) -> Result<Value> {
         let parsed = serde_json::from_slice::<Value>(&res.body);
         // Xiaomi also sends this marker with HTTP 426 and code 0.
         // A generic upgrade response must leave the current session alone.
@@ -300,7 +315,7 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
         if !res.is_success() {
             return Err(anyhow!("{stage}: HTTP {status}"));
         }
-        let mut response = parsed.map_err(|_| anyhow!("{stage}: invalid JSON (HTTP {status})"))?;
+        let response = parsed.map_err(|_| anyhow!("{stage}: invalid JSON (HTTP {status})"))?;
         if let Some(code) = response["code"]
             .as_i64()
             .filter(|&code| code != 0)
@@ -317,7 +332,7 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
         if response["result"].is_null() {
             return Err(anyhow!("{stage}: missing result (HTTP {status})"));
         }
-        Ok(response["result"].take())
+        Ok(response)
     }
 
     fn generate_nonce(&self) -> Result<String> {

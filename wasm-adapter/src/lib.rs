@@ -98,6 +98,11 @@ enum Command {
         #[serde(default)]
         refresh: bool,
     },
+    GetReadings {
+        session_id: u32,
+        target: miio::miot::ReadTarget,
+        refresh_spec: bool,
+    },
     GetDevices {
         session_id: u32,
     },
@@ -315,6 +320,7 @@ impl Browser {
                 if state.attempt.as_ref().is_some_and(|a| a.qr) {
                     state.attempt = None;
                 }
+                session.client.clear_inventory();
                 state.publish(session.owner, session.client, country)
             }
             Command::GetSpec {
@@ -330,6 +336,33 @@ impl Browser {
                     .await;
                 self.state.borrow().session(session_id)?;
                 output(&spec.map_err(|_| RequestFailed)?)
+            }
+            Command::GetReadings {
+                session_id,
+                target,
+                refresh_spec,
+            } => {
+                self.request(
+                    session_id,
+                    async |s| {
+                        s.client
+                            .read_properties(
+                                &self.catalog,
+                                &s.country,
+                                &target,
+                                refresh_spec,
+                                || {
+                                    self.state
+                                        .borrow()
+                                        .session(session_id)
+                                        .is_ok_and(|live| Rc::ptr_eq(&live.client, &s.client))
+                                },
+                            )
+                            .await
+                    },
+                    |_| output(&miio::miot::Readings::Renewed),
+                )
+                .await
             }
             Command::GetDevices { session_id } => {
                 {

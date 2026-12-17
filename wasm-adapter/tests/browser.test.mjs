@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises'
 import { test } from 'node:test'
 import { IDBFactory, IDBObjectStore } from 'fake-indexeddb'
 import init, { Browser } from '../pkg/wasm_adapter.js'
-import { direct, image, inventory, key, response, sign, sts, token } from './fixtures.mjs'
+import { direct, image, inventory, key, lamp, response, sign, sts, token } from './fixtures.mjs'
 
 // Run the exact web target used by Angular, without a server or a network fallback.
 globalThis.fetch = () => assert.fail('No fetch fixture installed')
@@ -987,6 +987,8 @@ test('concurrent public inspections share both unsigned GETs and never send inve
 })
 
 test('public spec errors stay local, abort oversized streams and allow retry', async (t) => {
+  let now = Date.now()
+  t.mock.method(Date, 'now', () => now)
   const { calls, invoke, login } = await fixture(
     t, sign(), direct(), token(), response(index),
     redirect('https://invalid.example/secret', []),
@@ -1002,7 +1004,11 @@ test('public spec errors stay local, abort oversized streams and allow retry', a
   const args = { sessionId, model }
   await rejects(invoke('get_spec', args), 'RequestFailed')
   await rejects(invoke('get_spec', args), 'RequestFailed')
+  assert.equal(calls.length, 5)
+  now += 60_000
+  await rejects(invoke('get_spec', args), 'RequestFailed')
   assert.ok(calls[5].init.signal.aborted)
+  now += 60_000
   assert.equal((await invoke('get_spec', args)).label, 'Lamp')
   assert.ok(calls.slice(4).every(call => call.url === calls[4].url))
 })
@@ -1025,12 +1031,6 @@ test('logout suppresses late public metadata and rejects a stale lookup before f
 
 test('inventory normalizes invalid spec types before get_spec and retains a valid pin', async (t) => {
   const latest = 'urn:miot-spec-v2:device:light:0000A001:dummy-demo:2'
-  const lamp = {
-    model, name: 'Lamp', isOnline: true, adminFlag: 1, bssid: '', desc: '', extra: {},
-    family_id: 0, latitude: '', localip: '', longitude: '', mac: '', p2p_id: '',
-    parent_id: '', parent_model: '', pd_id: 0, permitLevel: 0, pid: '0', reset_flag: 0,
-    rssi: 0, shareFlag: 0, show_mode: 0, ssid: '', token: 'dummy-token', uid: 42,
-  }
   const unknown = 'https://invalid.example/never-fetch'
   const devices = [0, 123, false, {}, [], '', null, undefined, specType, unknown].map(
     (spec_type, i) => ({ ...lamp, did: String(i), spec_type })
@@ -1308,3 +1308,328 @@ test('a stalled storage operation costs one timeout and later refresh can persis
   await invoke('get_spec', { ...args, refresh: true })
   assert.equal((await inspectAfterReload(t)).label, 'Lamp')
 })
+
+const target = { did: 'd1', model, specType }
+const reading = { did: 'd1', siid: 2, piid: 3, code: 0, value: 75 }
+
+test('only signed inventory and released readable fields can start a private snapshot', async (t) => {
+  publicStorage(t)
+  const counter = {
+    iid: 4, type: 'urn:dummy-spec:property:counter:00000001',
+    format: 'int64', access: ['read'],
+  }
+  const properties = [
+    ...spec.services[0].properties, counter,
+    { ...counter, iid: 5, access: ['write'] },
+    { ...counter, iid: 6, format: 'unknown' },
+    { ...counter, iid: 7, access: ['notify'] },
+    { ...counter, iid: 8, type: 'urn:dummy-spec:property:token:00000002', format: 'string' },
+    { ...counter, iid: 9, type: 'urn:dummy-spec:property:wifi.ssid:00000003', format: 'string' },
+    { ...counter, iid: 10, type: 'urn:dummy-spec:property:pm2.5:00000004', format: 'float' },
+  ]
+  const { calls, invoke, login } = await fixture(
+    t, sign(), direct(), token(), inventory(lamp),
+    response(index), response({ ...spec, services: [{ ...spec.services[0], properties }] }),
+    response(`{"code":0,"result":[
+      {"did":"d1","siid":2,"piid":4,"code":0,"value":9223372036854775807},
+      {"did":"wrong","siid":2,"piid":3,"code":0,"value":99},
+      ${JSON.stringify(reading)}, ${JSON.stringify(reading)}
+    ]}`),
+    response({ code: 0, result: [reading] })
+  )
+  const { id: sessionId } = await login().result
+  const args = { sessionId, target, refreshSpec: false }
+  await rejects(invoke('get_readings', args), 'RequestFailed')
+  await invoke('get_devices', { sessionId })
+  for (const patch of [{ did: 'd2' }, { model: 'other' }, { specType: null }]) {
+    await rejects(invoke('get_readings', { ...args, target: { ...target, ...patch } }), 'RequestFailed')
+  }
+  await rejects(invoke('get_readings', { ...args, target: { ...target, access: ['read'] } }), 'InvalidParams')
+  assert.equal(calls.length, 4)
+  const result = await invoke('get_readings', { ...args, method: 'write', params: [{ piid: 5 }] })
+  const [brightness, count] = result.services[0].properties
+  assert.deepEqual(brightness.state, { kind: 'Unavailable' })
+  assert.deepEqual(count.state, { kind: 'Value', value: '9223372036854775807', choice: null })
+  const fresh = await invoke('get_readings', args)
+  assert.equal(fresh.services[0].properties[0].state.value, 75)
+  assert.deepEqual(fresh.services[0].properties[1].state, { kind: 'Unavailable' })
+  for (const call of calls.slice(6)) {
+    assert.equal(call.method, 'POST')
+    assert.equal(call.url, 'http://localhost:1304/app/miotspec/prop/get')
+    assert.equal(call.target, 'https://us.api.io.mi.com')
+    assert.match(call.overrides.Cookie, /serviceToken=sample-token;/)
+    assert.deepEqual([...call.fields.keys()], ['_nonce', 'data', 'signature'])
+    assert.deepEqual(JSON.parse(call.fields.get('data')), {
+      datasource: 1,
+      params: [3, 4, 10].map(piid => ({ did: 'd1', siid: 2, piid })),
+    })
+  }
+  assert.notEqual(calls[6].fields.get('_nonce'), calls[7].fields.get('_nonce'))
+  const stored = await records(store => store.getAll())
+  assert.equal(stored.length, 2)
+  assert.doesNotMatch(JSON.stringify(stored), /9223372036854775807|dummy-token|sample-token|d1"/)
+})
+
+test('offline and stale metadata never reach the property endpoint, even on repeated opens', async (t) => {
+  const { calls, invoke, login } = await fixture(
+    t, sign(), direct(), token(), inventory({ ...lamp, isOnline: false }), inventory(lamp),
+    response(index), response(spec), response('broken'),
+    response(index), response(spec), response({ code: 0, result: [reading] })
+  )
+  const { id: sessionId } = await login().result
+  const read = (refreshSpec = false) => invoke('get_readings', { sessionId, target, refreshSpec })
+  await invoke('get_devices', { sessionId })
+  assert.deepEqual(await read(), { kind: 'Offline' })
+  assert.equal(calls.length, 4)
+  await invoke('get_device', { sessionId, did: lamp.did })
+  await invoke('get_spec', { sessionId, model })
+  assert.deepEqual(await read(true), { kind: 'Stale' })
+  assert.deepEqual(await read(), { kind: 'Stale' })
+  assert.equal(calls.length, 8)
+  assert.equal((await read(true)).kind, 'Available')
+})
+
+for (const change of ['logout', 'region', 'account', 'device', 'spec']) {
+  test(`pending property responses are discarded after ${change} changes`, async (t) => {
+    const started = Promise.withResolvers()
+    const late = Promise.withResolvers()
+    const steps = {
+      logout: [], region: [], account: [sign(), direct(), token()],
+      device: [inventory({ ...lamp, spec_type: 'other' })],
+      spec: [response(index), response({ ...spec, description: 'Updated' })],
+    }
+    const { invoke, login } = await fixture(
+      t, sign(), direct(), token(), inventory(lamp), response(index), response(spec),
+      () => { started.resolve(); return late.promise }, ...steps[change]
+    )
+    const { id: sessionId } = await login().result
+    await invoke('get_devices', { sessionId })
+    const result = invoke('get_readings', { sessionId, target, refreshSpec: false })
+    await started.promise
+    if (change === 'logout') await invoke('logout', { attempt: attempt(2) })
+    if (change === 'region') await invoke('set_country', { sessionId, country: 'de' })
+    if (change === 'account') await login(2).result
+    if (change === 'device') await invoke('get_device', { sessionId, did: lamp.did })
+    if (change === 'spec') await invoke('get_spec', { sessionId, model, refresh: true })
+    late.resolve(response({ code: 0, result: [reading] }))
+    if (change === 'device' || change === 'spec') assert.deepEqual(await result, { kind: 'Stale' })
+    else await rejects(result, 'StaleSession')
+  })
+}
+
+test('property expiry verifies the new inventory without silently repeating the read', async (t) => {
+  const { calls, invoke, login } = await fixture(
+    t, sign(), renewable(), token(), inventory(lamp), response(index), response(spec),
+    expired(), renewed(), token('fresh'), inventory(lamp), expired()
+  )
+  const { id: sessionId } = await login().result
+  await invoke('get_devices', { sessionId })
+  const read = () => invoke('get_readings', { sessionId, target, refreshSpec: false })
+  assert.deepEqual(await read(), { kind: 'Renewed' })
+  assert.equal(calls.length, 10)
+  await rejects(read(), 'SessionExpired')
+  assert.match(calls.at(-1).overrides.Cookie, /serviceToken=fresh;/)
+  await rejects(read(), 'StaleSession')
+})
+
+test('a slow inventory cannot reauthorize a device removed by a newer refresh', async (t) => {
+  const started = Promise.withResolvers()
+  const late = Promise.withResolvers()
+  const { invoke, login } = await fixture(
+    t, sign(), direct(), token(), inventory(lamp),
+    () => { started.resolve(); return late.promise }, inventory()
+  )
+  const { id: sessionId } = await login().result
+  await invoke('get_devices', { sessionId })
+  const old = invoke('get_device', { sessionId, did: lamp.did })
+  await started.promise
+  await invoke('get_devices', { sessionId })
+  late.resolve(inventory(lamp))
+  // The old caller still gets its own response, but that response cannot
+  // restore membership after the later signed inventory removed the device.
+  assert.equal((await old)[0].did, lamp.did)
+  await rejects(invoke('get_readings', { sessionId, target, refreshSpec: false }), 'RequestFailed')
+})
+
+test('four simultaneous cards share metadata, bound cloud traffic and release capacity', async (t) => {
+  const started = Promise.withResolvers()
+  const gate = Promise.withResolvers()
+  const devices = Array.from({ length: 5 }, (_, i) => ({ ...lamp, did: String(i) }))
+  let active = 0
+  const { calls, invoke, login } = await fixture(
+    t, sign(), direct(), token(), inventory(...devices), response(index), response(spec),
+    ...devices.slice(0, 4).map(() => async () => {
+      if (++active === 4) started.resolve()
+      await gate.promise
+      return response({ code: 0, result: [] })
+    }),
+    response({ code: 0, result: [{ ...reading, did: '4' }] })
+  )
+  const { id: sessionId } = await login().result
+  await invoke('get_devices', { sessionId })
+  const read = ({ did }) => invoke('get_readings', {
+    sessionId, target: { ...target, did }, refreshSpec: false,
+  })
+  const pending = Promise.all(devices.slice(0, 4).map(read))
+  await started.promise
+  try {
+    assert.deepEqual(await read(devices[4]), { kind: 'Busy' })
+    assert.equal(calls.length, 10)
+  } finally {
+    gate.resolve()
+    await pending
+  }
+  assert.equal((await read(devices[4])).services[0].properties[0].state.value, 75)
+})
+
+for (const command of ['get_devices', 'get_device']) {
+  test(`a newer absence blocks a late first ${command} before catalog or cloud traffic`, async (t) => {
+    const started = Promise.withResolvers()
+    const late = Promise.withResolvers()
+    const { calls, invoke, login } = await fixture(
+      t, sign(), direct(), token(), () => { started.resolve(); return late.promise },
+      inventory(), inventory({ ...lamp, isOnline: false })
+    )
+    const { id: sessionId } = await login().result
+    const read = () => invoke('get_readings', { sessionId, target, refreshSpec: false })
+    const old = invoke(command, { sessionId, did: lamp.did })
+    await started.promise
+    assert.deepEqual(await invoke('get_device', { sessionId, did: lamp.did }), [])
+    late.resolve(inventory(lamp))
+    assert.equal((await old)[0].did, lamp.did)
+    await rejects(read(), 'RequestFailed')
+    assert.equal(calls.length, 5)
+    await invoke('get_devices', { sessionId })
+    assert.deepEqual(await read(), { kind: 'Offline' })
+  })
+}
+
+for (const reload of [false, true]) {
+  test(`registry recovery precedes the hourly miss check (restart=${reload})`, async (t) => {
+    publicStorage(t)
+    let now = Date.now()
+    t.mock.method(Date, 'now', () => now)
+    const conflict = {
+      instances: [
+        ...index.instances,
+        { ...index.instances[0], model: 'dummy.conflict' },
+        { model: 'dummy.conflict', version: 1, type: specType.replace('dummy-demo', 'other') },
+      ],
+    }
+    const { calls, invoke, login } = await fixture(
+      t, sign(), direct(), token(), response(conflict), response(spec),
+      response('offline', [], { 'x-uproxy-status': '503' }),
+      ...(reload ? [sign(), direct(), token()] : []), response(index),
+      sign(), direct(), token()
+    )
+    const { id: sessionId } = await login().result
+    const inspect = (model, refresh = false) => invoke('get_spec', { sessionId, model, refresh })
+    const fresh = await inspect(model)
+    now += 10_000
+    assert.equal((await inspect(model, true)).stale, true)
+    now += 59_000
+    await rejects(inspect('dummy.missing'), 'RequestFailed')
+    await rejects(inspect('dummy.conflict'), 'RequestFailed')
+    assert.equal((await inspect(model)).stale, true)
+    assert.equal(calls.length, 6)
+    now += 1000
+    if (reload) {
+      assert.equal(await inspectAfterReload(t, { model: 'dummy.conflict', specType: null }), null)
+    } else {
+      assert.equal(await inspect('dummy.missing'), null)
+      assert.equal(await inspect('dummy.conflict'), null)
+      assert.deepEqual(await inspect(model), fresh)
+    }
+    assert.deepEqual(await inspectAfterReload(t), fresh)
+    assert.equal(calls.filter(c => c.url.includes('/instances?')).length, 3)
+  })
+}
+
+for (const failure of [false, true]) {
+  test(`inventory changes supersede even empty or failed catalog lookups (failure=${failure})`, async (t) => {
+    const started = Promise.withResolvers()
+    const late = Promise.withResolvers()
+    const { invoke, login } = await fixture(
+      t, sign(), direct(), token(), inventory(lamp),
+      () => { started.resolve(); return late.promise }, inventory()
+    )
+    const { id: sessionId } = await login().result
+    await invoke('get_devices', { sessionId })
+    const read = invoke('get_readings', { sessionId, target, refreshSpec: false })
+    await started.promise
+    await invoke('get_device', { sessionId, did: lamp.did })
+    late.resolve(response(failure ? 'offline' : { instances: [{ ...index.instances[0], model: 'other' }] }))
+    assert.deepEqual(await read, { kind: 'Stale' })
+  })
+}
+
+test('clearing inventory invalidates a delayed list even when returning to the original region', async (t) => {
+  const started = Promise.withResolvers()
+  const late = Promise.withResolvers()
+  const { calls, invoke, login } = await fixture(
+    t, sign(), direct(), token(), () => { started.resolve(); return late.promise },
+    inventory({ ...lamp, isOnline: false })
+  )
+  const first = await login().result
+  const old = invoke('get_devices', { sessionId: first.id })
+  await started.promise
+  const other = await invoke('set_country', { sessionId: first.id, country: 'de' })
+  const { id: sessionId } = await invoke('set_country', { sessionId: other.id, country: first.country })
+  late.resolve(inventory(lamp))
+  await rejects(old, 'StaleSession')
+  const read = () => invoke('get_readings', { sessionId, target, refreshSpec: false })
+  await rejects(read(), 'RequestFailed')
+  assert.equal(calls.length, 4)
+  await invoke('get_device', { sessionId, did: lamp.did })
+  assert.deepEqual(await read(), { kind: 'Offline' })
+})
+
+test('missing and unreadable releases give distinct results without private traffic', async (t) => {
+  const { calls, invoke, login } = await fixture(
+    t, sign(), direct(), token(), inventory(lamp),
+    response({ instances: [{ ...index.instances[0], model: 'other' }] }), response(index),
+    response({ ...spec, services: [{ ...spec.services[0], properties: [
+      { ...spec.services[0].properties[0], access: ['notify'] },
+    ] }] })
+  )
+  const { id: sessionId } = await login().result
+  await invoke('get_devices', { sessionId })
+  const read = refreshSpec => invoke('get_readings', { sessionId, target, refreshSpec })
+  assert.deepEqual(await read(false), { kind: 'NoSpec' })
+  assert.deepEqual(await read(true), { kind: 'Unsupported' })
+  assert.deepEqual(await read(false), { kind: 'Unsupported' })
+  assert.equal(calls.length, 7)
+})
+
+for (const failure of ['transport', 'expiry', 'region']) {
+  test(`a second batch ${failure} failure stops the snapshot`, async (t) => {
+    const properties = Array.from({ length: 42 }, (_, i) => ({ ...spec.services[0].properties[0], iid: i + 1 }))
+    const started = Promise.withResolvers()
+    const late = Promise.withResolvers()
+    const { calls, invoke, login } = await fixture(
+      t, sign(), renewable(), token(), inventory(lamp),
+      response(index), response({ ...spec, services: [{ ...spec.services[0], properties }] }),
+      response({ code: 0, result: [reading] }), () => { started.resolve(); return late.promise },
+      ...(failure === 'expiry' ? [renewed(), token('fresh'), inventory(lamp)] : [])
+    )
+    const { id: sessionId } = await login().result
+    await invoke('get_devices', { sessionId })
+    const snapshot = invoke('get_readings', { sessionId, target, refreshSpec: false })
+    await started.promise
+    if (failure === 'expiry') {
+      late.resolve(expired())
+      assert.deepEqual(await snapshot, { kind: 'Renewed' })
+    } else if (failure === 'region') {
+      await invoke('set_country', { sessionId, country: 'de' })
+      late.reject(new Error('offline'))
+      await rejects(snapshot, 'StaleSession')
+    } else {
+      late.reject(new Error('offline'))
+      const rows = (await snapshot).services[0].properties
+      assert.equal(rows.length, 42)
+      assert.equal(rows[2].state.value, 75)
+      assert.ok(rows.slice(14).every(row => row.state.kind === 'Unavailable'))
+    }
+    assert.equal(calls.filter(c => c.url.endsWith('/miotspec/prop/get')).length, 2)
+  })
+}

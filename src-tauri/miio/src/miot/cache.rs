@@ -7,6 +7,8 @@ use std::{
 };
 use tokio::sync::OnceCell;
 
+const BACKOFF: u64 = 60;
+
 #[derive(Default)]
 pub(super) struct SpecEntry {
     pub record: Entry<Record<Published>>,
@@ -55,6 +57,8 @@ impl<T> Default for Entry<T> {
             state: Mutex::new(State {
                 value: None,
                 retry: false,
+                manual: false,
+                failed_at: None,
                 flight: Weak::new(),
             }),
         }
@@ -66,6 +70,8 @@ type Attempt<T> = OnceCell<Result<(Arc<T>, bool), Unavailable>>;
 struct State<T> {
     value: Option<Arc<T>>,
     retry: bool,
+    manual: bool,
+    failed_at: Option<u64>,
     flight: Weak<Attempt<T>>,
 }
 
@@ -87,24 +93,47 @@ impl<T> Entry<T> {
         self.current().is_some_and(|v| Arc::ptr_eq(&v, value))
     }
 
+    pub fn manual(&self) -> bool {
+        self.state.lock().unwrap().manual
+    }
+
+    // A cloud read must not race a pending refresh or use a fallback.
+    pub fn ready(&self) -> Option<Arc<T>> {
+        let state = self.state.lock().unwrap();
+        if state.retry || state.flight.upgrade().is_some() {
+            return None;
+        }
+        state.value.clone()
+    }
+
     // Share a single refresh, including failures. A cancelled initializer
     // leaves the OnceCell available for another waiter and the old value intact.
     pub async fn get(
         &self,
         manual: bool,
+        now: impl Fn() -> u64,
         reuse: impl FnOnce(&T, bool) -> bool,
         load: impl Future<Output = Result<T, Failure>>,
     ) -> Result<(Arc<T>, bool), Unavailable> {
         let flight = {
             let mut state = self.state.lock().unwrap();
             if let Some(active) = state.flight.upgrade() {
+                state.manual |= manual;
                 active
             } else {
                 if let Some(value) = &state.value {
                     if !manual && reuse(value, state.retry) {
-                        return Ok((value.clone(), false));
+                        return Ok((value.clone(), state.retry));
                     }
                 }
+                if !manual
+                    && state
+                        .failed_at
+                        .is_some_and(|at| now().checked_sub(at).is_some_and(|age| age < BACKOFF))
+                {
+                    return state.value.clone().map(|v| (v, true)).ok_or(Unavailable);
+                }
+                state.manual = manual;
                 let next = Arc::new(OnceCell::new());
                 state.flight = Arc::downgrade(&next);
                 next
@@ -115,6 +144,10 @@ impl<T> Entry<T> {
                 let result = load.await.map(Arc::new);
                 let mut state = self.state.lock().unwrap();
                 state.flight = Weak::new();
+                state.failed_at = match result {
+                    Err(Failure::Transient | Failure::Invalid) => Some(now()),
+                    _ => None,
+                };
                 match result {
                     Ok(value) => {
                         state.retry = false;
@@ -129,7 +162,7 @@ impl<T> Entry<T> {
                     Err(Failure::Transient) => {
                         // Automatic misses should not force a refresh for
                         // unrelated healthy models. Expired records stay expired.
-                        state.retry |= manual;
+                        state.retry |= state.manual;
                         state.value.clone().map(|v| (v, true)).ok_or(Unavailable)
                     }
                 }
@@ -166,10 +199,10 @@ mod tests {
     async fn dropping_the_initializer_hands_loading_to_a_waiter() {
         let entry = Entry::<i32>::default();
         entry.initialize(ready(Some(1))).await;
-        let mut waiter = std::pin::pin!(entry.get(false, |_, _| false, async { Ok(2) }));
+        let mut waiter = std::pin::pin!(entry.get(false, || 0, |_, _| false, async { Ok(2) }));
         tokio::select! {
             biased;
-            _ = entry.get(false, |_, _| false, std::future::pending()) => panic!("initializer completed"),
+            _ = entry.get(false, || 0, |_, _| false, std::future::pending()) => panic!("initializer completed"),
             _ = &mut waiter => panic!("waiter did not wait"),
             _ = ready(()) => {}
         }
@@ -188,13 +221,16 @@ mod tests {
         let entry = Entry::<i32>::default();
         let (first, waiter) = tokio::join!(
             biased;
-            entry.get(false, |_, _| true, async {
+            entry.get(false, || 0, |_, _| true, async {
                 tokio::task::yield_now().await;
                 Err(Failure::Transient)
             }),
-            entry.get(false, |_, _| true, async {panic!("repeated request")})
+            entry.get(false, || 0, |_, _| true, async {panic!("repeated request")})
         );
         assert!(first.is_err() && waiter.is_err());
-        assert!(entry.get(false, |_, _| true, async { Ok(1) }).await.is_ok());
+        assert!(entry
+            .get(true, || 0, |_, _| true, async { Ok(1) })
+            .await
+            .is_ok());
     }
 }

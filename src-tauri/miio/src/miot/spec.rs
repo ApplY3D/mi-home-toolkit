@@ -84,7 +84,10 @@ fn serialize_range<S: Serializer>(
         .serialize(serializer)
 }
 
-fn serialize_choice<S: Serializer>(value: &Value, serializer: S) -> Result<S::Ok, S::Error> {
+pub(super) fn serialize_choice<S: Serializer>(
+    value: &Value,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
     match value {
         Value::Number(n) => ipc_number(n).serialize(serializer),
         _ => value.serialize(serializer),
@@ -186,12 +189,19 @@ fn label(urn: &str, kind: &str, label: &mut String) -> Result<(), Unavailable> {
 }
 
 impl Property {
+    fn numeric(&self) -> bool {
+        matches!(
+            self.format.as_str(),
+            "uint8" | "uint16" | "uint32" | "int8" | "int16" | "int32" | "int64" | "float"
+        )
+    }
+
+    pub(super) fn supported(&self) -> bool {
+        self.numeric() || matches!(self.format.as_str(), "bool" | "string")
+    }
+
     fn validate(&mut self) -> Result<(), Unavailable> {
         let format = self.format.as_str();
-        let numeric = matches!(
-            format,
-            "uint8" | "uint16" | "uint32" | "int8" | "int16" | "int32" | "int64" | "float"
-        );
         let mut flags = HashSet::new();
         if !self
             .access
@@ -203,7 +213,7 @@ impl Property {
             self.access.sort();
             self.access.dedup();
         }
-        if !numeric && !matches!(format, "bool" | "string") {
+        if !self.supported() {
             self.access.retain(|s| s != "write");
         }
         if let Some([min, max, step]) = &self.range {
@@ -214,7 +224,7 @@ impl Property {
             if reversed || !step.as_f64().is_some_and(|v| v > 0.) || !self.values.is_empty() {
                 return Err(Unavailable);
             }
-            if !numeric || ![min, max, step].into_iter().all(|v| number_fits(format, v)) {
+            if !self.numeric() || ![min, max, step].into_iter().all(|v| number_fits(format, v)) {
                 self.access.retain(|s| s != "write");
             }
         }
@@ -229,12 +239,7 @@ impl Property {
                 Value::Bool(_) => format == "bool",
                 _ => return Err(Unavailable),
             };
-            // Treat 1 and 1.0 as the same choice on both IPC targets.
-            let key = match choice.value.as_f64() {
-                Some(n) if n.abs() <= MAX_SAFE_INTEGER as f64 => Value::from(n + 0.0),
-                _ => choice.value.clone(),
-            };
-            if !valid || !seen.insert(key) {
+            if !valid || !seen.insert(choice_key(&choice.value)) {
                 self.access.retain(|s| s != "write");
             }
         }
@@ -242,7 +247,15 @@ impl Property {
     }
 }
 
-fn number_fits(format: &str, number: &Number) -> bool {
+// Treat 1 and 1.0 as the same choice on both IPC targets.
+pub(super) fn choice_key(value: &Value) -> Value {
+    match value.as_f64() {
+        Some(n) if n.abs() <= MAX_SAFE_INTEGER as f64 => Value::from(n + 0.0),
+        _ => value.clone(),
+    }
+}
+
+pub(super) fn number_fits(format: &str, number: &Number) -> bool {
     if format == "int64" {
         return number.is_i64();
     }

@@ -149,6 +149,7 @@ impl<T: HttpTransport + Clone> MiCloudProtocol<T> {
             transport: self.transport.clone(),
             session: Some(session),
             renewal: Renewal::default(),
+            inventory: Default::default(),
             country: country.to_owned(),
             user_agent: self.user_agent.clone(),
             client_id: self.client_id.clone(),

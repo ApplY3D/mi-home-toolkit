@@ -53,3 +53,25 @@ export type Specification = {
     })[]
   })[]
 }
+
+type ReadingState =
+  | { kind: 'Value'; value: boolean | number | string; choice: string | null }
+  | { kind: 'Unavailable' | 'Unsupported' | 'Offline' }
+
+export type Readings =
+  | { kind: 'Busy' | 'NoSpec' | 'Unsupported' | 'Offline' | 'Stale' | 'SpecUnavailable' | 'Renewed' }
+  | {
+      kind: 'Available'
+      truncated: boolean
+      services: {
+        siid: number
+        label: string
+        properties: {
+          piid: number
+          label: string
+          format: string
+          unit: string | null
+          state: ReadingState
+        }[]
+      }[]
+    }

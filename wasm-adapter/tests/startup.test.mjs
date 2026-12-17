@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises'
 import { test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { Window } from 'happy-dom'
-import { direct, image, inventory, key, response, sign, sts, token } from './fixtures.mjs'
+import { direct, image, inventory, key, lamp, response, sign, sts, token } from './fixtures.mjs'
 
 const build = new URL('../../dist/mi-home-toolkit-web/browser/', import.meta.url)
 
@@ -142,5 +142,39 @@ test('the production browser bundle starts, signs in and signs out without persi
     '/sts',
     '/app/home/device_list',
   ])
+  assert.equal(window.localStorage.length + window.sessionStorage.length, 0)
+
+  // Explicit refresh after QR verification. No public or property request
+  // occurs until the card is opened, including for an unpinned device.
+  replies.push(
+    inventory({ ...lamp, spec_type: undefined }),
+    response({ instances: [{ model: lamp.model, version: 1, type: lamp.spec_type }] }),
+    response({
+      type: lamp.spec_type,
+      services: [{
+        iid: 2, type: 'urn:miot-spec-v2:service:light:00007802',
+        properties: [{
+          iid: 1, type: 'urn:miot-spec-v2:property:on:00000006', description: 'Power',
+          format: 'bool', access: ['read'],
+        }],
+      }],
+    }),
+    response({ code: 0, result: [{ did: lamp.did, siid: 2, piid: 1, code: 0, value: false }] })
+  )
+  document.querySelector('[data-tip="Refresh"] button').click()
+  const button = name => Array.from(document.querySelectorAll('button'))
+    .find(el => el.textContent.trim() === name)
+  await waitFor(() => button('Readings'))
+  assert.deepEqual(requests.slice(13), ['/app/home/device_list'])
+  button('Readings').click()
+  await waitFor(() => document.querySelector('app-device-readings dd'))
+  assert.equal(document.querySelector('app-device-readings dd').textContent.trim(), 'Off')
+  assert.deepEqual(requests.slice(14), [
+    '/miot-spec-v2/instances', '/miot-spec-v2/instance', '/app/miotspec/prop/get',
+  ])
+  assert.doesNotMatch(document.body.textContent, /dummy-token|dummy.light.demo/)
+  button('Sign out').click()
+  await waitFor(ready)
+  assert.equal(document.querySelector('app-device-readings'), null)
   assert.equal(window.localStorage.length + window.sessionStorage.length, 0)
 })

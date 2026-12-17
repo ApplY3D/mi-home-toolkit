@@ -11,6 +11,7 @@ import {
   untracked,
 } from '@angular/core'
 import { Device } from '../types'
+import { DeviceReadingsComponent } from './device-readings.component'
 import { DeviceDetailsComponent } from './device-details.component'
 import { CommonModule } from '@angular/common'
 import { deviceToImageMap } from '../constants'
@@ -95,15 +96,27 @@ import { injectQuery } from '@tanstack/angular-query-experimental'
               }
             </label>
           }
-          <button
-            type="button"
-            class="btn btn-sm btn-ghost self-start"
-            [attr.aria-expanded]="detailsOpen()"
-            (click)="detailsOpen.set(!detailsOpen())"
-          >
-            Details
-          </button>
-          @if (detailsOpen()) {
+          <div class="flex flex-wrap gap-2">
+            <button
+              type="button"
+              class="btn btn-sm btn-outline"
+              [attr.aria-expanded]="panel() === 'readings'"
+              (click)="panel.set(panel() === 'readings' ? null : 'readings')"
+            >
+              Readings
+            </button>
+            <button
+              type="button"
+              class="btn btn-sm btn-ghost"
+              [attr.aria-expanded]="panel() === 'details'"
+              (click)="panel.set(panel() === 'details' ? null : 'details')"
+            >
+              Details
+            </button>
+          </div>
+          @if (panel() === 'readings') {
+            <app-device-readings [device]="device" />
+          } @else if (panel() === 'details') {
             <app-device-details [device]="device" />
           }
         </div>
@@ -116,7 +129,7 @@ import { injectQuery } from '@tanstack/angular-query-experimental'
     }
   `,
   changeDetection: ChangeDetectionStrategy.Eager,
-  imports: [CommonModule, IconComponent, FormsModule, DeviceDetailsComponent],
+  imports: [CommonModule, IconComponent, FormsModule, DeviceDetailsComponent, DeviceReadingsComponent],
 })
 export class DeviceComponent {
   miService = inject(MiService)
@@ -149,7 +162,10 @@ export class DeviceComponent {
   )
   // Destroy the disclosure (including its token and pending spec view)
   // whenever the list or a card refresh replaces the device.
-  detailsOpen = linkedSignal({ source: this.deviceComputed, computation: () => false })
+  panel = linkedSignal({
+    source: this.deviceComputed,
+    computation: (): 'details' | 'readings' | null => null,
+  })
 
   async refreshDevice() {
     const device = this.device()
