@@ -255,6 +255,17 @@ async fn only_unique_standard_writable_properties_with_usable_readings_get_contr
     for spec in [
         SPEC.replace("service:light:00007802", "service:lock:00007802"),
         SPEC.replace("service:light:00007802", "service:light:00007803"),
+        // Keep Right standard so a sibling collision cannot mask either check on Left.
+        SPEC.replacen(
+            "urn:miot-spec-v2:service:light:00007802:dummy-demo:1",
+            "urn:vendor-spec:service:light:00007802:dummy-demo:1",
+            1,
+        ),
+        SPEC.replacen(
+            "urn:miot-spec-v2:service:light:00007802:dummy-demo:1",
+            "urn:miot-spec-v2:service:light:00007802:dummy-demo:1:1",
+            1,
+        ),
         SPEC.replace("v2:property:on", "v2:property:unlock"),
         SPEC.replace("property:on:00000006", "property:on:00000005"),
         SPEC.replace("miot-spec-v2:property:on", "vendor-spec:property:on"),

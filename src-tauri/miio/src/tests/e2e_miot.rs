@@ -280,6 +280,7 @@ async fn malformed_specs_do_not_enter_cache() {
     for (path, value) in [
         ("/services", json!([])),
         ("/services/0/iid", json!(5)),
+        ("/services/1/iid", json!(0)),
         (
             "/services/0/properties/0/type",
             json!("urn:miot-spec-v2:property:broken"),

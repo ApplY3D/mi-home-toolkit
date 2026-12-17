@@ -343,13 +343,15 @@ async fn native_cache_round_trips_only_public_fields_and_recovers_from_partial_f
     let dir = std::env::temp_dir().join(format!("miot-{}", uuid::Uuid::new_v4()));
     let open = || Catalog::new(FileStore(Some(dir.clone())));
     let index = INDEX.replace("\"ts\":", "\"did\":\"private-id\",\"ts\":");
+    // A round trip through f64 loses 2^53 + 1 even when i64::MAX survives by saturation.
+    let range = [9_007_199_254_740_993, i64::MAX, 1];
     let spec = SPEC
         .replace("\"services\":", "\"token\":\"private-token\",\"services\":")
         .replace(
             "\"uint8\",\"access\":[\"read\",\"write\"]",
             "\"int64\",\"access\":[\"read\",\"write\"]",
         )
-        .replace("[1,100,1]", "[1,9223372036854775807,1]");
+        .replace("[1,100,1]", &json!(range).to_string());
     let transport = ScriptedTransport::new(vec![
         response(200, &index).set_cookie("serviceToken=secret"),
         response(200, &spec),
@@ -369,8 +371,8 @@ async fn native_cache_round_trips_only_public_fields_and_recovers_from_partial_f
         .unwrap()
         .unwrap();
     assert_eq!(
-        reloaded.services[0].properties[1].range.as_ref().unwrap()[1],
-        i64::MAX.into()
+        reloaded.services[0].properties[1].range,
+        Some(range.map(Into::into))
     );
     assert_eq!(transport.count(), 2);
     for item in fs::read_dir(&dir).unwrap() {
