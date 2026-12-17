@@ -121,7 +121,7 @@ async fn manual_refresh_checks_both_public_documents_and_only_transient_errors_a
         response(200, &SPEC.replace(URN, OLD)),
         response(503, "offline"),
     ]);
-    let catalog = store.open(0);
+    let mut catalog = store.open(0);
     catalog
         .lookup(&transport, MODEL, Some(URN))
         .await
@@ -138,6 +138,16 @@ async fn manual_refresh_checks_both_public_documents_and_only_transient_errors_a
         fallback.services[0].properties[0].access,
         ["read", "notify"]
     );
+    assert!(
+        catalog
+            .lookup(&transport, MODEL, Some(URN))
+            .await
+            .unwrap()
+            .unwrap()
+            .stale
+    );
+    assert_eq!(transport.count(), 4);
+    catalog.clock = Some(START + 60);
     let updated = catalog
         .lookup(&transport, MODEL, Some(URN))
         .await
@@ -162,7 +172,7 @@ async fn offline_registry_only_permits_exact_cached_inspection_and_recovers_on_r
     let store = FakeStore::default();
     let transport = ScriptedTransport::new(vec![response(200, INDEX), response(200, SPEC)]);
     store.open(0).lookup(&transport, MODEL, None).await.unwrap();
-    let catalog = store.open(7 * DAY);
+    let mut catalog = store.open(7 * DAY);
     transport.append_failure(TransportError::Timeout);
     let fallback = catalog
         .lookup(&transport, MODEL, None)
@@ -170,8 +180,10 @@ async fn offline_registry_only_permits_exact_cached_inspection_and_recovers_on_r
         .unwrap()
         .unwrap();
     assert!(fallback.stale);
+    catalog.clock = Some(START + 7 * DAY + 60);
     transport.append_failure(TransportError::Connection);
     assert!(catalog.lookup(&transport, MODEL, Some(OLD)).await.is_err());
+    catalog.clock = Some(START + 7 * DAY + 120);
     transport.append_response(response(200, INDEX));
     assert!(
         !catalog
@@ -481,11 +493,16 @@ async fn inconclusive_refresh(index: bool) {
                 Ok(reply) => transport.append_response(reply),
                 Err(error) => transport.append_failure(error),
             }
-            for (i, instance) in [&catalog, &catalog, &store.open(age + 1)]
-                .into_iter()
-                .enumerate()
+            for (i, instance) in [
+                &catalog,
+                &catalog,
+                &store.open(age + 1),
+                &store.open(age + 2),
+            ]
+            .into_iter()
+            .enumerate()
             {
-                if i > 0 {
+                if i > 1 {
                     transport.append_failure(TransportError::Connection);
                 }
                 let cached = instance
@@ -716,4 +733,214 @@ async fn wrong_identity_even_on_an_incomplete_spec_forbids_fallback_after_restar
         .await
         .is_err());
     assert_eq!(transport.finish().len(), 5);
+}
+
+#[tokio::test]
+async fn one_backoff_across_models_even_for_a_manual_waiter_on_an_early_miss() {
+    let store = FakeStore::default();
+    let mut catalog = store.open(0);
+    let mut index: Value = serde_json::from_str(INDEX).unwrap();
+    let other = "dummy.light.other";
+    index["instances"][1]["model"] = json!(other);
+    let index = index.to_string();
+    let transport = ScriptedTransport::new(vec![
+        response(200, &index),
+        response(200, SPEC),
+        response(200, &SPEC.replace(URN, OLD)),
+    ]);
+    for model in [MODEL, other] {
+        catalog.lookup(&transport, model, None).await.unwrap();
+    }
+    catalog.clock = Some(START + 3600);
+    struct Slow(ScriptedTransport);
+    impl crate::HttpTransport for Slow {
+        type Jar = reqwest::cookie::Jar;
+        async fn execute(
+            &self,
+            req: crate::HttpRequest,
+        ) -> Result<crate::HttpResponse, TransportError> {
+            tokio::task::yield_now().await;
+            self.0.execute(req).await
+        }
+    }
+    let slow = Slow(transport.clone());
+    transport.append_response(response(
+        200,
+        r#"{"instances":[{"model":"dummy.light.demo","version":"broken"}]}"#,
+    ));
+    let (miss, manual) = tokio::join!(
+        biased;
+        catalog.lookup(&slow, "dummy.unknown", None),
+        catalog.inspect(&slow, MODEL, None, true)
+    );
+    assert!(miss.is_err());
+    assert!(manual.unwrap().unwrap().stale);
+    for age in 0..60 {
+        catalog.clock = Some(START + 3600 + age);
+        for model in [MODEL, other] {
+            assert!(
+                catalog
+                    .lookup(&transport, model, None)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .stale
+            );
+        }
+    }
+    assert_eq!(transport.count(), 4);
+    transport.append_failure(TransportError::Connection);
+    assert!(
+        store
+            .open(3601)
+            .lookup(&transport, other, None)
+            .await
+            .unwrap()
+            .unwrap()
+            .stale
+    );
+    assert_eq!(transport.count(), 5);
+    transport.append_response(response(200, &index));
+    transport.append_response(response(200, SPEC));
+    assert!(
+        !catalog
+            .inspect(&transport, MODEL, None, true)
+            .await
+            .unwrap()
+            .unwrap()
+            .stale
+    );
+    assert!(
+        !catalog
+            .lookup(&transport, other, None)
+            .await
+            .unwrap()
+            .unwrap()
+            .stale
+    );
+    assert_eq!(transport.finish().len(), 7);
+}
+
+#[tokio::test]
+async fn cold_registry_and_expired_records_retry_once_per_minute() {
+    let store = FakeStore::default();
+    let mut catalog = store.open(0);
+    let transport = ScriptedTransport::default();
+    transport.append_failure(TransportError::Connection);
+    for _ in 0..5 {
+        assert!(catalog.lookup(&transport, MODEL, None).await.is_err());
+    }
+    assert_eq!(transport.count(), 1);
+    catalog.clock = Some(START + 60);
+    transport.append_response(response(200, INDEX));
+    transport.append_response(response(200, SPEC));
+    catalog.lookup(&transport, MODEL, None).await.unwrap();
+    for (age, count) in [(7 * DAY, 4), (30 * DAY, 7)] {
+        if age == 30 * DAY {
+            transport.append_response(response(200, INDEX));
+        }
+        transport.append_failure(TransportError::Timeout);
+        for offset in [0, 1, 59] {
+            catalog.clock = Some(START + 60 + age + offset);
+            assert!(
+                catalog
+                    .lookup(&transport, MODEL, None)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .stale
+            );
+            assert_eq!(transport.count(), count);
+        }
+        catalog.clock = Some(START + 120 + age);
+        transport.append_response(response(200, if age == 7 * DAY { INDEX } else { SPEC }));
+        assert!(
+            !catalog
+                .lookup(&transport, MODEL, None)
+                .await
+                .unwrap()
+                .unwrap()
+                .stale
+        );
+    }
+    assert_eq!(transport.finish().len(), 8);
+}
+
+#[tokio::test]
+async fn failed_manual_registry_refresh_retries_before_the_miss_budget() {
+    let mut index: Value = serde_json::from_str(INDEX).unwrap();
+    index["instances"].as_array_mut().unwrap().extend([
+        json!({"model":"bad.row","type":URN,"version":"broken"}),
+        json!({"model":"bad.conflict","type":URN,"version":10}),
+        json!({"model":"bad.conflict","type":URN.replace("dummy-demo","other"),"version":10}),
+    ]);
+    let missing = URN.replace("dummy-demo", "missing");
+    for restart in [false, true] {
+        for (model, pin) in [
+            ("dummy.unknown", None),
+            (MODEL, Some(missing.as_str())),
+            ("bad.row", None),
+            ("bad.conflict", None),
+            (MODEL, None),
+        ] {
+            let store = FakeStore::default();
+            let mut catalog = store.open(0);
+            let transport = ScriptedTransport::new(vec![
+                response(200, &index.to_string()),
+                response(200, SPEC),
+                response(503, "offline"),
+                response(200, INDEX),
+            ]);
+            catalog.lookup(&transport, MODEL, None).await.unwrap();
+            catalog.clock = Some(START + 10);
+            assert!(
+                catalog
+                    .inspect(&transport, MODEL, None, true)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .stale
+            );
+            catalog.clock = Some(START + 69);
+            assert!(catalog
+                .lookup(&transport, "dummy.unknown", None)
+                .await
+                .is_err());
+            assert!(
+                catalog
+                    .lookup(&transport, MODEL, None)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .stale
+            );
+            assert_eq!(transport.count(), 3);
+            if restart {
+                catalog = store.open(70);
+            }
+            catalog.clock = Some(START + 70);
+            let recovered = catalog.lookup(&transport, model, pin).await;
+            assert_eq!(transport.count(), 4, "model={model}, restart={restart}");
+            assert_eq!(
+                recovered.unwrap().is_some(),
+                model == MODEL && pin.is_none()
+            );
+            for current in [&catalog, &store.open(71)] {
+                assert!(current
+                    .lookup(&transport, "dummy.other", None)
+                    .await
+                    .unwrap()
+                    .is_none());
+                assert!(
+                    !current
+                        .lookup(&transport, MODEL, None)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .stale
+                );
+            }
+            assert_eq!(transport.finish().len(), 4);
+        }
+    }
 }

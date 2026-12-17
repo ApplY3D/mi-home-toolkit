@@ -1,6 +1,6 @@
 use crate::accounts::{Backend, Prepared, Storage, Write};
 use miio::accounts::{Account, AccountStore, Index, Status};
-use miio::miot::{Catalog, FileStore, Specification};
+use miio::miot::{Catalog, FileStore, ReadTarget, Readings, Specification};
 use miio::{
     Answer, Challenge, Device, HttpTransport, LoginIssue, MiCloudProtocol, QrProgress,
     RenewalError, ReqwestTransport, SessionExpired,
@@ -241,6 +241,7 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
         state.attempt = None;
         if let Some(session) = state.session.take() {
             session.client.cancel_renewal();
+            session.client.clear_inventory();
             state.publish(session.client, session.info.country, session.info.warning);
         }
         state.frontend
@@ -610,6 +611,7 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
             {
                 state.attempt = None;
             }
+            snapshot.client.clear_inventory();
             let warning = snapshot.info.account.is_some() && prepared.is_none();
             self.publish(
                 &mut state,
@@ -744,6 +746,30 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
             .await;
         self.inner.lock().unwrap().session(id)?;
         spec.map_err(|_| CommandError::RequestFailed)
+    }
+
+    pub async fn get_readings(
+        &self,
+        id: u64,
+        target: &ReadTarget,
+        refresh_spec: bool,
+    ) -> Result<Readings> {
+        self.request(
+            id,
+            async |s| {
+                s.client
+                    .read_properties(&self.catalog, &s.info.country, target, refresh_spec, || {
+                        self.inner
+                            .lock()
+                            .unwrap()
+                            .session(id)
+                            .is_ok_and(|live| Arc::ptr_eq(&live.client, &s.client))
+                    })
+                    .await
+            },
+            |_| Ok(Readings::Renewed),
+        )
+        .await
     }
 
     pub async fn get_devices(&self, id: u64) -> Result<Vec<Device>> {

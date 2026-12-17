@@ -46,17 +46,23 @@ impl Index {
         {
             return Err(Failure::Transient);
         }
+        // A malformed document cannot establish that releases disappeared.
+        // An explicit withdrawal, unlike an unparseable row, is authoritative.
+        let mut withdrawn = false;
         self.instances.retain_mut(|row| match row {
             Row::Unidentified(_) => false,
             Row::Malformed { model } => valid_model(model),
             Row::Release(item) => {
-                if item.status != "released" || !valid_model(&item.model) {
+                if !valid_model(&item.model) {
                     return false;
                 }
                 if !device_urn(&item.urn).is_ok_and(|(_, version)| version == item.version) {
                     *row = Row::Malformed {
                         model: std::mem::take(&mut item.model),
                     };
+                } else if item.status != "released" {
+                    withdrawn = true;
+                    return false;
                 }
                 true
             }
@@ -66,7 +72,11 @@ impl Index {
             .iter()
             .any(|row| matches!(row, Row::Release(_)))
         {
-            return Err(Failure::Invalid);
+            return Err(if withdrawn {
+                Failure::Invalid
+            } else {
+                Failure::Transient
+            });
         }
         Ok(self)
     }

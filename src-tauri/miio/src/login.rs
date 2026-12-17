@@ -155,6 +155,7 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
         let login = Login::new(self, Identity::Named(username), handler)?;
         self.session = Some(login.authenticate(password).await?);
         self.renewal = Default::default();
+        self.inventory = Default::default();
         Ok(())
     }
 }

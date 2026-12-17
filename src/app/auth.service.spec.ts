@@ -6,6 +6,7 @@ import { clearMocks, mockIPC } from '@tauri-apps/api/mocks'
 import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from 'vitest'
 import { loggedInGuardWithRedirect } from './app.routes'
 import { AuthService, Prompt } from './auth.service'
+import { DeviceReadingsComponent } from './card/device-readings.component'
 import type { QrProgress } from './platform/types'
 import { MiService } from './mi.service'
 import { DevicesPageComponent } from './pages/devices-page.component'
@@ -36,7 +37,7 @@ describe('desktop sign-in and devices', () => {
   const dispatch: Parameters<typeof mockIPC>[0] = async (command, args) => {
     const session = auth.session()
     const value = await ipc(command, args)
-    if (['get_devices', 'get_device', 'call_device'].includes(command)) {
+    if (['get_devices', 'get_device', 'get_readings', 'call_device'].includes(command)) {
       return { session, result: { Ok: value } }
     }
     return value
@@ -443,6 +444,196 @@ describe('desktop sign-in and devices', () => {
     expect(button(page, 'Reveal token').getAttribute('aria-expanded')).toBe('false')
     expect(ipc.mock.calls.map(([cmd]) => cmd)).toEqual(['login', 'get_devices', 'call_device'])
   })
+
+  const readings = {
+    kind: 'Available', truncated: false,
+    services: [{
+      siid: 2, label: 'Left light', properties: [
+        { piid: 1, label: 'Power', state: { kind: 'Value', value: false } },
+        { piid: 2, label: 'Mode', state: { kind: 'Value', value: 0, choice: 'Day' } },
+        { piid: 3, label: 'Brightness', unit: 'percentage', state: { kind: 'Value', value: 0 } },
+        { piid: 4, label: 'Counter', state: { kind: 'Value', value: '9223372036854775807' } },
+      ],
+    }, {
+      siid: 5, label: 'Right light', properties: [
+        { piid: 1, label: 'Power', state: { kind: 'Unavailable' } },
+        { piid: 3, label: 'Mode', state: { kind: 'Unsupported' } },
+      ],
+    }],
+  }
+
+  it('opens one cloud snapshot directly and clears it during explicit refresh', async () => {
+    const { page, fixture } = await renderLamp()
+    const open = button(page, 'Readings')
+    expect(open.getAttribute('aria-expanded')).toBe('false')
+    expect(ipc).toHaveBeenCalledTimes(2)
+    const next = pending<unknown>()
+    ipc.mockReturnValueOnce(readings).mockReturnValueOnce(next.promise)
+    open.click()
+    await expect.poll(() => page.textContent).toContain('Cloud snapshot')
+    const target = { did: lamp.did, model: lamp.model, specType: lamp.spec_type }
+    expect(ipc).toHaveBeenLastCalledWith('get_readings', { sessionId: 1, target, refreshSpec: false })
+    expect(open.getAttribute('aria-expanded')).toBe('true')
+    expect(Array.from(page.querySelectorAll('dd'), el => el.textContent?.trim())).toEqual([
+      'Off', 'Day (0)', '0%', '9223372036854775807', 'Unavailable', 'Unsupported',
+    ])
+    for (const hidden of [lamp.did, lamp.model, lamp.localip, lamp.mac, lamp.token, lamp.spec_type]) {
+      expect(page.textContent).not.toContain(hidden)
+    }
+    expect(page.textContent).toContain('Right light')
+    expect(ipc).toHaveBeenCalledTimes(3)
+    button(page, 'Refresh readings').click()
+    await expect.poll(() => page.textContent).toContain('Loading readings')
+    expect(page.querySelector('dd')).toBeNull()
+    expect(ipc).toHaveBeenLastCalledWith('get_readings', { sessionId: 1, target, refreshSpec: false })
+    next.reject({ kind: 'RequestFailed', message: 'private' })
+    await expect.poll(() => page.textContent).toContain('Readings unavailable')
+    expect(page.textContent).not.toContain('private')
+    open.click()
+    await fixture.whenStable()
+    expect(page.querySelector('app-device-readings')).toBeNull()
+    expect(ipc).toHaveBeenCalledTimes(4)
+  })
+
+  it('keeps Refresh readings focused during loading, success and failure without stealing focus', async () => {
+    const { page } = await renderLamp()
+    ipc.mockReturnValueOnce(readings)
+    button(page, 'Readings').click()
+    await expect.poll(() => page.textContent).toContain('Cloud snapshot')
+    const refresh = button(page, 'Refresh readings')
+    refresh.focus()
+    for (const [i, outcome] of ['success', 'failure', 'moved'].entries()) {
+      const next = pending<unknown>()
+      ipc.mockReturnValueOnce(next.promise)
+      refresh.click()
+      expect(document.activeElement === refresh).toBe(true)
+      await expect.poll(() => page.textContent).toContain('Loading readings')
+      expect(document.activeElement?.tagName).toBe('BUTTON')
+      expect(document.activeElement === refresh).toBe(true)
+      expect(refresh.getAttribute('aria-disabled')).toBe('true')
+      expect(refresh.getAttribute('aria-busy')).toBe('true')
+      refresh.click()
+      expect(ipc).toHaveBeenCalledTimes(4 + i)
+      const focus = outcome === 'moved' ? button(page, 'Details') : refresh
+      if (outcome === 'moved') focus.focus()
+      if (outcome === 'failure') next.reject({ kind: 'RequestFailed' })
+      else next.resolve(readings)
+      await expect.poll(() => page.textContent).toContain(
+        outcome === 'failure' ? 'Readings unavailable' : 'Cloud snapshot'
+      )
+      expect(refresh.getAttribute('aria-disabled')).toBe('false')
+      expect(refresh.getAttribute('aria-busy')).toBe('false')
+      expect(document.activeElement === focus).toBe(true)
+    }
+  })
+
+  it('only forces discovery for missing specifications and distinguishes a busy reader', async () => {
+    const { page } = await renderLamp()
+    ipc.mockReturnValueOnce({ kind: 'Unsupported' })
+      .mockReturnValueOnce({ kind: 'NoSpec' })
+      .mockReturnValueOnce({ kind: 'Busy' })
+      .mockReturnValueOnce(readings)
+    button(page, 'Readings').click()
+    await expect.poll(() => page.textContent).toContain('No supported readable')
+    for (const [refreshSpec, message] of [
+      [false, 'No matching specification'],
+      [true, 'Other devices are loading'],
+      [false, 'Cloud snapshot'],
+    ] as const) {
+      button(page, 'Refresh readings').click()
+      await expect.poll(() => page.textContent).toContain(message)
+      expect(ipc).toHaveBeenLastCalledWith('get_readings', expect.objectContaining({ refreshSpec }))
+    }
+  })
+
+  it('consumes a specification retry once even when the input is later reconnected', async () => {
+    ipc.mockReturnValueOnce(first).mockReturnValueOnce({ kind: 'SpecUnavailable' })
+      .mockReturnValueOnce(readings).mockReturnValueOnce(readings)
+    await auth.login(credentials)
+    const fixture = TestBed.createComponent(DeviceReadingsComponent)
+    const page: HTMLElement = fixture.nativeElement
+    fixture.componentRef.setInput('device', lamp)
+    await fixture.whenStable()
+    button(page, 'Refresh readings').click()
+    await fixture.whenStable()
+    expect(ipc).toHaveBeenLastCalledWith('get_readings', expect.objectContaining({ refreshSpec: true }))
+    fixture.componentRef.setInput('device', { ...lamp, isOnline: false })
+    await fixture.whenStable()
+    fixture.componentRef.setInput('device', lamp)
+    await fixture.whenStable()
+    expect(ipc).toHaveBeenLastCalledWith('get_readings', expect.objectContaining({ refreshSpec: false }))
+    expect(ipc).toHaveBeenCalledTimes(4)
+  })
+
+  it('formats common units and preserves empty strings in labeled choices', async () => {
+    const { page } = await renderLamp()
+    ipc.mockReturnValueOnce({
+      ...readings,
+      services: [{ siid: 1, label: 'Conditions', properties: [
+        { piid: 1, label: 'Temperature', unit: 'celsius', state: { kind: 'Value', value: -1.5 } },
+        { piid: 2, label: 'Mode', unit: 'none', state: { kind: 'Value', value: '', choice: 'Idle' } },
+        { piid: 3, label: 'Speed', unit: 'custom', state: { kind: 'Value', value: 2, choice: '' } },
+      ] }],
+    })
+    button(page, 'Readings').click()
+    await expect.poll(() => page.textContent).toContain('Conditions')
+    expect(Array.from(page.querySelectorAll('dd'), el => el.textContent?.trim())).toEqual([
+      '-1.5 °C', 'Idle (“”)', '2 custom',
+    ])
+  })
+
+  it('does not read an offline device or display an unknown value as Off', async () => {
+    const { page } = await renderLamp({ ...lamp, isOnline: false })
+    button(page, 'Readings').click()
+    await expect.poll(() => page.textContent).toContain('Device offline')
+    expect(ipc).toHaveBeenCalledTimes(2)
+    expect(page.querySelector('dd')).toBeNull()
+  })
+
+  it('explicitly retries stale metadata and keeps unsupported and renewed distinct', async () => {
+    const { page } = await renderLamp()
+    ipc.mockReturnValueOnce({ kind: 'Stale' })
+      .mockReturnValueOnce({ kind: 'Unsupported' })
+      .mockReturnValueOnce({ kind: 'Renewed' })
+      .mockReturnValueOnce(readings)
+    button(page, 'Readings').click()
+    await expect.poll(() => page.textContent).toContain('outdated')
+    button(page, 'Refresh readings').click()
+    await expect.poll(() => page.textContent).toContain('No supported readable')
+    expect(ipc).toHaveBeenLastCalledWith('get_readings', expect.objectContaining({ refreshSpec: true }))
+    button(page, 'Refresh readings').click()
+    await expect.poll(() => page.textContent).toContain('Session renewed')
+    expect(ipc).toHaveBeenLastCalledWith('get_readings', expect.objectContaining({ refreshSpec: false }))
+    expect(ipc).toHaveBeenCalledTimes(5)
+    button(page, 'Refresh readings').click()
+    await expect.poll(() => page.textContent).toContain('Right light')
+    expect(ipc).toHaveBeenLastCalledWith('get_readings', expect.objectContaining({ refreshSpec: false }))
+  })
+
+  for (const change of ['details', 'card refresh', 'region', 'account', 'logout']) {
+    it(`discards pending readings after ${change}`, async () => {
+      const { page, fixture } = await renderLamp()
+      const late = pending<unknown>()
+      ipc.mockReturnValueOnce(late.promise)
+      button(page, 'Readings').click()
+      await expect.poll(() => page.textContent).toContain('Loading readings')
+      if (change === 'details') button(page, 'Details').click()
+      else if (change === 'card refresh') {
+        ipc.mockReturnValueOnce([{ ...lamp, spec_type: 'replacement' }])
+        page.querySelector<HTMLButtonElement>('button[aria-label="Refresh device"]')!.click()
+      } else if (change === 'logout') await auth.logout()
+      else {
+        ipc.mockReturnValueOnce(second).mockReturnValueOnce([lamp])
+        if (change === 'region') await auth.setCountry(first.id, 'us')
+        else await auth.login(credentials)
+      }
+      await expect.poll(() => page.querySelector('app-device-readings')).toBeNull()
+      late.resolve(readings)
+      await fixture.whenStable()
+      expect(page.textContent).not.toContain('Left light')
+      expect(page.textContent).not.toContain('9223372036854775807')
+    })
+  }
 
   it('inspects published service metadata only on request, even for an offline device', async () => {
     const { fixture, page } = await renderLamp({ ...lamp, isOnline: false })

@@ -16,6 +16,7 @@ use crate::{
 };
 use serde_json::{json, Value};
 mod cache;
+mod readings;
 
 const MODEL: &str = "dummy.light.demo";
 const URN: &str = "urn:miot-spec-v2:device:light:0000A001:dummy-demo:10:0000C802";
@@ -207,7 +208,8 @@ async fn reject_conflicting_releases_unsafe_urns_and_mismatched_versions() {
 
 #[tokio::test]
 async fn malformed_redirected_and_oversized_responses_are_retryable_and_redacted() {
-    let catalog = Catalog::default();
+    let mut catalog = Catalog::default();
+    catalog.clock = Some(1_800_000_000);
     let transport = ScriptedTransport::default();
     transport.append_failure(TransportError::Timeout);
     transport.append_response(response(302, "").with("Location", "https://invalid.example/secret"));
@@ -227,6 +229,7 @@ async fn malformed_redirected_and_oversized_responses_are_retryable_and_redacted
     for _ in 0..7 {
         let err = catalog.lookup(&transport, MODEL, None).await.unwrap_err();
         assert_eq!(format!("{err:?}"), "Unavailable");
+        catalog.clock = catalog.clock.map(|now| now + 60);
     }
     assert!(catalog
         .lookup(&transport, MODEL, None)
@@ -271,7 +274,8 @@ async fn missing_or_unfamiliar_metadata_does_not_grant_write_access() {
 
 #[tokio::test]
 async fn malformed_specs_do_not_enter_cache() {
-    let catalog = Catalog::default();
+    let mut catalog = Catalog::default();
+    catalog.clock = Some(1_800_000_000);
     let transport = ScriptedTransport::new(vec![response(200, INDEX)]);
     for (path, value) in [
         ("/services", json!([])),
@@ -302,6 +306,7 @@ async fn malformed_specs_do_not_enter_cache() {
             catalog.lookup(&transport, MODEL, None).await.is_err(),
             "{path}"
         );
+        catalog.clock = catalog.clock.map(|now| now + 60);
     }
     transport.append_response(response(200, SPEC));
     assert!(catalog
@@ -465,7 +470,8 @@ async fn published_int64_flags_and_values_survive_json_ipc() {
 
 #[tokio::test]
 async fn component_labels_still_require_valid_segments_and_the_right_kind() {
-    let catalog = Catalog::default();
+    let mut catalog = Catalog::default();
+    catalog.clock = Some(1_800_000_000);
     let transport = ScriptedTransport::new(vec![response(200, INDEX)]);
     for bad in [
         "urn:miot-spec-v2:property:pm2..5:00000034",
@@ -490,5 +496,6 @@ async fn component_labels_still_require_valid_segments_and_the_right_kind() {
             catalog.lookup(&transport, MODEL, None).await.is_err(),
             "{bad}"
         );
+        catalog.clock = catalog.clock.map(|now| now + 60);
     }
 }

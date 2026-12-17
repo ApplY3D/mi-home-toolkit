@@ -102,6 +102,7 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
             transport,
             session: Some(saved.session),
             renewal: Default::default(),
+            inventory: Default::default(),
             country: saved.country,
             client_id: saved.client_id,
             user_agent: saved.user_agent,

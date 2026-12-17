@@ -1,0 +1,516 @@
+//! One explicitly requested snapshot. Keep inventory authority on the signed
+//! client, separate from both the public catalog and the caller's view.
+use super::{spec, Catalog, Property, Selection, Store, Unavailable, INDEX_TTL, SPEC_TTL};
+use crate::{Device, HttpTransport, MiCloudProtocol, SessionExpired};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::{Arc, Mutex},
+};
+use tokio::sync::Semaphore;
+
+// Local budgets, not claims about a server limit. Send at most five
+// sequential batches per card, never queue an unbounded set of refreshes.
+const BATCH: usize = 14;
+const MAX_PROPERTIES: usize = 5 * BATCH;
+const RESPONSE_LIMIT: usize = 256 * 1024;
+
+#[derive(Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReadTarget {
+    pub did: String,
+    pub model: String,
+    pub spec_type: Option<String>,
+}
+
+struct Member {
+    model: String,
+    spec_type: Option<String>,
+    online: bool,
+}
+
+// Track the order requests started, independently of the order replies arrive.
+// A targeted absence only needs remembering while an older request could
+// still reintroduce that DID. This includes DIDs we have never seen before.
+const MAX_ABSENCES: usize = 4096;
+
+#[derive(Default)]
+struct List {
+    issued: u64,
+    latest: u64,
+    country: String,
+    pending: BTreeSet<u64>,
+    absent: HashMap<String, u64>,
+    members: HashMap<String, (u64, Member)>,
+}
+
+pub(crate) struct Inventory {
+    list: Mutex<List>,
+    permits: Semaphore,
+}
+
+impl Default for Inventory {
+    fn default() -> Self {
+        Self {
+            list: Mutex::default(),
+            permits: Semaphore::new(4),
+        }
+    }
+}
+
+pub(crate) struct PendingInventory<'a> {
+    list: &'a Mutex<List>,
+    order: u64,
+}
+
+impl Drop for PendingInventory<'_> {
+    fn drop(&mut self) {
+        // Also retire failed or cancelled requests.
+        let mut list = self.list.lock().unwrap();
+        list.pending.remove(&self.order);
+        let oldest = list.pending.first().copied().unwrap_or(u64::MAX);
+        list.absent.retain(|_, stamp| *stamp > oldest);
+    }
+}
+
+fn valid_did(did: &str) -> bool {
+    !did.is_empty() && did.len() <= 128 && did.bytes().all(|b| b.is_ascii_graphic())
+}
+
+impl PendingInventory<'_> {
+    pub(crate) fn apply(self, country: &str, ids: Option<&[&str]>, devices: &[Device]) {
+        let order = self.order;
+        let mut list = self.list.lock().unwrap();
+        if !list.pending.contains(&order) {
+            return;
+        }
+        if list.country != country {
+            if order < list.latest {
+                return;
+            }
+            // A region change supersedes requests from before the last
+            // accepted region, even if its inventory was empty.
+            let latest = list.latest;
+            list.pending.retain(|n| *n > latest);
+            list.members.clear();
+            list.absent.clear();
+            country.clone_into(&mut list.country);
+        }
+        list.latest = list.latest.max(order);
+        let mut updates = HashMap::new();
+        for d in devices {
+            if valid_did(&d.did) && ids.is_none_or(|ids| ids.contains(&d.did.as_str())) {
+                // A duplicate is as untrustworthy as a missing device.
+                updates
+                    .entry(d.did.as_str())
+                    .and_modify(|v| *v = None)
+                    .or_insert(Some(d));
+            }
+        }
+        if let Some(ids) = ids {
+            for &did in ids {
+                if valid_did(did) {
+                    updates.entry(did).or_default();
+                }
+            }
+        } else {
+            list.pending.retain(|n| *n >= order);
+            list.members.retain(|_, (stamp, _)| *stamp > order);
+        }
+        for (did, device) in updates {
+            if list
+                .members
+                .get(did)
+                .is_some_and(|(stamp, _)| *stamp > order)
+                || list.absent.get(did).is_some_and(|stamp| *stamp > order)
+            {
+                continue;
+            }
+            if let Some(d) = device {
+                list.absent.remove(did);
+                let member = Member {
+                    model: d.model.clone(),
+                    spec_type: d.spec_type.clone(),
+                    online: d.is_online,
+                };
+                list.members.insert(did.to_owned(), (order, member));
+            } else {
+                list.members.remove(did);
+                if list.pending.first().is_some_and(|n| *n < order) {
+                    if list.absent.len() == MAX_ABSENCES {
+                        // Fail closed if a very slow request outlives too many
+                        // removals. Newer requests can still refresh normally.
+                        list.pending.retain(|n| *n >= order);
+                    } else {
+                        list.absent.insert(did.to_owned(), order);
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Inventory {
+    pub(crate) fn begin(&self) -> PendingInventory<'_> {
+        let mut list = self.list.lock().unwrap();
+        list.issued += 1;
+        let order = list.issued;
+        list.pending.insert(order);
+        PendingInventory {
+            list: &self.list,
+            order,
+        }
+    }
+
+    fn member(&self, country: &str, target: &ReadTarget) -> Option<(u64, bool)> {
+        let list = self.list.lock().unwrap();
+        let (order, row) = list.members.get(&target.did)?;
+        (list.country == country && row.model == target.model && row.spec_type == target.spec_type)
+            .then_some((*order, row.online))
+    }
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind")]
+pub enum Readings {
+    Busy,
+    NoSpec,
+    Unsupported,
+    Offline,
+    Stale,
+    SpecUnavailable,
+    Renewed,
+    Available {
+        services: Vec<ReadingService>,
+        truncated: bool,
+    },
+}
+
+#[derive(Serialize)]
+pub struct ReadingService {
+    pub siid: u32,
+    pub label: String,
+    pub properties: Vec<Reading>,
+}
+
+#[derive(Serialize)]
+pub struct Reading {
+    pub piid: u32,
+    pub label: String,
+    pub format: String,
+    pub unit: Option<String>,
+    pub state: ReadingState,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind")]
+pub enum ReadingState {
+    Unavailable,
+    Unsupported,
+    Offline,
+    Value {
+        #[serde(serialize_with = "spec::serialize_choice")]
+        value: Value,
+        choice: Option<String>,
+    },
+}
+
+impl Selection {
+    fn eligible<S: Store>(&self, catalog: &Catalog<S>, target: &ReadTarget) -> bool {
+        let now = catalog.now();
+        let selected = &self.record;
+        !self.stale
+            && !selected.retry
+            && selected.fresh(now, SPEC_TTL)
+            && self
+                .entry
+                .record
+                .ready()
+                .is_some_and(|p| Arc::ptr_eq(&p, selected))
+            && catalog.index.ready().is_some_and(|index| {
+                !index.retry
+                    && index.fresh(now, INDEX_TTL)
+                    && index
+                        .data
+                        .resolve(&target.model, target.spec_type.as_deref())
+                        .ok()
+                        .flatten()
+                        == Some(&selected.data.release)
+            })
+    }
+}
+
+impl<T: HttpTransport> MiCloudProtocol<T> {
+    /// Invalidate pending inventory responses when reusing this client for a
+    /// different frontend or region.
+    pub fn clear_inventory(&self) {
+        let mut list = self.inventory.list.lock().unwrap();
+        list.pending.clear();
+        list.absent.clear();
+        list.members.clear();
+    }
+
+    /// The owner checks session identity across await points. The signed
+    /// inventory must confirm the target. Only the catalog supplies IIDs.
+    pub async fn read_properties(
+        &self,
+        catalog: &Catalog<impl Store>,
+        country: &str,
+        target: &ReadTarget,
+        refresh_spec: bool,
+        current: impl Fn() -> bool,
+    ) -> anyhow::Result<Readings> {
+        let (order, online) = self
+            .inventory
+            .member(country, target)
+            .ok_or_else(|| anyhow::anyhow!("Device unavailable"))?;
+        if !online {
+            return Ok(Readings::Offline);
+        }
+        let Ok(_permit) = self.inventory.permits.try_acquire() else {
+            return Ok(Readings::Busy);
+        };
+        let device_current =
+            || current() && self.inventory.member(country, target) == Some((order, online));
+        let selection = catalog
+            .select(
+                &self.transport,
+                &target.model,
+                target.spec_type.as_deref(),
+                refresh_spec,
+            )
+            .await;
+        if !device_current() {
+            return Ok(Readings::Stale);
+        }
+        let selection = match selection {
+            Ok(Some(selection)) => selection,
+            Ok(None) => return Ok(Readings::NoSpec),
+            Err(_) => return Ok(Readings::SpecUnavailable),
+        };
+        if !selection.eligible(catalog, target) {
+            return Ok(Readings::Stale);
+        }
+
+        let mut plan = Vec::new();
+        for service in &selection.record.data.spec.services {
+            if service
+                .urn
+                .split(':')
+                .nth(3)
+                .is_some_and(|s| s.eq_ignore_ascii_case("device-information"))
+            {
+                continue;
+            }
+            for property in &service.properties {
+                if readable(property) {
+                    plan.push((service, property));
+                }
+            }
+        }
+        if plan.is_empty() {
+            return Ok(Readings::Unsupported);
+        }
+        let truncated = plan.len() > MAX_PROPERTIES;
+        plan.truncate(MAX_PROPERTIES);
+        let valid = || device_current() && selection.eligible(catalog, target);
+        let mut services: Vec<ReadingService> = Vec::new();
+        for (i, batch) in plan.chunks(BATCH).enumerate() {
+            if !valid() {
+                return Ok(Readings::Stale);
+            }
+            let params: Vec<_> = batch
+                .iter()
+                .map(|(s, p)| json!({"did": target.did, "siid": s.iid, "piid": p.iid}))
+                .collect();
+            let result = self.read_batch(country, params).await;
+            if !valid() {
+                return Ok(Readings::Stale);
+            }
+            let rows = match result {
+                Err(e) if e.is::<SessionExpired>() => return Err(e),
+                Err(_) if services.is_empty() => anyhow::bail!("Property read unavailable"),
+                Err(_) => {
+                    // Keep the completed batches, but don't repeat a failed
+                    // round trip for each remaining group of properties.
+                    append_batch(&mut services, &target.did, &plan[i * BATCH..], Vec::new());
+                    break;
+                }
+                Ok(rows) => rows,
+            };
+            append_batch(&mut services, &target.did, batch, rows);
+        }
+        Ok(Readings::Available {
+            services,
+            truncated,
+        })
+    }
+
+    // xiaomiio form POST, signed over the path without /app. This is the
+    // HMAC variant, not the separate OAuth /app/v2 API or LAN get_properties.
+    async fn read_batch(&self, country: &str, params: Vec<Value>) -> anyhow::Result<Vec<Value>> {
+        let mut req = self.signed_post(
+            "/miotspec/prop/get",
+            json!({"datasource":1, "params":params}),
+            Some(country),
+        )?;
+        req.response_limit = Some(RESPONSE_LIMIT);
+        let response = self.send(req, "Property read").await?;
+        if response.body.len() > RESPONSE_LIMIT {
+            return Err(Unavailable.into());
+        }
+        let mut envelope = Self::response(response, "Property read")?;
+        if envelope["code"].as_i64() != Some(0) || !envelope["error"].is_null() {
+            return Err(Unavailable.into());
+        }
+        match envelope["result"].take() {
+            Value::Array(rows) if rows.len() <= 4 * BATCH => Ok(rows),
+            _ => Err(Unavailable.into()),
+        }
+    }
+}
+
+fn append_batch(
+    services: &mut Vec<ReadingService>,
+    did: &str,
+    batch: &[(&super::Service, &Property)],
+    rows: Vec<Value>,
+) {
+    let mut matches = HashMap::new();
+    for row in rows {
+        if row["did"].as_str() != Some(did) {
+            continue;
+        }
+        if let (Some(s), Some(p)) = (row["siid"].as_u64(), row["piid"].as_u64()) {
+            // Every duplicate invalidates the key, even a third copy.
+            matches
+                .entry((s, p))
+                .and_modify(|v| *v = None)
+                .or_insert(Some(row));
+        }
+    }
+    for &(s, p) in batch {
+        if services.last().is_none_or(|group| group.siid != s.iid) {
+            services.push(ReadingService {
+                siid: s.iid,
+                label: s.label.clone(),
+                properties: Vec::new(),
+            });
+        }
+        let row = matches.remove(&(s.iid.into(), p.iid.into())).flatten();
+        services.last_mut().unwrap().properties.push(Reading {
+            piid: p.iid,
+            label: p.label.clone(),
+            format: p.format.clone(),
+            unit: p.unit.clone(),
+            state: row.map_or(ReadingState::Unavailable, |v| decode(p, v)),
+        });
+    }
+}
+
+fn readable(p: &Property) -> bool {
+    // Keep technical identifiers and secrets out of the ordinary card.
+    let name = p
+        .urn
+        .split(':')
+        .nth(3)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    p.access.iter().any(|a| a == "read")
+        && p.supported()
+        && !name.split(['-', '_', '.']).any(|part| {
+            matches!(
+                part,
+                "model"
+                    | "serial"
+                    | "token"
+                    | "did"
+                    | "id"
+                    | "ip"
+                    | "mac"
+                    | "password"
+                    | "ssid"
+                    | "bssid"
+            )
+        })
+}
+
+fn decode(p: &Property, mut row: Value) -> ReadingState {
+    use ReadingState::*;
+    if !row["error"].is_null() {
+        return Unavailable;
+    }
+    match row["code"].as_i64() {
+        Some(0) => {}
+        Some(-4001 | -4003) => return Unsupported,
+        Some(code @ -709_999_999..=-700_000_000) => {
+            return match -code % 1000 {
+                2 | 3 | 13 => Unsupported,
+                11 => Offline,
+                _ => Unavailable,
+            }
+        }
+        _ => return Unavailable,
+    }
+    let value = row["value"].take();
+    let valid = match &value {
+        serde_json::Value::Bool(_) => p.format == "bool",
+        serde_json::Value::String(s) => p.format == "string" && s.len() <= 4096,
+        serde_json::Value::Number(n) => spec::number_fits(&p.format, n),
+        _ => false,
+    };
+    if !valid {
+        return Unavailable;
+    }
+    let key = spec::choice_key(&value);
+    let mut choices = p
+        .values
+        .iter()
+        .filter(|c| spec::choice_key(&c.value) == key);
+    let choice = choices
+        .next()
+        .filter(|c| choices.next().is_none() && !c.label.trim().is_empty())
+        .map(|c| c.label.clone());
+    Value { value, choice }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn absences_expire_with_the_last_older_request() {
+        let inventory = Inventory::default();
+        let first = inventory.begin();
+        inventory.begin().apply("ru", Some(&["d1"]), &[]);
+        let second = inventory.begin();
+        inventory.begin().apply("ru", Some(&["d2"]), &[]);
+        assert_eq!(inventory.list.lock().unwrap().absent.len(), 2);
+        drop(first);
+        {
+            let list = inventory.list.lock().unwrap();
+            assert_eq!(list.pending.len(), 1);
+            assert_eq!(list.absent.len(), 1);
+            assert!(list.absent.contains_key("d2"));
+        }
+        drop(second);
+        let list = inventory.list.lock().unwrap();
+        assert!(list.pending.is_empty() && list.absent.is_empty());
+    }
+
+    #[test]
+    fn excessive_removals_retire_the_old_request_instead_of_forgetting_a_did() {
+        let inventory = Inventory::default();
+        let old = inventory.begin();
+        let ids: Vec<_> = (0..=MAX_ABSENCES).map(|n| n.to_string()).collect();
+        let ids: Vec<_> = ids.iter().map(String::as_str).collect();
+        inventory.begin().apply("ru", Some(&ids), &[]);
+        {
+            let list = inventory.list.lock().unwrap();
+            assert!(list.pending.is_empty() && list.absent.is_empty());
+        }
+        old.apply("ru", None, &[]);
+        assert_eq!(inventory.list.lock().unwrap().latest, 2);
+    }
+}

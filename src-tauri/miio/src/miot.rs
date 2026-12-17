@@ -1,14 +1,17 @@
-//! Public MIoT v2 metadata for inspection. A released spec describes a model,
-//! not the current state, permissions or implemented features of a device.
+//! Public MIoT v2 metadata and private cloud snapshots. A released spec
+//! describes a model. Only a signed read supplies current device values.
 mod cache;
 #[cfg(not(target_arch = "wasm32"))]
 mod files;
 mod index;
+mod readings;
+pub(crate) use readings::Inventory;
+pub use readings::{ReadTarget, Reading, ReadingService, ReadingState, Readings};
 mod spec;
 mod store;
 
 use crate::{HttpRequest, HttpTransport};
-use cache::{Entry, Specs};
+use cache::{Entry, SpecEntry, Specs};
 #[cfg(not(target_arch = "wasm32"))]
 pub use files::FileStore;
 use index::{Index, Release};
@@ -129,6 +132,12 @@ struct Published {
     spec: Specification,
 }
 
+struct Selection {
+    entry: Arc<SpecEntry>,
+    record: Arc<Record<Published>>,
+    stale: bool,
+}
+
 pub struct Catalog<S = ()> {
     store: S,
     index: Entry<Record<Index>>,
@@ -192,7 +201,6 @@ impl<S: Store> Catalog<S> {
         &self,
         slot: Slot,
         entry: &Entry<Record<T>>,
-        manual: bool,
         request: impl std::future::Future<Output = Result<T, Failure>>,
     ) -> Result<Record<T>, Failure> {
         let previous = self.store.read(slot).await;
@@ -216,7 +224,7 @@ impl<S: Store> Catalog<S> {
             Err(error) => {
                 let replacement = match (error, previous.as_deref()) {
                     (Failure::Invalid, Some(_)) => Some(String::new()),
-                    (Failure::Transient, Some(text)) if manual => entry
+                    (Failure::Transient, Some(text)) if entry.manual() => entry
                         .current()
                         .and_then(|record| record.mark_for_retry(text, slot)),
                     _ => None,
@@ -248,6 +256,23 @@ impl<S: Store> Catalog<S> {
         spec_type: Option<&str>,
         refresh: bool,
     ) -> Result<Option<Specification>, Unavailable> {
+        let Some(selection) = self.select(transport, model, spec_type, refresh).await? else {
+            return Ok(None);
+        };
+        let mut spec = selection.record.data.spec.clone();
+        if selection.stale {
+            spec.mark_stale();
+        }
+        Ok(Some(spec))
+    }
+
+    async fn select(
+        &self,
+        transport: &impl HttpTransport,
+        model: &str,
+        spec_type: Option<&str>,
+        refresh: bool,
+    ) -> Result<Option<Selection>, Unavailable> {
         let hint = spec_type.filter(|s| !s.is_empty());
         if !valid_model(model) || hint.is_some_and(|s| device_urn(s).is_err()) {
             return Ok(None);
@@ -261,7 +286,7 @@ impl<S: Store> Catalog<S> {
             })
             .await;
         let now = self.now();
-        let load = self.refresh(Slot::INDEX, registry, refresh, async {
+        let load = self.refresh(Slot::INDEX, registry, async {
             let request = HttpRequest::get(INSTANCES).query("status", "released");
             let body = fetch(transport, request, INDEX_LIMIT).await?;
             let index: Index = serde_json::from_slice(&body).map_err(|_| Failure::Transient)?;
@@ -270,20 +295,26 @@ impl<S: Store> Catalog<S> {
         let (index, stale) = registry
             .get(
                 refresh,
+                || self.now(),
                 |record, retry| {
-                    if !record.fresh(now, INDEX_TTL) {
+                    // A failed manual refresh needs recovery even for an
+                    // unresolved model. Entry::get still enforces outage backoff.
+                    if retry || record.retry || !record.fresh(now, INDEX_TTL) {
                         return false;
                     }
-                    if !matches!(record.data.resolve(model, hint), Ok(Some(_))) {
-                        return record.fresh(now, HOUR) || !self.check_miss(now);
-                    }
-                    !retry && !record.retry
+                    matches!(record.data.resolve(model, hint), Ok(Some(_)))
+                        || record.fresh(now, HOUR)
+                        || !self.check_miss(now)
                 },
                 load,
             )
             .await?;
         let Some(release) = index.data.resolve(model, hint)? else {
-            return if stale { Err(Unavailable) } else { Ok(None) };
+            return if stale || index.retry {
+                Err(Unavailable)
+            } else {
+                Ok(None)
+            };
         };
 
         let slot = Slot::spec(release);
@@ -316,7 +347,7 @@ impl<S: Store> Catalog<S> {
         let (record, stale) = if stale {
             (entry.current().ok_or(Unavailable)?, true)
         } else {
-            let load = self.refresh(slot, entry, refresh, async {
+            let load = self.refresh(slot, entry, async {
                 if !eligible() {
                     return Err(Failure::Superseded);
                 }
@@ -336,6 +367,7 @@ impl<S: Store> Catalog<S> {
             entry
                 .get(
                     refresh,
+                    || self.now(),
                     |cached, retry| !cached.retry && !retry && cached.fresh(self.now(), SPEC_TTL),
                     load,
                 )
@@ -344,11 +376,11 @@ impl<S: Store> Catalog<S> {
         if record.data.release != *release || !matches(hint) || !entry.is_current(&record) {
             return Err(Unavailable);
         }
-        let mut spec = record.data.spec.clone();
-        if stale {
-            spec.mark_stale();
-        }
-        Ok(Some(spec))
+        Ok(Some(Selection {
+            entry: shared,
+            record,
+            stale,
+        }))
     }
 }
 

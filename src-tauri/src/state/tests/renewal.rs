@@ -624,3 +624,78 @@ async fn expiry_and_memory_only_switch_keep_the_actual_saved_keys_after_rotation
         }
     }
 }
+
+#[tokio::test]
+async fn readings_use_the_verified_inventory_and_never_replay_after_rotation() {
+    const DEVICES: &str = r#"{"code":0,"result":{"list":[{
+        "did":"d1","name":"Lamp","model":"dummy.light.demo","isOnline":true,
+        "adminFlag":1,"bssid":"","desc":"","extra":{},"family_id":0,
+        "latitude":"","longitude":"","localip":"","mac":"","p2p_id":"",
+        "parent_id":"","parent_model":"","pd_id":0,"permitLevel":0,"pid":"0",
+        "reset_flag":0,"rssi":0,"shareFlag":0,"show_mode":0,"ssid":"","token":"dummy","uid":123456
+    }]}}"#;
+    let mut app = TestApp::new().await;
+    let session = app.renewable(true).await;
+    let id = session.id;
+    let list = app.list(id);
+    app.respond(response(DEVICES)).await;
+    assert_eq!(bounded(list).await.unwrap().unwrap().len(), 1);
+    let read = |state: Arc<AppState<Mock>>| {
+        tokio::spawn(async move {
+            let target = ReadTarget {
+                did: "d1".into(),
+                model: "dummy.light.demo".into(),
+                spec_type: None,
+            };
+            state.get_readings(id, &target, false).await
+        })
+    };
+    let first = read(app.state.clone());
+    let urn = "urn:miot-spec-v2:device:light:0000A001:dummy-demo:1";
+    app.respond(response(
+        &json!({"instances":[{"model":"dummy.light.demo","version":1,"type":urn}]}).to_string(),
+    ))
+    .await;
+    app.respond(response(&json!({"type":urn,"services":[{
+        "iid":2,"type":"urn:miot-spec-v2:service:light:00007802",
+        "properties":[{"iid":1,"type":"urn:miot-spec-v2:property:on:00000006","access":["read"],"format":"bool"}]
+    }]}).to_string())).await;
+    let (req, reply) = app.next().await;
+    assert_eq!(req.url, "https://de.api.io.mi.com/app/miotspec/prop/get");
+    assert!(reply.send(response(EXPIRED)).is_ok());
+    assert!(app
+        .verify_renewal("de")
+        .await
+        .send(response(DEVICES))
+        .is_ok());
+    assert!(matches!(
+        bounded(first).await.unwrap(),
+        Ok(Readings::Renewed)
+    ));
+    assert_ne!(
+        app.state.session_info(id).await.unwrap().account,
+        session.account
+    );
+    assert!(app.requests.try_recv().is_err());
+
+    let result = r#"{"code":0,"result":[{"did":"d1","siid":2,"piid":1,"code":0,"value":false}]}"#;
+    let second = read(app.state.clone());
+    let (req, reply) = app.next().await;
+    assert!(req
+        .headers
+        .iter()
+        .any(|(k, v)| k == "Cookie" && v.contains("serviceToken=renewed;")));
+    assert!(reply.send(response(result)).is_ok());
+    let snapshot = bounded(second).await.unwrap().unwrap();
+    assert_eq!(
+        serde_json::to_value(snapshot).unwrap()["services"][0]["properties"][0]["state"]["value"],
+        false
+    );
+
+    let late = read(app.state.clone());
+    let (_, reply) = app.next().await;
+    app.state.set_country(id, "us".into()).await.unwrap();
+    assert!(reply.send(response(result)).is_ok());
+    assert!(matches!(bounded(late).await.unwrap(), Err(StaleSession)));
+    assert!(app.requests.try_recv().is_err());
+}
