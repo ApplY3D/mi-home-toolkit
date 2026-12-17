@@ -155,7 +155,7 @@ test('the production browser bundle starts, signs in and signs out without persi
         iid: 2, type: 'urn:miot-spec-v2:service:light:00007802',
         properties: [{
           iid: 1, type: 'urn:miot-spec-v2:property:on:00000006', description: 'Power',
-          format: 'bool', access: ['read'],
+          format: 'bool', access: ['read', 'write'],
         }],
       }],
     }),
@@ -173,6 +173,21 @@ test('the production browser bundle starts, signs in and signs out without persi
     '/miot-spec-v2/instances', '/miot-spec-v2/instance', '/app/miotspec/prop/get',
   ])
   assert.doesNotMatch(document.body.textContent, /dummy-token|dummy.light.demo/)
+  const power = document.querySelector('app-property-control input[type=checkbox]')
+  assert.equal(power.checked, false)
+  power.click()
+  await waitFor(() => document.body.textContent.includes('Set to On'))
+  assert.equal(requests.length, 17)
+  const item = { did: lamp.did, siid: 2, piid: 1, code: 0 }
+  replies.push(
+    response({ code: 0, result: [item] }),
+    response({ code: 0, result: [{ ...item, value: true }] })
+  )
+  button('Apply').click()
+  button('Apply').click()
+  await waitFor(() => document.body.textContent.includes('Cloud value matches'))
+  assert.equal(document.querySelector('app-device-readings dd').textContent.trim(), 'On')
+  assert.deepEqual(requests.slice(17), ['/app/miotspec/prop/set', '/app/miotspec/prop/get'])
   button('Sign out').click()
   await waitFor(ready)
   assert.equal(document.querySelector('app-device-readings'), null)

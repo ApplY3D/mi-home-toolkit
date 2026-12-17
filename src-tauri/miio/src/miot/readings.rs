@@ -1,11 +1,15 @@
 //! One explicitly requested snapshot. Keep inventory authority on the signed
 //! client, separate from both the public catalog and the caller's view.
+mod controls;
+mod policy;
 use super::{spec, Catalog, Property, Selection, Store, Unavailable, INDEX_TTL, SPEC_TTL};
 use crate::{Device, HttpTransport, MiCloudProtocol, SessionExpired};
+pub use controls::{Change, Check, Control, Domain, WriteResult};
+use controls::{Operation, Snapshot};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     sync::{Arc, Mutex},
 };
 use tokio::sync::Semaphore;
@@ -28,6 +32,7 @@ struct Member {
     model: String,
     spec_type: Option<String>,
     online: bool,
+    controls: Option<Snapshot>,
 }
 
 // Track the order requests started, independently of the order replies arrive.
@@ -48,6 +53,7 @@ struct List {
 pub(crate) struct Inventory {
     list: Mutex<List>,
     permits: Semaphore,
+    active: Mutex<HashSet<String>>,
 }
 
 impl Default for Inventory {
@@ -55,6 +61,7 @@ impl Default for Inventory {
         Self {
             list: Mutex::default(),
             permits: Semaphore::new(4),
+            active: Mutex::default(),
         }
     }
 }
@@ -133,6 +140,7 @@ impl PendingInventory<'_> {
                     model: d.model.clone(),
                     spec_type: d.spec_type.clone(),
                     online: d.is_online,
+                    controls: None,
                 };
                 list.members.insert(did.to_owned(), (order, member));
             } else {
@@ -184,6 +192,8 @@ pub enum Readings {
     Available {
         services: Vec<ReadingService>,
         truncated: bool,
+        #[serde(rename = "verifySpec")]
+        verify_spec: bool,
     },
 }
 
@@ -201,6 +211,8 @@ pub struct Reading {
     pub format: String,
     pub unit: Option<String>,
     pub state: ReadingState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub control: Option<Control>,
 }
 
 #[derive(Serialize)]
@@ -229,7 +241,8 @@ impl Selection {
                 .ready()
                 .is_some_and(|p| Arc::ptr_eq(&p, selected))
             && catalog.index.ready().is_some_and(|index| {
-                !index.retry
+                Arc::ptr_eq(&self.index, &index)
+                    && !index.retry
                     && index.fresh(now, INDEX_TTL)
                     && index
                         .data
@@ -271,6 +284,11 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
         let Ok(_permit) = self.inventory.permits.try_acquire() else {
             return Ok(Readings::Busy);
         };
+        let Some(_operation) = Operation::begin(&self.inventory, &target.did) else {
+            return Ok(Readings::Busy);
+        };
+        // A new attempt supersedes the previous view even if it fails.
+        self.inventory.take_controls(target, order);
         let device_current =
             || current() && self.inventory.member(country, target) == Some((order, online));
         let selection = catalog
@@ -341,7 +359,25 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
             };
             append_batch(&mut services, &target.did, batch, rows);
         }
+        let verify_spec = !selection.index.verified || !selection.record.verified;
+        if !valid() {
+            return Ok(Readings::Stale);
+        }
+        // An offline response can contradict an earlier successful batch.
+        // Keep its values visible, but require a fresh snapshot to control.
+        let offline = services
+            .iter()
+            .flat_map(|s| &s.properties)
+            .any(|row| matches!(row.state, ReadingState::Offline));
+        if !verify_spec && !offline {
+            let Some(now) = catalog.wall_time() else {
+                return Ok(Readings::Stale);
+            };
+            let snapshot = Snapshot::issue(&selection, &mut services, now);
+            self.inventory.publish(target, order, snapshot);
+        }
         Ok(Readings::Available {
+            verify_spec,
             services,
             truncated,
         })
@@ -349,25 +385,88 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
 
     // xiaomiio form POST, signed over the path without /app. This is the
     // HMAC variant, not the separate OAuth /app/v2 API or LAN get_properties.
-    async fn read_batch(&self, country: &str, params: Vec<Value>) -> anyhow::Result<Vec<Value>> {
+    async fn read_batch(&self, country: &str, params: Vec<Value>) -> anyhow::Result<Vec<Item>> {
         let mut req = self.signed_post(
             "/miotspec/prop/get",
             json!({"datasource":1, "params":params}),
             Some(country),
         )?;
         req.response_limit = Some(RESPONSE_LIMIT);
-        let response = self.send(req, "Property read").await?;
-        if response.body.len() > RESPONSE_LIMIT {
-            return Err(Unavailable.into());
-        }
-        let mut envelope = Self::response(response, "Property read")?;
-        if envelope["code"].as_i64() != Some(0) || !envelope["error"].is_null() {
-            return Err(Unavailable.into());
-        }
-        match envelope["result"].take() {
-            Value::Array(rows) if rows.len() <= 4 * BATCH => Ok(rows),
-            _ => Err(Unavailable.into()),
-        }
+        property_rows(self.send(req, "Property read").await?)
+    }
+}
+
+// Decode named fields directly so duplicate identity, value or status keys
+// cannot silently replace earlier ones. Preserve malformed rows in the count
+// for single-item exchanges, but allow unrelated batch readings to survive.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Item {
+    Property(Row),
+    Other(serde::de::IgnoredAny),
+}
+
+#[derive(Deserialize)]
+struct Row {
+    // Flatten forces map deserialization. Serde otherwise accepts positional
+    // arrays as structs, including arrays in place of a success envelope.
+    #[serde(flatten)]
+    _extra: serde::de::IgnoredAny,
+    did: String,
+    siid: u32,
+    piid: u32,
+    #[serde(default)]
+    code: Value,
+    #[serde(default)]
+    value: Value,
+    #[serde(default)]
+    error: Value,
+    #[serde(default)]
+    message: Value,
+}
+
+fn success_message(message: &Value) -> bool {
+    message.is_null() || matches!(message.as_str(), Some("" | "ok" | "OK" | "success"))
+}
+
+fn property_rows(response: crate::HttpResponse) -> anyhow::Result<Vec<Item>> {
+    // Expiry may arrive with a non-array result. Inspect the explicit
+    // marker before requiring a successful response shape.
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum ResultField {
+        Rows(Vec<Item>),
+        Other(serde::de::IgnoredAny),
+    }
+    #[derive(Deserialize)]
+    struct Envelope {
+        #[serde(flatten)]
+        _extra: serde::de::IgnoredAny,
+        #[serde(default)]
+        code: Value,
+        #[serde(default)]
+        message: Value,
+        #[serde(default)]
+        error: Value,
+        result: Option<ResultField>,
+    }
+    if response.body.len() > RESPONSE_LIMIT {
+        return Err(Unavailable.into());
+    }
+    let body: Envelope = serde_json::from_slice(&response.body).map_err(|_| Unavailable)?;
+    if body.message == "SERVICETOKEN_EXPIRED" {
+        return Err(SessionExpired.into());
+    }
+    if response.status != 200
+        || body.code.as_i64() != Some(0)
+        || !body.error.is_null()
+        || !success_message(&body.message)
+    {
+        return Err(Unavailable.into());
+    }
+    match body.result {
+        Some(ResultField::Rows(rows)) if rows.len() <= 4 * BATCH => Ok(rows),
+        _ => Err(Unavailable.into()),
     }
 }
 
@@ -375,17 +474,15 @@ fn append_batch(
     services: &mut Vec<ReadingService>,
     did: &str,
     batch: &[(&super::Service, &Property)],
-    rows: Vec<Value>,
+    rows: Vec<Item>,
 ) {
     let mut matches = HashMap::new();
-    for row in rows {
-        if row["did"].as_str() != Some(did) {
-            continue;
-        }
-        if let (Some(s), Some(p)) = (row["siid"].as_u64(), row["piid"].as_u64()) {
+    for item in rows {
+        let Item::Property(row) = item else { continue };
+        if row.did == did {
             // Every duplicate invalidates the key, even a third copy.
             matches
-                .entry((s, p))
+                .entry((row.siid, row.piid))
                 .and_modify(|v| *v = None)
                 .or_insert(Some(row));
         }
@@ -398,12 +495,13 @@ fn append_batch(
                 properties: Vec::new(),
             });
         }
-        let row = matches.remove(&(s.iid.into(), p.iid.into())).flatten();
+        let row = matches.remove(&(s.iid, p.iid)).flatten();
         services.last_mut().unwrap().properties.push(Reading {
             piid: p.iid,
             label: p.label.clone(),
             format: p.format.clone(),
             unit: p.unit.clone(),
+            control: None,
             state: row.map_or(ReadingState::Unavailable, |v| decode(p, v)),
         });
     }
@@ -436,13 +534,13 @@ fn readable(p: &Property) -> bool {
         })
 }
 
-fn decode(p: &Property, mut row: Value) -> ReadingState {
+fn decode(p: &Property, row: Row) -> ReadingState {
     use ReadingState::*;
-    if !row["error"].is_null() {
+    if !row.error.is_null() {
         return Unavailable;
     }
-    match row["code"].as_i64() {
-        Some(0) => {}
+    match row.code.as_i64() {
+        Some(0) if success_message(&row.message) => {}
         Some(-4001 | -4003) => return Unsupported,
         Some(code @ -709_999_999..=-700_000_000) => {
             return match -code % 1000 {
@@ -453,7 +551,7 @@ fn decode(p: &Property, mut row: Value) -> ReadingState {
         }
         _ => return Unavailable,
     }
-    let value = row["value"].take();
+    let value = row.value;
     let valid = match &value {
         serde_json::Value::Bool(_) => p.format == "bool",
         serde_json::Value::String(s) => p.format == "string" && s.len() <= 4096,
@@ -463,6 +561,13 @@ fn decode(p: &Property, mut row: Value) -> ReadingState {
     if !valid {
         return Unavailable;
     }
+    // number_fits proved integrality and the format bounds. Normalize
+    // decimal spellings such as 60.0 for control eligibility and readback,
+    // without passing int64 values through floating point.
+    let value = match p.format.as_str() {
+        "uint8" | "uint16" | "uint32" => value.as_f64().map_or(value, |n| (n as u32).into()),
+        _ => value,
+    };
     let key = spec::choice_key(&value);
     let mut choices = p
         .values

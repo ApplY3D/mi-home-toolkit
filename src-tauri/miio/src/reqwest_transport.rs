@@ -37,6 +37,9 @@ pub struct ReqwestTransport {
 impl ReqwestTransport {
     pub fn new() -> anyhow::Result<Self> {
         let client = Client::builder()
+            // reqwest 0.12.15 can transparently replay reusable POST bodies
+            // on HTTP/2 GOAWAY or REFUSED_STREAM. Keep one exchange per send.
+            .http1_only()
             .redirect(redirect::Policy::none())
             .timeout(Duration::from_secs(30))
             .build()

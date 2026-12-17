@@ -625,15 +625,16 @@ async fn expiry_and_memory_only_switch_keep_the_actual_saved_keys_after_rotation
     }
 }
 
-#[tokio::test]
-async fn readings_use_the_verified_inventory_and_never_replay_after_rotation() {
-    const DEVICES: &str = r#"{"code":0,"result":{"list":[{
+const DEVICES: &str = r#"{"code":0,"result":{"list":[{
         "did":"d1","name":"Lamp","model":"dummy.light.demo","isOnline":true,
         "adminFlag":1,"bssid":"","desc":"","extra":{},"family_id":0,
         "latitude":"","longitude":"","localip":"","mac":"","p2p_id":"",
         "parent_id":"","parent_model":"","pd_id":0,"permitLevel":0,"pid":"0",
         "reset_flag":0,"rssi":0,"shareFlag":0,"show_mode":0,"ssid":"","token":"dummy","uid":123456
     }]}}"#;
+
+#[tokio::test]
+async fn readings_use_the_verified_inventory_and_never_replay_after_rotation() {
     let mut app = TestApp::new().await;
     let session = app.renewable(true).await;
     let id = session.id;
@@ -698,4 +699,103 @@ async fn readings_use_the_verified_inventory_and_never_replay_after_rotation() {
     assert!(reply.send(response(result)).is_ok());
     assert!(matches!(bounded(late).await.unwrap(), Err(StaleSession)));
     assert!(app.requests.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn property_write_cancellation_and_expiry_never_restore_or_replay_a_ticket() {
+    use miio::miot::{Check, WriteResult};
+    for check in [false, true] {
+        let mut app = TestApp::new().await;
+        let session = app.renewable(true).await;
+        let id = session.id;
+        let list = app.list(id);
+        app.respond(response(DEVICES)).await;
+        bounded(list).await.unwrap().unwrap();
+        let target = json!({"did":"d1","model":"dummy.light.demo"});
+        let read = |state: Arc<AppState<Mock>>| {
+            let target = serde_json::from_value(target.clone()).unwrap();
+            tokio::spawn(async move { state.get_readings(id, &target, false).await })
+        };
+        let write = |state: Arc<AppState<Mock>>, view: &Value| {
+            let change = serde_json::from_value(json!({
+                "target":target,"siid":2,"piid":1,"value":true,
+                "ticket":view["services"][0]["properties"][0]["control"]["ticket"]
+            }))
+            .unwrap();
+            tokio::spawn(async move { state.set_property(id, &change).await })
+        };
+        let first = read(app.state.clone());
+        let urn = "urn:miot-spec-v2:device:light:0000A001:dummy-demo:1";
+        app.respond(response(
+            &json!({"instances":[{"model":"dummy.light.demo","version":1,"type":urn}]}).to_string(),
+        ))
+        .await;
+        app.respond(response(&json!({"type":urn,"services":[{
+            "iid":2,"type":"urn:miot-spec-v2:service:light:00007802",
+            "properties":[{"iid":1,"type":"urn:miot-spec-v2:property:on:00000006","access":["read","write"],"format":"bool"}]
+        }]}).to_string())).await;
+        let off = r#"{"code":0,"result":[{"did":"d1","siid":2,"piid":1,"code":0,"value":false}]}"#;
+        app.respond(response(off)).await;
+        let view = serde_json::to_value(bounded(first).await.unwrap().unwrap()).unwrap();
+        let cancelled = write(app.state.clone(), &view);
+        let (req, reply) = app.next().await;
+        assert_eq!(req.url, "https://de.api.io.mi.com/app/miotspec/prop/set");
+        assert!(matches!(
+            bounded(write(app.state.clone(), &view)).await.unwrap(),
+            Ok(WriteResult::Busy)
+        ));
+        cancelled.abort();
+        assert!(bounded(cancelled).await.is_err());
+        assert!(reply.is_closed());
+        assert!(matches!(
+            bounded(write(app.state.clone(), &view)).await.unwrap(),
+            Ok(WriteResult::Stale)
+        ));
+
+        let next = read(app.state.clone());
+        app.respond(response(off)).await;
+        let view = serde_json::to_value(bounded(next).await.unwrap().unwrap()).unwrap();
+        let task = write(app.state.clone(), &view);
+        let (req, reply) = app.next().await;
+        assert!(req.url.ends_with("/prop/set"));
+        let reply = if check {
+            assert!(reply
+                .send(response(
+                    r#"{"code":0,"result":[{"did":"d1","siid":2,"piid":1,"code":0}]}"#
+                ))
+                .is_ok());
+            let (get, reply) = app.next().await;
+            assert!(get.url.ends_with("/prop/get"));
+            reply
+        } else {
+            reply
+        };
+        assert!(reply.send(response(EXPIRED)).is_ok());
+        assert!(app
+            .verify_renewal("de")
+            .await
+            .send(response(DEVICES))
+            .is_ok());
+        let outcome = bounded(task).await.unwrap().unwrap();
+        if check {
+            assert!(matches!(
+                outcome,
+                WriteResult::Acknowledged {
+                    pending: false,
+                    check: Check::Renewed
+                }
+            ));
+        } else {
+            assert!(matches!(outcome, WriteResult::Renewed));
+        }
+        assert_ne!(
+            app.state.session_info(id).await.unwrap().account,
+            session.account
+        );
+        assert!(matches!(
+            bounded(write(app.state.clone(), &view)).await.unwrap(),
+            Ok(WriteResult::Stale)
+        ));
+        assert!(app.requests.try_recv().is_err());
+    }
 }

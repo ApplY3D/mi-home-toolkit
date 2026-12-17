@@ -564,7 +564,7 @@ async fn exact_expiry_survives_context_but_ordinary_failures_never_log_out_or_re
                                         anyhow::bail!("SessionExpired SENTINEL")
                                     }
                                 },
-                                |_| Ok(()),
+                                |_, _| Ok(()),
                             )
                             .await
                     }

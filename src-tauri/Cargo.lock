@@ -2506,6 +2506,7 @@ dependencies = [
  "getrandom 0.2.16",
  "gloo-timers",
  "hmac",
+ "js-sys",
  "log",
  "md-5",
  "qrcode",

@@ -1633,3 +1633,227 @@ for (const failure of ['transport', 'expiry', 'region']) {
     assert.equal(calls.filter(c => c.url.endsWith('/miotspec/prop/get')).length, 2)
   })
 }
+
+const snapshotReply = (value = 75) => response({ code: 0, result: [{ ...reading, value }] })
+const accepted = (code = 0) => response({ code: 0, result: [{ did: 'd1', siid: 2, piid: 3, code }] })
+
+async function writableLamp(t, ...steps) {
+  const { invoke, login, calls } = await fixture(
+    t, sign(), renewable(), token(), inventory(lamp), response(index), response(spec), snapshotReply(), ...steps
+  )
+  const { id: sessionId } = await login().result
+  await invoke('get_devices', { sessionId })
+  const read = () => invoke('get_readings', { sessionId, target, refreshSpec: false })
+  const { control } = (await read()).services[0].properties[0]
+  assert.deepEqual(control.domain, { kind: 'Range', min: 1, max: 100, step: 1 })
+  const change = { target, siid: 2, piid: 3, ticket: control.ticket, value: 45 }
+  const write = (patch = {}) => invoke('set_property', { sessionId, change: { ...change, ...patch } })
+  return { write, read, calls, invoke, sessionId, change }
+}
+
+test('release WASM consumes one exact control, excludes overlaps and checks only that property', async (t) => {
+  publicStorage(t)
+  const started = Promise.withResolvers()
+  const late = Promise.withResolvers()
+  const { write, read, calls, change } = await writableLamp(
+    t, () => { started.resolve(); return late.promise }, snapshotReply(45)
+  )
+  await rejects(write({ access: ['write'] }), 'InvalidParams')
+  await rejects(write({ target: { ...target, token: 'dummy' } }), 'InvalidParams')
+  const applied = write()
+  await Promise.race([started.promise, applied.then(result => assert.fail(JSON.stringify(result)))])
+  assert.deepEqual(await write(), { kind: 'Busy' })
+  assert.deepEqual(await read(), { kind: 'Busy' })
+  late.resolve(accepted())
+  const result = await applied
+  assert.equal(result.kind, 'Acknowledged')
+  assert.equal(result.pending, false)
+  assert.equal(result.check.kind, 'Matched')
+  assert.equal(result.check.state.value, 45)
+  assert.equal(typeof result.check.ticket, 'string')
+  assert.notEqual(result.check.ticket, change.ticket)
+  assert.deepEqual(await write(), { kind: 'Stale' })
+  assert.deepEqual(calls.slice(7).map(c => c.url), [
+    'http://localhost:1304/app/miotspec/prop/set', 'http://localhost:1304/app/miotspec/prop/get',
+  ])
+  const item = { did: 'd1', siid: 2, piid: 3 }
+  assert.deepEqual(JSON.parse(calls[7].fields.get('data')), { params: [{ ...item, value: 45 }] })
+  assert.deepEqual(JSON.parse(calls[8].fields.get('data')), { datasource: 1, params: [item] })
+  for (const call of calls.slice(7)) {
+    assert.equal(call.method, 'POST')
+    assert.equal(call.target, 'https://us.api.io.mi.com')
+    assert.match(call.overrides.Cookie, /serviceToken=sample-token;/)
+    assert.deepEqual([...call.fields.keys()], ['_nonce', 'data', 'signature'])
+  }
+  const stored = JSON.stringify(await records(store => store.getAll()))
+  assert.ok(!stored.includes(change.ticket))
+  assert.doesNotMatch(stored, /dummy-token|sample-token|d1"|reported|ticket|:45[,}]|:75[,}]/)
+})
+
+test('control expiry survives sleep, clock rollback and restoration until a new snapshot', async (t) => {
+  const start = 1_800_000_000_000
+  let wall = start - 60_000
+  let mono = 60_000
+  t.mock.method(Date, 'now', () => wall)
+  t.mock.method(performance, 'now', () => mono)
+  const clocks = [
+    [start + 12 * 3_600_000, mono],
+    [start - 1, mono],
+    [start, mono - 1],
+    [start, mono + 300_000],
+    [NaN, mono],
+    [Infinity, mono],
+    [-1, mono],
+  ]
+  const { read, write, calls } = await writableLamp(
+    t, ...clocks.map(() => snapshotReply()), snapshotReply(), accepted(), snapshotReply(45)
+  )
+  wall = start
+  for (const [now, monotonic] of clocks) {
+    const { ticket } = (await read()).services[0].properties[0].control
+    const before = calls.length
+    wall = now
+    mono = monotonic
+    assert.deepEqual(await write({ ticket }), { kind: 'Stale' })
+    wall = start
+    mono = 60_000
+    assert.deepEqual(await write({ ticket }), { kind: 'Stale' })
+    assert.equal(calls.length, before)
+  }
+  const { ticket } = (await read()).services[0].properties[0].control
+  assert.equal((await write({ ticket })).check.kind, 'Matched')
+})
+
+test('control expiry at 300 seconds includes both the sibling and a ticket rotated at 299', async (t) => {
+  let wall = 1_800_000_000_500
+  t.mock.method(Date, 'now', () => wall)
+  t.mock.method(performance, 'now', () => 60_000)
+  const service = spec.services[0]
+  const power = { iid: 1, type: 'urn:miot-spec-v2:property:on:00000006', format: 'bool', access: ['read', 'write'] }
+  const { invoke, login, calls } = await fixture(
+    t, sign(), direct(), token(), inventory(lamp), response(index),
+    response({ ...spec, services: [{ ...service, properties: [...service.properties, power] }] }),
+    response({ code: 0, result: [reading, { ...reading, piid: 1, value: false }] }),
+    accepted(), snapshotReply(45)
+  )
+  const { id: sessionId } = await login().result
+  await invoke('get_devices', { sessionId })
+  const view = await invoke('get_readings', { sessionId, target, refreshSpec: false })
+  const [brightness, sibling] = view.services[0].properties
+  const write = (piid, ticket, value) =>
+    invoke('set_property', { sessionId, change: { target, siid: 2, piid, ticket, value } })
+  wall += 299_999
+  const { check } = await write(3, brightness.control.ticket, 45)
+  assert.equal(typeof check.ticket, 'string')
+  wall += 1
+  assert.deepEqual(await write(3, check.ticket, 55), { kind: 'Stale' })
+  wall -= 1
+  assert.deepEqual(await write(1, sibling.control.ticket, true), { kind: 'Stale' })
+  assert.equal(calls.length, 9)
+})
+
+test('control expiry during verification preserves the match without issuing a new ticket', async (t) => {
+  let wall = 1_800_000_000_000
+  t.mock.method(Date, 'now', () => wall)
+  const { write } = await writableLamp(t, accepted(), () => {
+    wall += 300_000
+    return snapshotReply(45)
+  })
+  const { check, pending } = await write()
+  assert.equal(pending, false)
+  assert.equal(check.kind, 'Matched')
+  assert.ok(!('ticket' in check))
+  assert.deepEqual(await write(), { kind: 'Stale' })
+})
+
+test('an exact decimal readback can match but pending never grants another write', async (t) => {
+  const decimal = response('{"code":0,"result":[{"did":"d1","siid":2,"piid":3,"code":0,"value":60.0}]}')
+  const { write, calls } = await writableLamp(t, accepted(), decimal, accepted(1), snapshotReply(45))
+  const { check } = await write({ value: 60 })
+  assert.equal(check.kind, 'Matched')
+  assert.equal(check.state.value, 60)
+  assert.equal(typeof check.ticket, 'string')
+  const result = await write({ ticket: check.ticket })
+  assert.equal(result.pending, true)
+  assert.equal(result.check.kind, 'Matched')
+  assert.ok(!('ticket' in result.check))
+  assert.deepEqual(await write({ ticket: check.ticket }), { kind: 'Stale' })
+  assert.equal(calls.length, 11)
+})
+
+for (const duringCheck of [false, true]) {
+  test(`expiry during ${duringCheck ? 'verification' : 'write'} renews without replay`, async (t) => {
+    const { write, read, calls } = await writableLamp(
+      t, ...(duringCheck ? [accepted()] : []), expired(), renewed(), token('fresh'), inventory(lamp),
+      snapshotReply(45)
+    )
+    assert.deepEqual(await write(), duringCheck
+      ? { kind: 'Acknowledged', pending: false, check: { kind: 'Renewed' } }
+      : { kind: 'Renewed' })
+    assert.deepEqual(await write(), { kind: 'Stale' })
+    assert.equal((await read()).services[0].properties[0].state.value, 45)
+    assert.match(calls.at(-1).overrides.Cookie, /serviceToken=fresh;/)
+    assert.equal(calls.filter(c => c.url.endsWith('/prop/set')).length, 1)
+  })
+}
+
+for (const change of ['device', 'spec', 'logout', 'region', 'account', 'renewal']) {
+  test(`a late write after ${change} change cannot start verification`, async (t) => {
+    const started = Promise.withResolvers()
+    const late = Promise.withResolvers()
+    const steps = {
+      device: [inventory()], spec: [response(index), response({ ...spec, description: 'Other' })],
+      logout: [], region: [], account: [sign(), direct(), token()],
+      renewal: [expired(), renewed(), token('fresh'), inventory(lamp)],
+    }
+    const { write, invoke, sessionId } = await writableLamp(
+      t, () => { started.resolve(); return late.promise }, ...steps[change]
+    )
+    const writing = write()
+    await Promise.race([started.promise, writing.then(result => assert.fail(JSON.stringify(result)))])
+    if (change === 'device') await invoke('get_device', { sessionId, did: lamp.did })
+    if (change === 'spec') await invoke('get_spec', { sessionId, model, refresh: true })
+    if (change === 'logout') await invoke('logout', { attempt: attempt(2) })
+    if (change === 'region') await invoke('set_country', { sessionId, country: 'de' })
+    if (change === 'account') await invoke('login', { ...credentials, attempt: attempt(2) })
+    if (change === 'renewal') await invoke('get_devices', { sessionId })
+    late.resolve(accepted())
+    if (['device', 'spec', 'renewal'].includes(change)) assert.deepEqual(await writing, { kind: 'Unknown' })
+    else await rejects(writing, 'StaleSession')
+  })
+}
+
+test('a new view invalidates old tickets without letting a duplicate consume the new one', async (t) => {
+  const { write, read } = await writableLamp(t, snapshotReply(), accepted(), snapshotReply(75))
+  const { ticket } = (await read()).services[0].properties[0].control
+  assert.deepEqual(await write(), { kind: 'Stale' })
+  assert.deepEqual(await write({ ticket }), {
+    kind: 'Acknowledged', pending: false,
+    check: { kind: 'Different', state: { kind: 'Value', value: 75, choice: null } },
+  })
+})
+
+test('a same-URN label change during readback discards even a matching cloud value', async (t) => {
+  const started = Promise.withResolvers()
+  const late = Promise.withResolvers()
+  const { write, invoke, sessionId } = await writableLamp(
+    t, accepted(), () => { started.resolve(); return late.promise },
+    response(index), response({ ...spec, services: [{ ...spec.services[0], description: 'Other' }] })
+  )
+  const result = write()
+  await started.promise
+  await invoke('get_spec', { sessionId, model, refresh: true })
+  late.resolve(snapshotReply(45))
+  assert.deepEqual(await result, { kind: 'Unknown' })
+  assert.deepEqual(await write(), { kind: 'Stale' })
+})
+
+test('JavaScript values outside the integer domain cannot trigger a set', async (t) => {
+  const values = [NaN, Infinity, 37.5, Number.MAX_SAFE_INTEGER + 1, 0, 101, true, '45']
+  const { write, read, change } = await writableLamp(t, ...values.slice(1).map(() => snapshotReply()))
+  let ticket = change.ticket
+  for (const [i, value] of values.entries()) {
+    if (i) ticket = (await read()).services[0].properties[0].control.ticket
+    assert.deepEqual(await write({ value, ticket }), { kind: 'Invalid' })
+  }
+})

@@ -748,6 +748,29 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
         spec.map_err(|_| CommandError::RequestFailed)
     }
 
+    pub async fn set_property(
+        &self,
+        id: u64,
+        change: &miio::miot::Change,
+    ) -> Result<miio::miot::WriteResult> {
+        self.request(
+            id,
+            async |s| {
+                s.client
+                    .set_property(&self.catalog, &s.info.country, change, || {
+                        self.inner
+                            .lock()
+                            .unwrap()
+                            .session(id)
+                            .is_ok_and(|live| Arc::ptr_eq(&live.client, &s.client))
+                    })
+                    .await
+            },
+            |_, error| Ok(miio::miot::WriteResult::renewed(error)),
+        )
+        .await
+    }
+
     pub async fn get_readings(
         &self,
         id: u64,
@@ -767,7 +790,7 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
                     })
                     .await
             },
-            |_| Ok(Readings::Renewed),
+            |_, _| Ok(Readings::Renewed),
         )
         .await
     }
@@ -783,7 +806,7 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
         self.request(
             id,
             async |s| s.client.get_devices(None, Some(&s.info.country)).await,
-            |list| Ok(list.to_vec()),
+            |list, _| Ok(list.to_vec()),
         )
         .await
     }
@@ -792,7 +815,7 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
         self.request(
             id,
             async |s| s.client.get_device(did, Some(&s.info.country)).await,
-            |list| Ok(list.iter().filter(|d| d.matches_id(did)).cloned().collect()),
+            |list, _| Ok(list.iter().filter(|d| d.matches_id(did)).cloned().collect()),
         )
         .await
     }
@@ -815,7 +838,7 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
                     .call_device(did, method, params, Some(&s.info.country))
                     .await
             },
-            |_| Err(CommandError::CommandInterrupted),
+            |_, _| Err(CommandError::CommandInterrupted),
         )
         .await
     }
@@ -876,7 +899,7 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
         &self,
         id: u64,
         run: impl AsyncFnOnce(&Session<T>) -> anyhow::Result<R>,
-        recover: impl FnOnce(&[Device]) -> Result<R>,
+        recover: impl FnOnce(&[Device], &anyhow::Error) -> Result<R>,
     ) -> Result<R> {
         let (snapshot, sequence) = {
             let mut state = self.inner.lock().unwrap();
@@ -885,13 +908,16 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
             (session, state.sequence)
         };
         let result = run(&snapshot).await;
+        let error = match result {
+            Ok(value) => {
+                self.inner.lock().unwrap().session(id)?;
+                return Ok(value);
+            }
+            Err(error) => error,
+        };
         let renewal = {
             let state = self.inner.lock().unwrap();
             let current = state.session(id)?;
-            let error = match result {
-                Ok(value) => return Ok(value),
-                Err(error) => error,
-            };
             let expired = error
                 .downcast_ref::<SessionExpired>()
                 .ok_or(CommandError::RequestFailed)?;
@@ -914,7 +940,7 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
             let mut state = self.inner.lock().unwrap();
             let current = state.session(id)?;
             match outcome {
-                Ok(list) => return recover(&list),
+                Ok(list) => return recover(&list, &error),
                 Err(RenewalError::Superseded) => return Err(CommandError::StaleSession),
                 Err(RenewalError::RetryLater) => return Err(CommandError::RequestFailed),
                 Err(RenewalError::SignIn) => {

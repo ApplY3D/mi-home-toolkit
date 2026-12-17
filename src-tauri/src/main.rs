@@ -152,6 +152,16 @@ async fn get_spec(
 }
 
 #[tauri::command]
+async fn set_property(
+    state: State<'_, AppState>,
+    session_id: u64,
+    change: miio::miot::Change,
+) -> Result<DeviceReply<miio::miot::WriteResult>, CommandError> {
+    let result = state.set_property(session_id, &change).await;
+    device_reply(&state, session_id, result).await
+}
+
+#[tauri::command]
 async fn get_readings(
     state: State<'_, AppState>,
     session_id: u64,
@@ -240,6 +250,7 @@ fn main() {
             get_devices,
             get_spec,
             get_readings,
+            set_property,
             call_device
         ])
         .run(tauri::generate_context!())
