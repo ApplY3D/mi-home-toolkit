@@ -168,7 +168,7 @@ import { IconComponent } from '../icon/icon.component'
           <span>{{ notice }}</span>
           <button
             type="button"
-            class="btn btn-sm btn-circle btn-ghost"
+            class="btn btn-sm btn-circle"
             aria-label="Dismiss"
             (click)="auth.notice.set('')"
           >

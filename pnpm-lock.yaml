@@ -64,8 +64,8 @@ importers:
         specifier: 2.13.1
         version: 2.13.1
       daisyui:
-        specifier: 5.5.19
-        version: 5.5.19
+        specifier: 5.8.3
+        version: 5.8.3
       happy-dom:
         specifier: ^21.0.4
         version: 21.0.4
@@ -1808,8 +1808,8 @@ packages:
     resolution: {integrity: sha512-P7VMq265N8+Qgb8o6dPpyGgq4oPa8kLaLKOadQva5Tk+JwPALXRh9TIqN3U4moxXJIUFrMFbgqg9D54FuWpGgQ==}
     engines: {node: '>=20.19.0'}
 
-  daisyui@5.5.19:
-    resolution: {integrity: sha512-pbFAkl1VCEh/MPCeclKL61I/MqRIFFhNU7yiXoDDRapXN4/qNCoMxeCCswyxEEhqL5eiTTfwHvucFtOE71C9sA==}
+  daisyui@5.8.3:
+    resolution: {integrity: sha512-BCMsfKOgxxYWt4tYezGkn9VR/4IUqtnPFRSBvBjavI3n8sfk2t0CE1oGk4yQJSsd5x6beT1oGZt/WUvVeEP40g==}
 
   debug@4.4.3:
     resolution: {integrity: sha512-RGwwWnwQvkVfavKVt22FGLw+xYSdzARwm0ru6DhTVA3umU5hZc28V3kO4stgYryrTlLpuvgI9GiijltAjNbcqA==}
@@ -4042,7 +4042,7 @@ snapshots:
 
   css-what@8.1.0: {}
 
-  daisyui@5.5.19: {}
+  daisyui@5.8.3: {}
 
   debug@4.4.3:
     dependencies:
