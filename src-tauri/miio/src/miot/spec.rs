@@ -1,0 +1,260 @@
+use super::{code, identifier, parse_version, Unavailable};
+use serde::{Deserialize, Serialize, Serializer};
+use serde_json::{Number, Value};
+use std::collections::HashSet;
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Specification {
+    #[serde(rename(deserialize = "type"))]
+    pub urn: String,
+    #[serde(default, rename(deserialize = "description"))]
+    pub label: String,
+    pub services: Vec<Service>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Service {
+    pub iid: u32,
+    #[serde(rename(deserialize = "type"))]
+    pub urn: String,
+    #[serde(default, rename(deserialize = "description"))]
+    pub label: String,
+    #[serde(default)]
+    pub properties: Vec<Property>,
+    #[serde(default)]
+    pub actions: Vec<Action>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Property {
+    pub iid: u32,
+    #[serde(rename(deserialize = "type"))]
+    pub urn: String,
+    #[serde(default, rename(deserialize = "description"))]
+    pub label: String,
+    #[serde(default)]
+    pub format: String,
+    /// Recognized declarations only. Suppress write on ambiguous metadata.
+    /// This field alone cannot authorize a command.
+    #[serde(default)]
+    pub access: Vec<String>,
+    pub unit: Option<String>,
+    #[serde(
+        rename(deserialize = "value-range"),
+        serialize_with = "serialize_range"
+    )]
+    pub range: Option<[Number; 3]>,
+    #[serde(default, rename(deserialize = "value-list"))]
+    pub values: Vec<Choice>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Choice {
+    #[serde(serialize_with = "serialize_choice")]
+    pub value: Value,
+    #[serde(default, rename(deserialize = "description"))]
+    pub label: String,
+}
+
+// Both IPC paths pass through JavaScript JSON.parse. Keep integers exact
+// in Rust and use decimal text only where JS numbers would lose precision.
+const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+
+fn ipc_number(n: &Number) -> Value {
+    if !n.is_f64()
+        && n.as_i64()
+            .is_none_or(|v| v.unsigned_abs() > MAX_SAFE_INTEGER)
+    {
+        Value::String(n.to_string())
+    } else {
+        Value::Number(n.clone())
+    }
+}
+
+fn serialize_range<S: Serializer>(
+    range: &Option<[Number; 3]>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    range
+        .as_ref()
+        .map(|r| r.each_ref().map(ipc_number))
+        .serialize(serializer)
+}
+
+fn serialize_choice<S: Serializer>(value: &Value, serializer: S) -> Result<S::Ok, S::Error> {
+    match value {
+        Value::Number(n) => ipc_number(n).serialize(serializer),
+        _ => value.serialize(serializer),
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Action {
+    pub iid: u32,
+    #[serde(rename(deserialize = "type"))]
+    pub urn: String,
+    #[serde(default, rename(deserialize = "description"))]
+    pub label: String,
+    // References are PIIDs in this service. Absent is distinct from an
+    // explicit empty parameter list. Neither implies an executable action.
+    #[serde(rename(deserialize = "in"))]
+    pub inputs: Option<Vec<u32>>,
+    #[serde(rename(deserialize = "out"))]
+    pub outputs: Option<Vec<u32>>,
+}
+
+impl Specification {
+    pub(super) fn validate(mut self, expected: &str) -> Result<Self, Unavailable> {
+        if self.urn != expected || self.services.len() > 256 {
+            return Err(Unavailable);
+        }
+        if self.label.trim().is_empty() {
+            self.label = super::device_urn(expected)?.0.replace('-', " ");
+        }
+        unique(self.services.iter().map(|s| s.iid))?;
+        let mut count = 0;
+        for service in &mut self.services {
+            label(&service.urn, "service", &mut service.label)?;
+            unique(service.properties.iter().map(|p| p.iid))?;
+            unique(service.actions.iter().map(|a| a.iid))?;
+            count += service.properties.len() + service.actions.len();
+            for property in &mut service.properties {
+                label(&property.urn, "property", &mut property.label)?;
+                property.validate()?;
+            }
+            for action in &mut service.actions {
+                label(&action.urn, "action", &mut action.label)?;
+                for refs in [&action.inputs, &action.outputs].into_iter().flatten() {
+                    if refs.contains(&0) || refs.len() > 256 {
+                        return Err(Unavailable);
+                    }
+                }
+            }
+        }
+        if !(1..=2048).contains(&count) {
+            return Err(Unavailable);
+        }
+        Ok(self)
+    }
+}
+
+fn unique(ids: impl Iterator<Item = u32>) -> Result<(), Unavailable> {
+    let mut seen = HashSet::new();
+    for id in ids {
+        if id == 0 || !seen.insert(id) {
+            return Err(Unavailable);
+        }
+    }
+    Ok(())
+}
+
+// Component URNs are display metadata only. Public specs include dotted
+// names (pm2.5), bare type codes, and vendor suffixes such as ":1:1".
+fn label(urn: &str, kind: &str, label: &mut String) -> Result<(), Unavailable> {
+    if urn.len() > 256 {
+        return Err(Unavailable);
+    }
+    let mut fields = urn.split(':');
+    if fields.next() != Some("urn")
+        || !fields.next().is_some_and(identifier)
+        || fields.next() != Some(kind)
+    {
+        return Err(Unavailable);
+    }
+    let name = fields.next().ok_or(Unavailable)?;
+    if !name.split('.').all(identifier) || !fields.next().is_some_and(code) {
+        return Err(Unavailable);
+    }
+    if let Some(product) = fields.next() {
+        if !identifier(product)
+            || fields.next().and_then(parse_version).is_none()
+            || fields
+                .next()
+                .is_some_and(|s| s.len() > 64 || !identifier(s))
+            || fields.next().is_some()
+        {
+            return Err(Unavailable);
+        }
+    }
+    if label.trim().is_empty() {
+        *label = name.replace('-', " ");
+    }
+    Ok(())
+}
+
+impl Property {
+    fn validate(&mut self) -> Result<(), Unavailable> {
+        let format = self.format.as_str();
+        let numeric = matches!(
+            format,
+            "uint8" | "uint16" | "uint32" | "int8" | "int16" | "int32" | "int64" | "float"
+        );
+        let mut flags = HashSet::new();
+        if !self
+            .access
+            .iter()
+            .all(|s| matches!(s.as_str(), "read" | "write" | "notify") && flags.insert(s))
+        {
+            self.access
+                .retain(|s| matches!(s.as_str(), "read" | "notify"));
+            self.access.sort();
+            self.access.dedup();
+        }
+        if !numeric && !matches!(format, "bool" | "string") {
+            self.access.retain(|s| s != "write");
+        }
+        if let Some([min, max, step]) = &self.range {
+            let reversed = match (min.as_i64(), max.as_i64()) {
+                (Some(a), Some(b)) => a > b,
+                _ => min.as_f64() > max.as_f64(),
+            };
+            if reversed || !step.as_f64().is_some_and(|v| v > 0.) || !self.values.is_empty() {
+                return Err(Unavailable);
+            }
+            if !numeric || ![min, max, step].into_iter().all(|v| number_fits(format, v)) {
+                self.access.retain(|s| s != "write");
+            }
+        }
+        if self.values.len() > 512 {
+            return Err(Unavailable);
+        }
+        let mut seen = HashSet::new();
+        for choice in &self.values {
+            let valid = match &choice.value {
+                Value::Number(n) => number_fits(format, n),
+                Value::String(_) => format == "string",
+                Value::Bool(_) => format == "bool",
+                _ => return Err(Unavailable),
+            };
+            // Treat 1 and 1.0 as the same choice on both IPC targets.
+            let key = match choice.value.as_f64() {
+                Some(n) if n.abs() <= MAX_SAFE_INTEGER as f64 => Value::from(n + 0.0),
+                _ => choice.value.clone(),
+            };
+            if !valid || !seen.insert(key) {
+                self.access.retain(|s| s != "write");
+            }
+        }
+        Ok(())
+    }
+}
+
+fn number_fits(format: &str, number: &Number) -> bool {
+    if format == "int64" {
+        return number.is_i64();
+    }
+    let Some(n) = number.as_f64() else {
+        return false;
+    };
+    let (min, max) = match format {
+        "float" => return n.is_finite(),
+        "uint8" => (0., u8::MAX as f64),
+        "uint16" => (0., u16::MAX as f64),
+        "uint32" => (0., u32::MAX as f64),
+        "int8" => (i8::MIN as f64, i8::MAX as f64),
+        "int16" => (i16::MIN as f64, i16::MAX as f64),
+        "int32" => (i32::MIN as f64, i32::MAX as f64),
+        _ => return false,
+    };
+    n.fract() == 0. && (min..=max).contains(&n)
+}

@@ -5,11 +5,13 @@ import {
   effect,
   inject,
   input,
+  linkedSignal,
   output,
   signal,
   untracked,
 } from '@angular/core'
 import { Device } from '../types'
+import { DeviceDetailsComponent } from './device-details.component'
 import { CommonModule } from '@angular/common'
 import { deviceToImageMap } from '../constants'
 import { IconComponent } from '../icon/icon.component'
@@ -42,12 +44,16 @@ import { injectQuery } from '@tanstack/angular-query-experimental'
             }
           </div>
         </figure>
-        <div class="card-body">
-          <h2 class="card-title">
-            {{ device.name }}
+        <div class="card-body min-w-0">
+          <h2 class="card-title flex-wrap">
+            <span class="wrap-anywhere">{{ device.name }}</span>
+            <span class="badge badge-sm" [class.badge-success]="device.isOnline">
+              {{ device.isOnline ? 'Online' : 'Offline' }}
+            </span>
 
             <div class="tooltip self-start" data-tip="Refresh">
               <button
+                aria-label="Refresh device"
                 (click)="refreshDevice()"
                 class="btn btn-sm btn-circle btn-outline"
               >
@@ -58,6 +64,7 @@ import { injectQuery } from '@tanstack/angular-query-experimental'
             <div class="tooltip self-start" data-tip="Execute command">
               @if (device.isOnline) {
                 <button
+                  aria-label="Execute command"
                   (click)="executeCommand.emit()"
                   class="btn btn-sm btn-circle btn-outline"
                 >
@@ -69,18 +76,12 @@ import { injectQuery } from '@tanstack/angular-query-experimental'
           @if ((source() === 'query' && deviceQuery.isError()) || lanModeError()) {
             <p role="alert" class="text-error">Device request failed. Refresh to check its status.</p>
           }
-          <p>ID: {{ device.did }}</p>
-          <p>IP: {{ device.localip }}</p>
-          <p>MAC: {{ device.mac }}</p>
-          <p>Model: {{ device.model }}</p>
-          <p>Token: {{ device.token }}</p>
-
           @if (lanModeAvailable()) {
             <label
               class="label cursor-pointer justify-start text-inherit"
               (click)="lanModeChange()"
             >
-              LAN Mode
+              LAN Control
 
               @if (lanModeLoading()) {
                 <span class="loading loading-spinner loading-md"></span>
@@ -94,6 +95,17 @@ import { injectQuery } from '@tanstack/angular-query-experimental'
               }
             </label>
           }
+          <button
+            type="button"
+            class="btn btn-sm btn-ghost self-start"
+            [attr.aria-expanded]="detailsOpen()"
+            (click)="detailsOpen.set(!detailsOpen())"
+          >
+            Details
+          </button>
+          @if (detailsOpen()) {
+            <app-device-details [device]="device" />
+          }
         </div>
       </div>
     }
@@ -104,7 +116,7 @@ import { injectQuery } from '@tanstack/angular-query-experimental'
     }
   `,
   changeDetection: ChangeDetectionStrategy.Eager,
-  imports: [CommonModule, IconComponent, FormsModule],
+  imports: [CommonModule, IconComponent, FormsModule, DeviceDetailsComponent],
 })
 export class DeviceComponent {
   miService = inject(MiService)
@@ -135,6 +147,10 @@ export class DeviceComponent {
   deviceComputed = computed(() =>
     this.source() === 'input' ? this.device() : this.deviceQuery.data() ?? this.device()
   )
+  // Destroy the disclosure (including its token and pending spec view)
+  // whenever the list or a card refresh replaces the device.
+  detailsOpen = linkedSignal({ source: this.deviceComputed, computation: () => false })
+
   async refreshDevice() {
     const device = this.device()
     await this.deviceQuery.refetch()

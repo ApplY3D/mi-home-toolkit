@@ -1,5 +1,6 @@
 use crate::accounts::{Backend, Prepared, Storage, Write};
 use miio::accounts::{Account, AccountStore, Index, Status};
+use miio::miot::{Catalog, Specification};
 use miio::{
     Answer, Challenge, Device, HttpTransport, LoginIssue, MiCloudProtocol, QrProgress,
     RenewalError, ReqwestTransport, SessionExpired,
@@ -176,6 +177,7 @@ impl<T: HttpTransport> Inner<T> {
 #[derive(Clone)]
 pub struct AppState<T: HttpTransport = ReqwestTransport> {
     transport: T,
+    catalog: Arc<Catalog>,
     inner: Arc<Mutex<Inner<T>>>,
     storage: Storage,
 }
@@ -187,6 +189,7 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
         Self {
             storage,
             transport,
+            catalog: Arc::default(),
             inner: Arc::new(Mutex::new(Inner {
                 frontend: 0,
                 sequence: 0,
@@ -719,6 +722,20 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
             }
         }
         Ok(self.inner.lock().unwrap().session(info.id)?.info.clone())
+    }
+
+    // Gate delivery on the current session, but never sign, renew or touch
+    // the verified inventory for a public lookup.
+    pub async fn get_spec(
+        &self,
+        id: u64,
+        model: &str,
+        spec_type: Option<&str>,
+    ) -> Result<Option<Specification>> {
+        self.inner.lock().unwrap().session(id)?;
+        let spec = self.catalog.lookup(&self.transport, model, spec_type).await;
+        self.inner.lock().unwrap().session(id)?;
+        spec.map_err(|_| CommandError::RequestFailed)
     }
 
     pub async fn get_devices(&self, id: u64) -> Result<Vec<Device>> {

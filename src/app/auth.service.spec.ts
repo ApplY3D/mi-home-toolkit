@@ -380,6 +380,145 @@ describe('desktop sign-in and devices', () => {
     await expect.poll(() => dialog.querySelector('[role=alert]')).toBeNull()
   })
 
+  const lamp = {
+    did: 'dummy-id', name: 'Desk lamp', model: 'dummy.light.demo', isOnline: true,
+    localip: '192.0.2.1', mac: '02:00:00:00:00:01', token: 'dummy-device-token',
+    spec_type: 'urn:miot-spec-v2:device:light:0000A001:dummy-demo:1',
+  }
+  const metadata = {
+    urn: lamp.spec_type,
+    label: 'Published lamp',
+    services: [{
+      iid: 2,
+      label: 'Left light',
+      properties: [{
+        iid: 3, label: 'Brightness', unit: 'percentage', format: 'uint8',
+        access: ['read', 'write'], range: [1, 100, 1], values: [],
+      }, {
+        iid: 4, label: 'Mode', format: 'uint8', access: ['read'],
+        values: [{ value: 0, label: 'Day' }, { value: 2, label: 'Night' }],
+      }],
+      actions: [{ iid: 1, label: 'Apply', inputs: [4, 3], outputs: [] }],
+    }],
+  }
+
+  async function renderLamp(device = lamp) {
+    ipc.mockReturnValueOnce(first).mockReturnValueOnce([device])
+    await auth.login(credentials)
+    const fixture = TestBed.createComponent(DevicesPageComponent)
+    const page: HTMLElement = fixture.nativeElement
+    await expect.poll(() => page.textContent).toContain(device.name)
+    return { fixture, page }
+  }
+
+  it('keeps everyday controls visible and resets the explicit token reveal on close', async () => {
+    const { fixture, page } = await renderLamp({ ...lamp, model: 'yeelink.light.demo' })
+    expect(page.textContent).toContain('Online')
+    expect(page.textContent).toContain('LAN Control')
+    expect(page.querySelector('button[aria-label="Execute command"]')).toBeTruthy()
+    const details = button(page, 'Details')
+    expect(details.getAttribute('aria-expanded')).toBe('false')
+    for (const field of [lamp.did, lamp.mac, lamp.localip, 'yeelink.light.demo', lamp.token]) {
+      expect(page.textContent).not.toContain(field)
+    }
+    details.click()
+    await fixture.whenStable()
+    expect(details.getAttribute('aria-expanded')).toBe('true')
+    for (const field of [lamp.did, lamp.mac, lamp.localip, 'yeelink.light.demo']) {
+      expect(page.textContent).toContain(field)
+    }
+    expect(page.textContent).not.toContain(lamp.token)
+    const reveal = button(page, 'Reveal token')
+    expect(reveal.getAttribute('aria-expanded')).toBe('false')
+    reveal.click()
+    await fixture.whenStable()
+    expect(reveal.getAttribute('aria-expanded')).toBe('true')
+    expect(page.textContent).toContain(lamp.token)
+    details.click()
+    await fixture.whenStable()
+    details.click()
+    await fixture.whenStable()
+    expect(page.textContent).not.toContain(lamp.token)
+    expect(button(page, 'Reveal token').getAttribute('aria-expanded')).toBe('false')
+    expect(ipc.mock.calls.map(([cmd]) => cmd)).toEqual(['login', 'get_devices', 'call_device'])
+  })
+
+  it('inspects published service metadata only on request, even for an offline device', async () => {
+    const { fixture, page } = await renderLamp({ ...lamp, isOnline: false })
+    expect(page.textContent).toContain('Offline')
+    const lookup = pending<unknown>()
+    ipc.mockReturnValueOnce(lookup.promise)
+    button(page, 'Details').click()
+    await fixture.whenStable()
+    expect(ipc).toHaveBeenCalledTimes(2)
+    button(page, 'View MIoT capabilities').click()
+    await expect.poll(() => page.textContent).toContain('Loading published')
+    expect(ipc).toHaveBeenLastCalledWith('get_spec', {
+      sessionId: first.id, model: lamp.model, specType: lamp.spec_type,
+    })
+    lookup.resolve(metadata)
+    await fixture.whenStable()
+    for (const field of ['unverified', lamp.spec_type, 'Left light', 'SIID 2', 'PIID 3',
+      'Published access · read / write', 'percentage', '1 to 100, step 1', '0 Day', '2 Night', 'AIID 1',
+      'Input PIIDs · 4, 3', 'Output PIIDs · None']) {
+      expect(page.textContent).toContain(field)
+    }
+    expect(page.querySelector('section input, section button')).toBeNull()
+    expect(ipc).toHaveBeenCalledTimes(3)
+  })
+
+  it('separates an unavailable catalog from an unsupported model and retries explicitly', async () => {
+    const { fixture, page } = await renderLamp()
+    ipc.mockRejectedValueOnce('secret').mockReturnValueOnce(null)
+    button(page, 'Details').click()
+    await fixture.whenStable()
+    button(page, 'View MIoT capabilities').click()
+    await expect.poll(() => page.textContent).toContain('Specification unavailable')
+    expect(page.textContent).not.toContain('secret')
+    button(page, 'Retry').click()
+    await expect.poll(() => page.textContent).toContain('No published MIoT specification')
+    expect(page.textContent).not.toContain('Retry')
+    expect(auth.session()).toEqual(first)
+    expect(ipc.mock.calls.map(([cmd]) => cmd)).toEqual(['login', 'get_devices', 'get_spec', 'get_spec'])
+  })
+
+  for (const change of ['card refresh', 'region', 'account', 'logout']) {
+    it(`drops a revealed token and late specification after ${change}`, async () => {
+      const { fixture, page } = await renderLamp()
+      const lookup = pending<unknown>()
+      const replacement = { ...lamp, name: 'New lamp', token: 'replacement-token' }
+      ipc.mockReturnValueOnce(lookup.promise)
+      button(page, 'Details').click()
+      await fixture.whenStable()
+      button(page, 'Reveal token').click()
+      button(page, 'View MIoT capabilities').click()
+      await expect.poll(() => page.textContent).toContain('Loading published')
+      expect(page.textContent).toContain(lamp.token)
+      if (change === 'card refresh') {
+        ipc.mockReturnValueOnce([replacement])
+        page.querySelector<HTMLButtonElement>('app-device [data-tip="Refresh"] button')!.click()
+      } else if (change === 'logout') {
+        await auth.logout()
+      } else {
+        ipc.mockReturnValueOnce(second).mockReturnValueOnce([replacement])
+        if (change === 'region') await auth.setCountry(first.id, 'us')
+        else await auth.login(credentials)
+      }
+      await expect.poll(() => page.textContent).not.toContain(lamp.name)
+      lookup.resolve(metadata)
+      await fixture.whenStable()
+      expect(page.querySelector('app-device-details')).toBeNull()
+      if (change !== 'logout') {
+        await expect.poll(() => page.textContent).toContain(replacement.name)
+        button(page, 'Details').click()
+        await fixture.whenStable()
+      }
+      for (const field of [lamp.token, replacement.token, metadata.label]) {
+        expect(page.textContent).not.toContain(field)
+      }
+    })
+  }
+
   it('hides device details when a refresh no longer finds the device', async () => {
     const old = { did: '1', name: 'Removed device', model: 'dummy', isOnline: true }
     ipc.mockReturnValueOnce(first).mockReturnValueOnce([old]).mockReturnValueOnce([])

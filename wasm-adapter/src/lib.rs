@@ -90,6 +90,11 @@ enum Command {
         session_id: u32,
         country: String,
     },
+    GetSpec {
+        session_id: u32,
+        model: String,
+        spec_type: Option<String>,
+    },
     GetDevices {
         session_id: u32,
     },
@@ -219,6 +224,7 @@ impl State {
 #[wasm_bindgen]
 #[derive(Default)]
 pub struct Browser {
+    catalog: miio::miot::Catalog,
     state: RefCell<State>,
 }
 
@@ -299,6 +305,19 @@ impl Browser {
                     state.attempt = None;
                 }
                 state.publish(session.owner, session.client, country)
+            }
+            Command::GetSpec {
+                session_id,
+                model,
+                spec_type,
+            } => {
+                self.state.borrow().session(session_id)?;
+                let spec = self
+                    .catalog
+                    .lookup(&BrowserTransport, &model, spec_type.as_deref())
+                    .await;
+                self.state.borrow().session(session_id)?;
+                output(&spec.map_err(|_| RequestFailed)?)
             }
             Command::GetDevices { session_id } => {
                 {

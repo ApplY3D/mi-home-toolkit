@@ -7,6 +7,7 @@ mod e2e_login_no_2fa;
 mod e2e_login_qr;
 mod e2e_login_wrong_password_captcha;
 mod e2e_login_wrong_password_no_captcha;
+mod e2e_miot;
 mod e2e_renewal;
 mod fixtures;
 mod login;

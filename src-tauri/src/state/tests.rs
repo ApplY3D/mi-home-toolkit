@@ -1170,5 +1170,39 @@ async fn late_cancel_waits_for_the_index_result_before_reporting_a_saved_account
     app.check_records(&[]).await;
 }
 
+#[tokio::test]
+async fn public_spec_is_unsigned_and_a_region_change_rejects_its_late_reply() {
+    let mut app = TestApp::new().await;
+    let id = app.authenticate(attempt(1)).await.id;
+    let state = app.state.clone();
+    let task = tokio::spawn(async move { state.get_spec(id, "dummy.light.demo", None).await });
+    let (index, send) = app.next().await;
+    assert_eq!(index.url, "https://miot-spec.org/miot-spec-v2/instances");
+    assert_eq!(index.query, [("status".into(), "released".into())]);
+    assert!(index.headers.is_empty());
+    let urn = "urn:miot-spec-v2:device:light:0000A001:dummy-demo:1";
+    let catalog = json!({"instances":[{"model":"dummy.light.demo","version":1,"type":urn}]});
+    assert!(send.send(response(&catalog.to_string())).is_ok());
+    let (spec, send) = app.next().await;
+    assert_eq!(spec.url, "https://miot-spec.org/miot-spec-v2/instance");
+    assert_eq!(spec.query, [("type".into(), urn.into())]);
+    assert!(spec.headers.is_empty());
+    let next = app.state.set_country(id, "us".into()).await.unwrap();
+    assert!(send.send(response(r#"{
+        "type":"urn:miot-spec-v2:device:light:0000A001:dummy-demo:1",
+        "services":[{"iid":2,"type":"urn:miot-spec-v2:service:light:00007802:dummy-demo:1",
+        "actions":[{"iid":1,"type":"urn:miot-spec-v2:action:toggle:00002811:dummy-demo:1","in":[],"out":[]}]}]
+    }"#)).is_ok());
+    assert!(matches!(bounded(task).await.unwrap(), Err(StaleSession)));
+    let cached = app
+        .state
+        .get_spec(next.id, "dummy.light.demo", Some(urn))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(cached.services[0].actions[0].label, "toggle");
+    assert!(app.requests.try_recv().is_err());
+}
+
 mod qr;
 mod renewal;

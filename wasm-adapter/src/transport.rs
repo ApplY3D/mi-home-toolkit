@@ -10,8 +10,8 @@ use url::{form_urlencoded, Position, Url};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{
-    AbortController, Headers, RequestCache, RequestCredentials, RequestInit, RequestRedirect,
-    Response,
+    AbortController, Headers, ReadableStreamDefaultReader, ReadableStreamReadResult, RequestCache,
+    RequestCredentials, RequestInit, RequestRedirect, Response,
 };
 
 #[derive(Default)]
@@ -63,14 +63,17 @@ impl HttpTransport for BrowserTransport {
     type Jar = LoginCookies;
 
     async fn execute(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
+        let limit = request.response_limit;
         let (url, init) = prepare(request).map_err(|_| TransportError::Request)?;
         let controller = AbortController::new().map_err(|_| TransportError::Request)?;
         init.set_signal(Some(&controller.signal()));
         let mut pending = Pending(Some(controller));
         tokio::select! {
             biased;
-            result = exchange(&url, &init) => {
-                pending.0 = None;
+            result = exchange(&url, &init, limit) => {
+                if result.is_ok() || limit.is_none() {
+                    pending.0 = None;
+                }
                 result
             }
             _ = sleep(Duration::from_secs(30)) => Err(TransportError::Timeout),
@@ -127,16 +130,53 @@ fn prepare(request: HttpRequest) -> Result<(String, RequestInit), JsValue> {
     Ok((url, init))
 }
 
-async fn exchange(url: &str, init: &RequestInit) -> Result<HttpResponse, TransportError> {
+// Bound decoded bytes even without Content-Length. Pending aborts the
+// fetch if the stream is too large or stalls before the last chunk.
+async fn limited_body(response: &Response, limit: usize) -> Result<Vec<u8>, TransportError> {
+    let stream = response.body().ok_or(TransportError::Response)?;
+    let reader: ReadableStreamDefaultReader = stream.get_reader().unchecked_into();
+    let mut body = Vec::new();
+    loop {
+        let result: ReadableStreamReadResult = JsFuture::from(reader.read())
+            .await
+            .map_err(|_| TransportError::Response)?
+            .unchecked_into();
+        if result.get_done() == Some(true) {
+            return Ok(body);
+        }
+        let chunk: Uint8Array = result
+            .get_value()
+            .dyn_into()
+            .map_err(|_| TransportError::Response)?;
+        let offset = body.len();
+        let len = chunk.length() as usize;
+        if len > limit - offset {
+            return Err(TransportError::Response);
+        }
+        body.resize(offset + len, 0);
+        chunk.copy_to(&mut body[offset..]);
+    }
+}
+
+async fn exchange(
+    url: &str,
+    init: &RequestInit,
+    limit: Option<usize>,
+) -> Result<HttpResponse, TransportError> {
     let response = fetch(url, init)
         .await
         .map_err(|_| TransportError::Connection)?;
-    let buffer = response
-        .array_buffer()
-        .map_err(|_| TransportError::Response)?;
-    let bytes = JsFuture::from(buffer)
-        .await
-        .map_err(|_| TransportError::Response)?;
+    let body = if let Some(limit) = limit {
+        limited_body(&response, limit).await?
+    } else {
+        let buffer = response
+            .array_buffer()
+            .map_err(|_| TransportError::Response)?;
+        let bytes = JsFuture::from(buffer)
+            .await
+            .map_err(|_| TransportError::Response)?;
+        Uint8Array::new(&bytes).to_vec()
+    };
     let fields: Vec<(String, String)> =
         serde_wasm_bindgen::from_value(Array::from(&response.headers().entries()).into())
             .map_err(|_| TransportError::Response)?;
@@ -163,6 +203,6 @@ async fn exchange(url: &str, init: &RequestInit) -> Result<HttpResponse, Transpo
     Ok(HttpResponse {
         status,
         headers,
-        body: Uint8Array::new(&bytes).to_vec(),
+        body,
     })
 }
