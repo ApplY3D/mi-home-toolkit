@@ -7,19 +7,23 @@ import { IconComponent } from '../icon/icon.component'
 
 @Component({
   template: `
-    <form class="flex flex-col gap-2 w-80" (ngSubmit)="login()" [formGroup]="form">
+    <form
+      class="flex w-full max-w-80 flex-col gap-2"
+      (ngSubmit)="login()"
+      [formGroup]="form"
+    >
       @if (!auth.qr() && auth.supportsSavedAccounts && auth.accounts().length) {
         <fieldset
-          class="flex flex-col gap-2"
+          class="flex min-w-0 flex-col gap-2"
           [disabled]="auth.loading() || !!auth.forgetting()"
         >
           <legend class="font-semibold mb-2">Saved accounts</legend>
           @for (account of auth.accounts(); track account.id) {
             @let active = account.id === auth.session()?.account;
-            <div class="flex items-center gap-2">
+            <div class="flex flex-wrap items-center justify-end gap-2">
               <button
                 type="button"
-                class="btn flex-1 justify-between"
+                class="btn h-auto min-h-10 min-w-0 max-w-full grow basis-40 flex-wrap justify-between py-2 whitespace-normal wrap-anywhere disabled:text-base-content/60"
                 [disabled]="account.status !== 'Ready' || active"
                 (click)="auth.restore(account.id)"
               >
@@ -42,7 +46,7 @@ import { IconComponent } from '../icon/icon.component'
               </button>
               <button
                 type="button"
-                class="btn btn-ghost btn-sm"
+                class="btn btn-ghost btn-sm disabled:text-base-content/60"
                 [disabled]="active"
                 (click)="auth.forget(account.id)"
               >
@@ -55,7 +59,9 @@ import { IconComponent } from '../icon/icon.component'
             computer.
           </p>
         </fieldset>
-        <div class="divider text-sm">Sign in to another account</div>
+        <div class="divider h-auto min-h-4 text-center text-sm whitespace-normal">
+          Sign in to another account
+        </div>
       }
       @if (auth.qr(); as qr) {
         <section class="flex flex-col gap-3 text-center">
@@ -92,7 +98,7 @@ import { IconComponent } from '../icon/icon.component'
         </section>
       } @else {
         <fieldset
-          class="flex flex-col gap-2"
+          class="flex min-w-0 flex-col gap-2"
           [disabled]="auth.loading() || !!auth.forgetting()"
         >
           <label class="input flex items-center gap-2">
@@ -124,7 +130,7 @@ import { IconComponent } from '../icon/icon.component'
           </select>
 
           @if (auth.supportsSavedAccounts) {
-            <label class="label my-1">
+            <label class="label my-1 whitespace-normal">
               <input
                 class="checkbox checkbox-sm"
                 type="checkbox"
@@ -190,7 +196,7 @@ import { IconComponent } from '../icon/icon.component'
         (onClose)="auth.cancel(prompt)"
         (close)="auth.cancel(prompt)"
       >
-        <div class="modal-box w-auto flex flex-col gap-4">
+        <div class="modal-box flex min-w-0 max-w-sm flex-col gap-4 p-4 sm:p-6">
           @let challenge = prompt.challenge;
           @if (challenge.kind === 'ChooseDelivery') {
             <h3 class="font-bold text-lg">Send a verification code</h3>
@@ -262,15 +268,7 @@ import { IconComponent } from '../icon/icon.component'
       </dialog>
     }
   `,
-  styles: `
-    :host {
-      display: flex;
-      flex-direction: column;
-      min-height: 100%;
-      justify-content: center;
-      align-items: center;
-    }
-  `,
+  host: { class: 'flex min-h-full flex-col items-center justify-center p-3' },
   changeDetection: ChangeDetectionStrategy.Eager,
   imports: [IconComponent, ReactiveFormsModule, DialogDirective, RouterLink],
 })

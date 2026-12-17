@@ -30,17 +30,11 @@ export class MiService {
     if (this.auth.session()?.id !== sessionId) throw new CommandError('StaleSession')
     const request = { ...args, sessionId }
     try {
-      let result: T
-      if (this.auth.supportsSavedAccounts) {
-        const reply = await command<DeviceReply<T>>(name, request)
-        void this.auth.syncAccount(sessionId, reply.session)
-        if ('Err' in reply.result) throw new CommandError('CommandInterrupted')
-        result = reply.result.Ok
-      } else {
-        result = await command<T>(name, request)
-      }
+      const reply = await command<DeviceReply<T>>(name, request)
+      void this.auth.syncAccount(sessionId, reply.session)
+      if ('Err' in reply.result) throw new CommandError('CommandInterrupted')
       if (this.auth.session()?.id !== sessionId) throw new CommandError('StaleSession')
-      return result
+      return reply.result.Ok
     } catch (error) {
       if (error instanceof CommandError && error.kind === 'SessionExpired') {
         await this.auth.expire(sessionId, error)

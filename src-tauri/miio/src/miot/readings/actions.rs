@@ -22,6 +22,8 @@ pub enum ActionKind {
 #[derive(Serialize)]
 pub struct ActionControl {
     pub kind: ActionKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub playback: Option<String>,
     pub aiid: u32,
     pub label: String,
     pub inputs: Vec<ActionInput>,
@@ -219,8 +221,15 @@ pub(super) fn issue(
                 });
             let ticket = Uuid::new_v4().to_string();
             tickets.insert((s.iid, a.iid), ticket.clone());
+            // Only expose a transport icon for an already verified playback
+            // signature. The UI never has to interpret translated labels.
+            let playback = match kind {
+                ActionKind::Playback => a.urn.split(':').nth(3).map(str::to_owned),
+                _ => None,
+            };
             services[index].actions.push(ActionControl {
                 kind,
+                playback,
                 aiid: a.iid,
                 label: a.label.clone(),
                 inputs,

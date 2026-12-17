@@ -69,6 +69,18 @@ export type Control = {
 }
 
 export type Reading = {
+  hint?:
+    | 'Power'
+    | 'Brightness'
+    | 'Temperature'
+    | 'Rgb'
+    | 'Speed'
+    | 'Mode'
+    | 'AirTemperature'
+    | 'Humidity'
+    | 'Battery'
+    | 'Status'
+    | 'Volume'
   piid: number
   label: string
   format: string
@@ -120,6 +132,7 @@ export type Readings =
 
 export type ActionControl = {
   kind: 'Identify' | 'Playback' | 'Adjust' | 'Transition'
+  playback?: 'previous' | 'play' | 'pause' | 'next'
   aiid: number
   label: string
   ticket: string

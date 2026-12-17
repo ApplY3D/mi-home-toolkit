@@ -1,13 +1,16 @@
 import {
   afterRenderEffect,
   Component,
+  computed,
   ElementRef,
   input,
   linkedSignal,
   output,
   viewChild,
 } from '@angular/core'
-import type { ActionControl, ActionRequest, Device, ReadingService } from '../types'
+import type { DeviceControls } from './device-controls'
+import { immediate } from './device-view'
+import type { ActionControl, ActionRequest, ReadingService } from '../types'
 
 type Draft = {
   action: ActionControl
@@ -18,126 +21,146 @@ type Draft = {
 @Component({
   selector: 'app-device-actions',
   template: `
-    <div class="mt-2 flex flex-wrap gap-2">
-      @for (action of service().actions; track action.aiid) {
+    <div
+      class="flex flex-wrap items-center justify-evenly gap-2"
+      [class.rounded-3xl]="playback()"
+      [class.bg-base-200]="playback()"
+      [class.p-1]="playback()"
+    >
+      @for (action of actions(); track action.aiid) {
         <button
           #trigger
           type="button"
-          class="btn btn-sm btn-outline aria-disabled:opacity-60"
-          aria-haspopup="dialog"
-          [attr.aria-disabled]="blocked()"
-          [attr.aria-busy]="sending() === action.aiid"
+          class="btn btn-ghost h-auto min-h-11 max-w-full rounded-full px-3 py-2 whitespace-normal wrap-anywhere aria-disabled:opacity-60"
+          [class.btn-circle]="playback()"
+          [class.bg-base-100]="action.playback === 'play' || action.playback === 'pause'"
+          [class.bg-base-200]="!playback()"
+          [class.grow]="!playback()"
+          [attr.title]="action.playback ? action.label : null"
+          [attr.aria-disabled]="blocked() || !!selected()"
+          [attr.aria-expanded]="immediate(action) ? null : selected()?.action === action"
           (click)="open(action, trigger)"
         >
-          {{ action.label }}{{ action.kind === 'Transition' ? ' gradually' : '' }}
+          @if (action.playback; as key) {
+            <svg class="size-5" aria-hidden="true" viewBox="0 0 24 24" fill="currentColor">
+              <path [attr.d]="icons[key]" />
+            </svg>
+            <span class="sr-only">{{ action.label }}</span>
+          } @else if (action.kind === 'Identify') {
+            <svg
+              class="size-5 shrink-0"
+              aria-hidden="true"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              viewBox="0 0 24 24"
+            >
+              <circle cx="12" cy="12" r="7" />
+              <path d="M12 2v4m0 12v4M2 12h4m12 0h4" />
+              <circle cx="12" cy="12" r="2" fill="currentColor" />
+            </svg>
+            Locate (may sound)
+          } @else {
+            {{ action.label }}{{ action.kind === 'Transition' ? ' gradually' : '' }}
+          }
         </button>
       }
     </div>
-    @let draft = selected();
-    <dialog
-      #dialog
-      class="modal not-open:hidden"
-      [attr.aria-label]="draft ? draft.action.label + ' · ' + device().name : null"
-      (cancel)="$event.preventDefault(); close()"
-      (click)="onDialogClick($event)"
-    >
-      @if (draft) {
-        @let action = draft.action;
-        <div class="modal-box space-y-3">
-          <h3 class="text-lg font-bold">{{ action.label }} · {{ device().name }}</h3>
-          <p>{{ device().model }} · ID ending in {{ device().did.slice(-4) }}</p>
-          <p>{{ service().label }} · SIID {{ service().siid }} · AIID {{ action.aiid }}</p>
-          @switch (action.kind) {
-            @case ('Identify') {
-              <p>The device may make a sound or flash.</p>
+    @if (selected(); as draft) {
+      @let action = draft.action;
+      <section
+        #form
+        class="mt-3 space-y-3 rounded-box bg-base-200 p-3"
+        (keydown.escape)="$event.preventDefault(); close()"
+      >
+        <h4 class="font-semibold">{{ action.label }} · {{ service().label }}</h4>
+        @for (param of draft.fields; track param) {
+          @let range = param.domain;
+          <label class="block">
+            {{ param.label }} ({{ param.unit }})
+            @if (options(range); as values) {
+              <select
+                class="select w-full"
+                #choice
+                required
+                (change)="param.value = amount(choice.value)"
+              >
+                <option value="" disabled selected>Choose amount</option>
+                @for (value of values; track value) {
+                  <option [value]="value">{{ value }}</option>
+                }
+              </select>
+            } @else {
+              <input
+                #field
+                class="input w-full"
+                type="number"
+                required
+                [min]="range.min"
+                [max]="range.max"
+                [step]="range.step"
+                (input)="param.value = field.valueAsNumber"
+              />
+              <span class="text-xs">
+                {{ range.min }} to {{ range.max }}, step {{ range.step }}
+              </span>
             }
-            @case ('Playback') {
-              <p>This request may affect other listeners.</p>
-            }
-            @case ('Adjust') {
-              <p>Choose how much to change the current setting.</p>
-            }
-            @case ('Transition') {
-              <p>Choose a target and how long the change should take.</p>
-            }
-          }
-          @for (param of draft.fields; track param) {
-            @let range = param.domain;
-            <label class="block">
-              {{ param.label }} ({{ param.unit }})
-              @if (options(range); as values) {
-                <select
-                  class="select w-full"
-                  #choice
-                  required
-                  (change)="param.value = amount(choice.value)"
-                >
-                  <option value="" disabled selected>Choose amount</option>
-                  @for (value of values; track value) {
-                    <option [value]="value">{{ value }}</option>
-                  }
-                </select>
-              } @else {
-                <input
-                  #field
-                  class="input w-full"
-                  type="number"
-                  required
-                  [min]="range.min"
-                  [max]="range.max"
-                  [step]="range.step"
-                  (input)="param.value = field.valueAsNumber"
-                />
-                <span class="text-xs">
-                  {{ range.min }} to {{ range.max }}, step {{ range.step }}
-                </span>
-              }
-            </label>
-          }
-          <div class="modal-action">
-            <button type="button" class="btn btn-ghost" (click)="close()">Cancel</button>
-            <button
-              type="button"
-              class="btn btn-primary"
-              [disabled]="!valid(draft)"
-              (click)="confirm(draft)"
-            >
-              Confirm {{ action.label }}
-            </button>
-          </div>
+          </label>
+        }
+        <div class="flex flex-wrap justify-end gap-2">
+          <button type="button" class="btn btn-ghost" (click)="close()">Cancel</button>
+          <button
+            type="button"
+            class="btn btn-primary h-auto min-h-10 max-w-full shrink py-2 whitespace-normal wrap-anywhere disabled:text-base-content/60"
+            [disabled]="!valid(draft)"
+            (click)="confirm(draft)"
+          >
+            Confirm {{ action.label }}
+          </button>
         </div>
-      }
-    </dialog>
+      </section>
+    }
   `,
 })
 export class DeviceActionsComponent {
   service = input.required<ReadingService>()
-  device = input.required<Device>()
-  blocked = input.required<boolean>()
-  sending = input<number>()
+  icons = {
+    previous: 'M5 5h3v14H5zm14 0v14L8 12z',
+    play: 'M6 3v18l15-9z',
+    pause: 'M5 4h5v16H5zm9 0h5v16h-5z',
+    next: 'M16 5h3v14h-3zM5 5v14l11-7z',
+  }
+  playback = computed(() => this.service().actions?.every((a) => !!a.playback))
+  actions = computed(() => {
+    const actions = this.service().actions?.filter((action) => action.ticket) ?? []
+    if (!this.playback()) return actions
+    const rank = (a: ActionControl) => Object.keys(this.icons).indexOf(a.playback!)
+    return [...actions].sort((a, b) => rank(a) - rank(b))
+  })
+  immediate = immediate
+  card = input.required<DeviceControls>()
+  blocked = computed(() => this.card().busy())
   run = output<ActionRequest>()
   selected = linkedSignal({
-    source: () => [this.service(), this.device(), this.blocked()],
+    source: () => [this.service(), this.blocked()],
     computation: (): Draft | null => null,
   })
-  private dialog = viewChild.required<ElementRef<HTMLDialogElement>>('dialog')
+  private form = viewChild<ElementRef<HTMLElement>>('form')
 
   constructor() {
-    // A dismissal and another opening can share one render. Track the
-    // draft itself and wait until its fields are mounted before showing it.
     afterRenderEffect(() => {
-      const dialog = this.dialog().nativeElement
-      if (!this.selected()) {
-        if (dialog.open) dialog.close()
-        return
-      }
-      dialog.showModal()
-      dialog.querySelector<HTMLElement>('input, select, button')?.focus()
+      if (this.selected())
+        this.form()?.nativeElement.querySelector<HTMLElement>('input, select, button')?.focus()
     })
   }
 
   open(action: ActionControl, opener: HTMLButtonElement) {
-    if (this.blocked() || this.selected()) return
+    if (this.blocked() || this.selected() || !this.service().actions?.includes(action)) return
+    if (immediate(action)) {
+      this.run.emit({ action, inputs: [] })
+      return
+    }
+    if (!this.card().beginEdit(this.cancel)) return
     this.selected.set({
       action,
       opener,
@@ -145,20 +168,19 @@ export class DeviceActionsComponent {
     })
   }
 
-  onDialogClick(event: MouseEvent) {
-    if (event.target === event.currentTarget) this.close()
+  cancel = () => {
+    this.card().endEdit(this.cancel)
+    this.selected.set(null)
+  }
+
+  ngOnDestroy() {
+    this.card().endEdit(this.cancel)
   }
 
   close() {
-    const dialog = this.dialog().nativeElement
     const draft = this.selected()
-    if (!draft || !dialog.open) return
-    const restore =
-      dialog.contains(document.activeElement) || document.activeElement === document.body
-    this.selected.set(null)
-    dialog.close()
-    // A pointer click need not have focused the opener before showModal.
-    if (restore && draft.opener.isConnected) draft.opener.focus()
+    this.cancel()
+    draft?.opener.focus()
   }
 
   options({ min, max, step }: ActionControl['inputs'][number]['domain']) {
@@ -185,7 +207,7 @@ export class DeviceActionsComponent {
   }
 
   confirm(draft: Draft) {
-    if (!this.dialog().nativeElement.open || !this.valid(draft)) return
+    if (!this.valid(draft)) return
     this.close()
     this.run.emit({
       action: draft.action,

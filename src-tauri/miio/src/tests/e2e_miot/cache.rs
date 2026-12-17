@@ -947,23 +947,80 @@ async fn failed_manual_registry_refresh_retries_before_the_miss_budget() {
     }
 }
 
+const ON: &str = r#"{"code":0,"result":[{"did":"d1","siid":2,"piid":1,"code":0,"value":true}]}"#;
+
 #[tokio::test]
-async fn restored_metadata_can_describe_readings_but_cannot_mint_controls() {
+async fn automatic_controls_verify_restored_metadata_once_and_respect_backoff() {
+    for index_outage in [true, false] {
+        let store = FakeStore::default();
+        let mi = authenticated(vec![
+            inventory(vec![device("d1", "Lamp", MODEL, true)]),
+            response(200, INDEX),
+            response(200, SPEC),
+        ]);
+        mi.get_devices(None, Some("ru")).await.unwrap();
+        store
+            .open(0)
+            .lookup(&mi.transport, MODEL, None)
+            .await
+            .unwrap();
+        store.edit(false, |v| {
+            v["data"]["spec"]["services"][0]["description"] = json!("Other")
+        });
+        let mut catalog = store.open(1);
+        let target = crate::miot::ReadTarget {
+            did: "d1".into(),
+            model: MODEL.into(),
+            spec_type: None,
+        };
+        if !index_outage {
+            mi.transport.append_response(response(200, INDEX));
+        }
+        mi.transport.append_response(response(503, "unavailable"));
+        // Each fallback still needs a signed response. The second attempt
+        // shares backoff, and neither view may authorize any operation.
+        for verified in [false, true] {
+            if verified {
+                catalog.clock = Some(START + 70);
+                if index_outage {
+                    mi.transport.append_response(response(200, INDEX));
+                }
+                mi.transport.append_response(response(200, SPEC));
+            }
+            for _ in 0..2 {
+                mi.transport.append_response(response(200, ON));
+                let view = mi
+                    .read_properties(&catalog, "ru", &target, false, || true)
+                    .await
+                    .unwrap();
+                let view = serde_json::to_value(view).unwrap();
+                assert_eq!(view["kind"], "Available");
+                assert_eq!(view["verifySpec"], !verified);
+                let service = &view["services"][0];
+                assert_eq!(service["label"], if verified { "Left" } else { "Other" });
+                let row = &service["properties"][0];
+                assert_eq!(row["state"]["value"], true);
+                assert_eq!(row.get("control").is_some(), verified);
+                if !verified {
+                    assert!(service.get("actions").is_none());
+                    assert!(view.get("lights").is_none());
+                }
+            }
+        }
+        assert_eq!(mi.transport.finish().len(), 10);
+    }
+}
+
+async fn restored_lamp() -> (
+    FakeStore,
+    crate::tests::fixtures::Client,
+    crate::miot::ReadTarget,
+) {
     let store = FakeStore::default();
     let mi = authenticated(vec![
         inventory(vec![device("d1", "Lamp", MODEL, true)]),
         response(200, INDEX),
         response(200, SPEC),
-        response(
-            200,
-            r#"{"code":0,"result":[{"did":"d1","siid":2,"piid":1,"code":0,"value":true}]}"#,
-        ),
-        response(200, INDEX),
-        response(200, SPEC),
-        response(
-            200,
-            r#"{"code":0,"result":[{"did":"d1","siid":2,"piid":1,"code":0,"value":true}]}"#,
-        ),
     ]);
     mi.get_devices(None, Some("ru")).await.unwrap();
     store
@@ -971,27 +1028,271 @@ async fn restored_metadata_can_describe_readings_but_cannot_mint_controls() {
         .lookup(&mi.transport, MODEL, None)
         .await
         .unwrap();
-    store.edit(false, |v| {
-        v["data"]["spec"]["services"][0]["description"] = json!("Other")
-    });
-    let catalog = store.open(1);
     let target = crate::miot::ReadTarget {
         did: "d1".into(),
         model: MODEL.into(),
         spec_type: None,
     };
-    for refresh in [false, true] {
+    (store, mi, target)
+}
+
+#[tokio::test]
+async fn restored_reads_require_fresh_matching_records_and_a_temporary_outage() {
+    for case in [
+        "invalid-index",
+        "invalid-spec",
+        "wrong-urn",
+        "expired",
+        "revoked",
+        "corrupt",
+        "changed",
+        "inspection",
+        "not-found",
+    ] {
+        let (store, mi, target) = restored_lamp().await;
+        let catalog = store.open(if case == "expired" { 7 * DAY } else { 1 });
+        match case {
+            "invalid-index" => mi.transport.append_response(response(200, "invalid")),
+            "not-found" => mi.transport.append_response(response(404, "missing")),
+            "invalid-spec" | "wrong-urn" => {
+                mi.transport.append_response(response(200, INDEX));
+                mi.transport.append_response(response(
+                    200,
+                    if case == "wrong-urn" {
+                        r#"{"type":"other"}"#
+                    } else {
+                        "{}"
+                    },
+                ));
+            }
+            "revoked" => mi.transport.append_response(response(
+                200,
+                &INDEX
+                    .replace("\"version\":10", "\"status\":\"withdrawn\",\"version\":10")
+                    .replace("\"version\":2", "\"status\":\"withdrawn\",\"version\":2"),
+            )),
+            "changed" => {
+                mi.transport
+                    .append_response(response(200, &INDEX.replace("1720000000", "1720000001")));
+                mi.transport.append_response(response(503, "unavailable"));
+            }
+            _ => {
+                if case == "corrupt" {
+                    store.edit(false, |v| v["data"]["spec"]["type"] = json!("other"));
+                }
+                mi.transport.append_response(response(503, "unavailable"));
+            }
+        }
+        if case == "inspection" {
+            assert!(
+                catalog
+                    .inspect(&mi.transport, MODEL, None, true)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .stale
+            );
+        }
         let view = mi
-            .read_properties(&catalog, "ru", &target, refresh, || true)
+            .read_properties(&catalog, "ru", &target, false, || true)
             .await
             .unwrap();
-        let view = serde_json::to_value(view).unwrap();
-        assert_eq!(view["verifySpec"], !refresh);
-        let service = &view["services"][0];
-        assert_eq!(service["label"], if refresh { "Left" } else { "Other" });
-        let row = &service["properties"][0];
-        assert_eq!(row["state"]["value"], true);
-        assert_eq!(row.get("control").is_some(), refresh);
+        assert!(
+            !matches!(view, crate::miot::Readings::Available { .. }),
+            "{case}"
+        );
+        let calls = mi.transport.finish();
+        assert!(calls[1..].iter().all(|call| call.method == HttpMethod::Get));
     }
+}
+
+#[tokio::test]
+async fn retrying_restored_readings_during_an_outage_keeps_only_signed_values() {
+    for registry in [true, false] {
+        let (store, mi, target) = restored_lamp().await;
+        let mut catalog = store.open(1);
+        for (at, manual, restart, fetch) in [
+            (1, false, false, true),
+            (2, true, false, true),
+            (30, false, false, false),
+            (62, false, false, true),
+            (63, false, true, true),
+            (66, false, false, false),
+            (123, false, false, true),
+        ] {
+            if restart {
+                catalog = store.open(at);
+            }
+            catalog.clock = Some(START + at);
+            if fetch {
+                if !registry && (at == 1 || manual || restart) {
+                    mi.transport.append_response(response(200, INDEX));
+                }
+                if at == 123 {
+                    if registry {
+                        mi.transport.append_response(response(200, INDEX));
+                    }
+                    mi.transport.append_response(response(200, SPEC));
+                } else {
+                    mi.transport.append_response(response(503, "offline"));
+                }
+            }
+            mi.transport.append_response(response(200, ON));
+            let view = mi
+                .read_properties(&catalog, "ru", &target, manual, || true)
+                .await
+                .unwrap();
+            let view = serde_json::to_value(view).unwrap();
+            assert_eq!(view["kind"], "Available", "registry={registry} at={at}");
+            assert_eq!(view["verifySpec"], at != 123);
+            let service = &view["services"][0];
+            let row = &service["properties"][0];
+            assert_eq!(row["state"]["value"], true);
+            assert_eq!(row.get("control").is_some(), at == 123);
+            if at != 123 {
+                assert!(service.get("actions").is_none() && view.get("lights").is_none());
+            }
+        }
+        mi.transport.finish();
+    }
+}
+
+#[tokio::test]
+async fn outage_never_clears_a_previous_failed_validation_or_retry_marker() {
+    for manual in [true, false] {
+        for restart in [true, false] {
+            let (store, mi, target) = restored_lamp().await;
+            mi.transport.append_response(response(404, "missing"));
+            mi.transport.append_response(response(503, "unavailable"));
+            let mut catalog = store.open(1);
+            for at in [1, 62] {
+                if restart {
+                    catalog = store.open(at);
+                }
+                catalog.clock = Some(START + at);
+                let view = mi
+                    .read_properties(&catalog, "ru", &target, manual && at == 1, || true)
+                    .await
+                    .unwrap();
+                assert!(matches!(view, crate::miot::Readings::Stale));
+            }
+            assert_eq!(mi.transport.finish().len(), 5);
+        }
+    }
+}
+
+fn assert_read_only(view: crate::miot::Readings) {
+    let view = serde_json::to_value(view).unwrap();
+    assert_eq!(view["kind"], "Available");
+    assert_eq!(view["verifySpec"], true);
+    let service = &view["services"][0];
+    assert_eq!(service["properties"][0]["state"]["value"], true);
+    assert!(service.get("actions").is_none() && view.get("lights").is_none());
+    assert!(service["properties"][0].get("control").is_none());
+}
+
+async fn switch_outage(first_index: bool) {
+    let (store, mi, target) = restored_lamp().await;
+    let catalog = store.open(1);
+    let restarted = store.open(3);
+    for (current, registry_outage, retry) in [
+        (&catalog, first_index, false),
+        (&catalog, !first_index, true),
+        (&restarted, true, false),
+    ] {
+        if !registry_outage {
+            mi.transport.append_response(response(200, INDEX));
+        }
+        mi.transport.append_response(response(503, "unavailable"));
+        mi.transport.append_response(response(200, ON));
+        assert_read_only(
+            mi.read_properties(current, "ru", &target, retry, || true)
+                .await
+                .unwrap(),
+        );
+    }
+    mi.transport.finish();
+}
+
+#[tokio::test]
+async fn retry_after_registry_outage_survives_a_spec_outage() {
+    switch_outage(true).await;
+}
+
+#[tokio::test]
+async fn retry_after_spec_outage_survives_a_registry_outage() {
+    switch_outage(false).await;
+}
+
+#[tokio::test]
+async fn retry_joining_a_registry_outage_does_not_invalidate_restored_values() {
+    let (store, mi, target) = restored_lamp().await;
+    // Yield during the leader's store read to let another client join the GET.
+    struct Slow(FakeStore);
+    impl Store for Slow {
+        async fn read(&self, slot: Slot) -> Option<String> {
+            tokio::task::yield_now().await;
+            self.0.read(slot).await
+        }
+        async fn replace(&self, slot: Slot, previous: Option<String>, value: String) {
+            self.0.replace(slot, previous, value).await
+        }
+    }
+    let mut catalog = Catalog::new(Slow(store.clone()));
+    catalog.clock = Some(START + 1);
+    let other = authenticated(vec![
+        inventory(vec![device("d1", "Lamp", MODEL, true)]),
+        response(200, ON),
+    ]);
+    other.get_devices(None, Some("ru")).await.unwrap();
+    mi.transport.append_response(response(503, "unavailable"));
+    mi.transport.append_response(response(200, ON));
+    let (first, retry) = tokio::join!(
+        biased;
+        mi.read_properties(&catalog, "ru", &target, false, || true),
+        other.read_properties(&catalog, "ru", &target, true, || true)
+    );
+    assert_read_only(first.unwrap());
+    assert_read_only(retry.unwrap());
+    mi.transport.append_response(response(503, "unavailable"));
+    mi.transport.append_response(response(200, ON));
+    assert_read_only(
+        mi.read_properties(&store.open(2), "ru", &target, false, || true)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(other.transport.finish().len(), 2);
     assert_eq!(mi.transport.finish().len(), 7);
+}
+
+#[tokio::test]
+async fn retry_rechecks_a_previously_verified_registry_before_reusing_a_restored_spec() {
+    for index in [
+        INDEX.replace("1720000000", "1720000001"),
+        INDEX.replace("\"version\":10", "\"status\":\"withdrawn\",\"version\":10"),
+        "malformed".into(),
+    ] {
+        let (store, mi, target) = restored_lamp().await;
+        let catalog = store.open(1);
+        mi.transport.append_response(response(200, INDEX));
+        mi.transport.append_response(response(503, "unavailable"));
+        mi.transport.append_response(response(200, ON));
+        assert_read_only(
+            mi.read_properties(&catalog, "ru", &target, false, || true)
+                .await
+                .unwrap(),
+        );
+        mi.transport.append_response(response(200, &index));
+        if index != "malformed" {
+            mi.transport.append_response(response(503, "unavailable"));
+        }
+        let next = mi
+            .read_properties(&catalog, "ru", &target, true, || true)
+            .await
+            .unwrap();
+        assert!(!matches!(next, crate::miot::Readings::Available { .. }));
+        let calls = mi.transport.finish();
+        assert!(calls[6].url.ends_with("/instances"));
+        assert!(calls[6..].iter().all(|r| r.method == HttpMethod::Get));
+    }
 }

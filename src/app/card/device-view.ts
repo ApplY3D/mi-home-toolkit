@@ -1,0 +1,318 @@
+import type { ActionControl, Device, LightReading, Reading, Readings } from '../types'
+
+export type Field = {
+  key: string
+  label: string
+  row: Reading | LightReading
+  unit: string
+  hint?: Reading['hint']
+  channel?: string
+  service?: number
+  off?: boolean
+}
+
+const names = {
+  Power: 'Power',
+  Brightness: 'Brightness',
+  Temperature: 'Warmth',
+  Rgb: 'Color',
+  Mode: 'Mode',
+  Speed: 'Speed',
+  AirTemperature: 'Temperature',
+  Humidity: 'Humidity',
+  Battery: 'Battery',
+  Status: 'Status',
+  Volume: 'Volume',
+}
+
+const lights = {
+  Power: 'Power',
+  Brightness: 'Brightness',
+  Temperature: 'Temperature',
+  Rgb: 'Rgb',
+  BackgroundPower: 'Power',
+  BackgroundBrightness: 'Brightness',
+  BackgroundTemperature: 'Temperature',
+  BackgroundRgb: 'Rgb',
+} as const
+
+const units = new Map([
+  ['percentage', '%'],
+  ['celsius', ' °C'],
+  ['fahrenheit', ' °F'],
+  ['kelvin', ' K'],
+  ['watt', ' W'],
+  ['volt', ' V'],
+  ['ampere', ' A'],
+  ['lux', ' lx'],
+  ['second', ' s'],
+  ['minute', ' min'],
+  ['minutes', ' min'],
+  ['hour', ' h'],
+])
+
+function suffix(unit: string | null) {
+  return !unit || unit === 'none' ? '' : (units.get(unit) ?? (unit === '%' ? '%' : ' ' + unit))
+}
+
+export function rgbHex(value: string | number | boolean) {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > 0xffffff)
+    return ''
+  return '#' + value.toString(16).padStart(6, '0').toUpperCase()
+}
+
+export function format(row: Reading | LightReading, raw = false) {
+  const { state } = row
+  if (state.kind !== 'Value') return state.kind
+  const { value, choice } = state
+  // Some vendors call a 1..65535 integer a percentage. Only attach a %
+  // to fields whose scale is understood, even in the diagnostic list.
+  const unit =
+    'field' in row
+      ? lightUnit(row)
+      : raw && !row.hint && row.unit === 'percentage'
+        ? ''
+        : suffix(row.unit)
+  if (!raw && ('field' in row ? lights[row.field] === 'Rgb' : row.hint === 'Rgb'))
+    return rgbHex(value) || 'Unavailable'
+  if (choice?.trim() && !raw) return choice
+  const text = typeof value === 'boolean' ? (value ? 'On' : 'Off') : value === '' ? '“”' : value
+  return (choice?.trim() ? choice + ' (' + text + ')' : text) + unit
+}
+
+function lightUnit(row: LightReading) {
+  const hint = lights[row.field]
+  return hint === 'Brightness' ? '%' : hint === 'Temperature' ? ' K' : ''
+}
+
+export function immediate(action: ActionControl) {
+  return !action.inputs.length && (action.kind === 'Identify' || action.kind === 'Playback')
+}
+
+export function isGroup(device: Device) {
+  return device.did.startsWith('group.') || String(device.pid) === '17'
+}
+
+function switchValue(field: Field) {
+  const state = field.row.state
+  return state?.kind === 'Value' && typeof state.value === 'boolean' ? state.value : undefined
+}
+
+export function granted(field: Field) {
+  const { control, state } = field.row
+  return (
+    !!control?.ticket &&
+    state.kind === 'Value' &&
+    (control.domain.kind !== 'Toggle' || typeof state.value === 'boolean')
+  )
+}
+
+export function fixedWidth(field: Field) {
+  const kind = field.row.control?.domain.kind
+  return kind === 'Rgb' || kind === 'Choice'
+}
+
+export function shortcutLabel(field: Field) {
+  if (!field.channel) return field.label
+  if (field.hint === 'Power')
+    return field.channel === 'Ambient' || field.channel === 'Main'
+      ? field.channel + ' light'
+      : field.channel + ' power'
+  return field.channel + ' ' + field.label.toLowerCase()
+}
+
+export type Layout = { key: string; full?: boolean }[]
+
+export function resolveLayout(layout: Layout, candidates: Field[]) {
+  const choices = new Map(candidates.map((field) => [field.key, field]))
+  return layout.flatMap(({ key, full }) => {
+    const field = choices.get(key)
+    return field ? [{ field, full }] : []
+  })
+}
+
+type Snapshot = Extract<Readings, { kind: 'Available' }>
+
+// Keep group views independent of the presence of any stray grants or private rows.
+function groupReport(data: Snapshot): Snapshot {
+  return {
+    ...data,
+    lights: [],
+    services: data.services
+      .map(({ siid, label, properties }) => ({
+        siid,
+        label,
+        properties: properties
+          .filter((p) => p.hint && (p.state.kind !== 'Value' || typeof p.state.value !== 'string'))
+          .map((p) => ({ ...p, control: undefined })),
+      }))
+      .filter((s) => s.properties.length),
+  }
+}
+
+const order: Reading['hint'][] = ['Power', 'Brightness', 'Temperature', 'Rgb', 'Speed', 'Mode']
+function rank(field: Field) {
+  const i = order.indexOf(field.hint)
+  return i < 0 ? order.length : i
+}
+
+function channelName(snapshot: Snapshot, service: Snapshot['services'][number]) {
+  const label = service.label?.trim()
+  if (label && !snapshot.services.some((s) => s !== service && s.label?.trim() === label))
+    return label
+  return (label || 'Service') + ' ' + service.siid
+}
+
+function switchSummary(switches: Field[]) {
+  return switches
+    .map((field) => {
+      const label = field.channel || (switches.length > 1 ? field.label : '')
+      const value = switchValue(field)
+      const text = value === undefined ? 'State unavailable' : value ? 'On' : 'Off'
+      return label ? label + ' ' + text.toLowerCase() : text
+    })
+    .join(', ')
+}
+
+function sectionsFor(device: Device, snapshot: Snapshot) {
+  const lamp = device.model === 'yeelink.light.lamp15'
+  const ambient = snapshot.lights?.some((row) => row.field.startsWith('Background'))
+  const sections: { id: number | 'main' | 'ambient'; name: string; fields: Field[] }[] = []
+  const active = snapshot.services
+    .filter((s) => s.properties.some((p) => p.hint || p.control))
+    .sort((a, b) => a.siid - b.siid)
+  const multiple =
+    active.filter((s) => s.properties.some((p) => order.includes(p.hint) || p.control)).length > 1
+  const labeled = active.length > 1
+  for (const service of active) {
+    const fields: Field[] = []
+    const label = channelName(snapshot, service)
+    for (const row of service.properties) {
+      const hint = row.hint
+      if (!hint && !row.control) continue
+      // Lamp15's aggregate switch is not the front channel. Keep it in
+      // the report. Retain independent MIoT readings on a partial outage.
+      const duplicate = snapshot.lights?.some(
+        (l) =>
+          lights[l.field] === hint && !l.field.startsWith('Background') && l.state.kind === 'Value'
+      )
+      if (
+        !row.control &&
+        ((lamp && snapshot.lights?.length && hint === 'Power') || (!multiple && duplicate))
+      )
+        continue
+      fields.push({
+        key: service.siid + '-' + row.piid,
+        label:
+          hint && !service.properties.some((p) => p !== row && p.hint === hint)
+            ? names[hint]
+            : row.label,
+        service: service.siid,
+        channel:
+          multiple || active.some((s) => s !== service && s.properties.some((p) => p.hint === hint))
+            ? label
+            : ambient
+              ? 'Main'
+              : undefined,
+        unit: suffix(row.unit),
+        hint,
+        row,
+      })
+    }
+    if (fields.length)
+      sections.push({
+        id: service.siid,
+        name: labeled ? label : ambient ? 'Main light' : '',
+        fields,
+      })
+  }
+  // Merge main light values only with a single service, regardless of its label.
+  const main = active.length === 1 ? active[0].siid : 'main'
+  for (const row of snapshot.lights ?? []) {
+    const hint = lights[row.field]
+    const id = row.field.startsWith('Background') ? 'ambient' : main
+    const channel = id === 'ambient' ? 'Ambient' : ambient ? 'Main' : undefined
+    const name = channel ? channel + ' light' : ''
+    let section = sections.find((s) => s.id === id)
+    if (!section) {
+      section = { id, name, fields: [] }
+      sections.push(section)
+    }
+    if (
+      row.state.kind !== 'Value' &&
+      section.fields.some((f) => f.hint === hint && f.row.state.kind === 'Value')
+    )
+      continue
+    section.fields.push({
+      key: row.field,
+      label: names[hint],
+      hint,
+      row,
+      unit: lightUnit(row),
+      channel,
+    })
+  }
+  for (const section of sections) {
+    section.fields.sort((a, b) => rank(a) - rank(b))
+    // Only the same service (or the same explicit Yeelight channel) can
+    // put an adjustment to sleep. An aggregate switch is not evidence.
+    const power = section.fields.filter((f) => f.hint === 'Power')
+    if (power.length !== 1 || switchValue(power[0]) !== false) continue
+    for (const field of section.fields) {
+      if (
+        field.service === power[0].service &&
+        (field.hint === 'Brightness' || field.hint === 'Temperature' || field.hint === 'Rgb')
+      )
+        field.off = true
+    }
+  }
+  return { sections, multiple }
+}
+
+export function present(device: Device, data: Snapshot) {
+  const group = isGroup(device)
+  const snapshot = group ? groupReport(data) : data
+  const { sections, multiple } = sectionsFor(device, snapshot)
+  const fields = sections.flatMap((section) => section.fields)
+  const switches = fields.filter(
+    (f) => f.hint === 'Power' || f.row.control?.domain.kind === 'Toggle'
+  )
+  // Only a single, unambiguous switch or lamp15's distinct main channel
+  // belongs in the header. Never count just the *writable* switches.
+  const primary = switches.filter((f) => f.key !== 'BackgroundPower')
+  const power =
+    !multiple &&
+    primary.length === 1 &&
+    granted(primary[0]) &&
+    primary[0].row.control?.domain.kind === 'Toggle'
+      ? primary[0]
+      : undefined
+  const shortcuts = fields.filter((f) => f !== power && granted(f))
+  const paired = shortcuts.filter((f) => f.hint === 'Brightness' || f.hint === 'Power')
+  const defaults: Layout = (
+    (multiple || switches.length > 1) && paired.length
+      ? paired
+      : [...shortcuts].sort((a, b) => Number(b.hint === 'Rgb') - Number(a.hint === 'Rgb'))
+  ).map(({ key }) => ({ key }))
+  const facts = fields.filter((f) => !granted(f) && !switches.includes(f))
+  const actions = snapshot.services.filter((s) => s.actions?.some((a) => a.ticket))
+  const direct = actions.filter((s) => s.actions?.every(immediate))
+  let summary = switchSummary(switches)
+  if (!summary && group) summary = 'State unavailable'
+  if (direct.length && facts.length) {
+    summary = [
+      summary,
+      ...facts.map(
+        (f) => (f.hint === 'Status' && !f.channel ? '' : shortcutLabel(f) + ' ') + format(f.row)
+      ),
+    ]
+      .filter(Boolean)
+      .join(' · ')
+  }
+  const lit = switches.some((f) => switchValue(f) === true)
+    ? true
+    : switches.length && switches.every((f) => switchValue(f) === false)
+      ? false
+      : undefined
+  return { sections, power, shortcuts, defaults, facts, actions, snapshot, direct, summary, lit }
+}

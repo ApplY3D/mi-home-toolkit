@@ -67,6 +67,8 @@ async fn signed_batch_keeps_service_local_keys_false_zero_choices_and_units() {
     let groups = &output["services"];
     let left = &groups[0]["properties"];
     assert_eq!(groups[0]["label"], "Left");
+    assert_eq!(left[0]["hint"], "Power");
+    assert_eq!(left[1]["hint"], "Brightness");
     assert_eq!(left[0]["state"]["value"], false);
     assert_eq!(left[1]["state"]["value"], 75);
     assert_eq!(left[1]["unit"], "percentage");
@@ -88,6 +90,91 @@ async fn signed_batch_keeps_service_local_keys_false_zero_choices_and_units() {
         ]}),
     );
     assert_eq!(requests[3].response_limit, Some(256 * 1024));
+}
+
+#[tokio::test]
+async fn switch_gangs_report_independent_power_without_grants() {
+    // Synthetic channels using the switch/on pair and product suffix from
+    // https://app.unpkg.com/homebridge-miot@1.7.3/files/lib/modules/switch/devices/babai.switch.bb101s.js
+    let model = "dummy.switch.wall";
+    let urn = "urn:miot-spec-v2:device:switch:0000A003:dummy-wall:1:0000C808";
+    let index = json!({"instances":[{"model":model,"type":urn,"version":1}]});
+    let channel = |iid, label| {
+        json!({
+            "iid":iid,"description":label,"type":"urn:miot-spec-v2:service:switch:0000780C:dummy-wall:1:0000C808",
+            "properties":[{"iid":1,"type":"urn:miot-spec-v2:property:on:00000006:dummy-wall:1:0000C808",
+                "description":"Switch Status","format":"bool","unit":"none","access":["read","write","notify"]}]
+        })
+    };
+    let mut indicator = channel(4, "Indicator");
+    indicator["type"] = json!("urn:miot-spec-v2:service:indicator-light:00007803:dummy-wall:1");
+    let mut private = channel(6, "Private");
+    private["properties"][0]["type"] = json!("urn:dummy-spec:property:on:00000006");
+    let mut ambiguous = channel(7, "Ambiguous");
+    ambiguous["properties"].as_array_mut().unwrap().push(json!({
+        "iid":2,"type":"urn:miot-spec-v2:property:on:00000006","format":"bool","access":["notify"]
+    }));
+    let spec = json!({"type":urn,"services":[
+        channel(2, "Left"),channel(5, "Right"),indicator,private,ambiguous
+    ]});
+    let rows = [7, 6, 5, 4, 2].map(|siid| {
+        json!({
+            "did":"d1","siid":siid,"piid":1,"code":0,"value":siid != 2
+        })
+    });
+    let mi = authenticated(vec![
+        inventory(vec![device("d1", "Wall switch", model, true)]),
+        response(200, &index.to_string()),
+        response(200, &spec.to_string()),
+        response(200, &json!({"code":0,"result":rows}).to_string()),
+    ]);
+    mi.get_devices(None, Some("ru")).await.unwrap();
+    let target = ReadTarget {
+        model: model.into(),
+        ..target()
+    };
+    let view = mi
+        .read_properties(&Catalog::default(), "ru", &target, false, || true)
+        .await
+        .unwrap();
+    let view = serde_json::to_value(view).unwrap();
+    let services = view["services"].as_array().unwrap();
+    assert_eq!(services.len(), 5);
+    for (s, (id, label, value)) in services
+        .iter()
+        .zip([(2, "Left", false), (5, "Right", true)])
+    {
+        assert_eq!(s["siid"], id);
+        assert_eq!(s["label"], label);
+        assert_eq!(s["properties"][0]["hint"], "Power");
+        assert_eq!(s["properties"][0]["state"]["value"], value);
+    }
+    for s in &services[2..] {
+        assert!(s["properties"][0].get("hint").is_none());
+    }
+    for s in services {
+        assert!(s["properties"][0].get("control").is_none());
+        assert!(s.get("actions").is_none());
+    }
+    assert_eq!(mi.transport.finish().len(), 4);
+}
+
+#[tokio::test]
+async fn vendor_names_and_nonstandard_brightness_do_not_become_quick_controls() {
+    let spec = SPEC
+        .replace("miot-spec-v2:property:on", "vendor-spec:property:on")
+        .replace("uint8", "uint16")
+        .replace("[1,100,1]", "[1,65535,1]");
+    let (mi, catalog) = lamp(&spec).await;
+    mi.transport.append_response(response(200, RESULT));
+    let output = read(&mi, &catalog).await.unwrap();
+    let rows = &output["services"][0]["properties"];
+    assert_eq!(rows[0]["label"], "Power");
+    assert_eq!(rows[1]["state"]["value"], 75);
+    for row in [&rows[0], &rows[1]] {
+        assert!(row.get("hint").is_none());
+        assert!(row.get("control").is_none());
+    }
 }
 
 #[tokio::test]
@@ -186,12 +273,27 @@ async fn stale_unreadable_or_untrusted_inputs_cannot_dispatch() {
     assert_eq!(mi.transport.count(), 1);
     catalog.lookup(&mi.transport, MODEL, None).await.unwrap();
     mi.transport.append_failure(TransportError::Timeout);
-    let result = mi
-        .read_properties(&catalog, "ru", &target(), true, || true)
-        .await
-        .unwrap();
-    assert!(matches!(result, Readings::Stale));
-    assert_eq!(read(&mi, &catalog).await.unwrap()["kind"], "Stale");
+    for manual in [true, false] {
+        mi.transport.append_response(response(200, RESULT));
+        let result = mi
+            .read_properties(&catalog, "ru", &target(), manual, || true)
+            .await
+            .unwrap();
+        let view = serde_json::to_value(result).unwrap();
+        assert_eq!(view["verifySpec"], true);
+        assert_eq!(view["services"][0]["properties"][1]["state"]["value"], 75);
+        assert!(!view.to_string().contains("ticket"));
+    }
+    // An inconclusive non-outage failure still prevents all property requests.
+    mi.transport.append_response(response(404, "missing"));
+    mi.transport.append_response(response(503, "offline"));
+    for manual in [true, true, false] {
+        let result = mi
+            .read_properties(&catalog, "ru", &target(), manual, || true)
+            .await
+            .unwrap();
+        assert!(matches!(result, Readings::Stale));
+    }
     let d = device("d1", "Lost", MODEL, false);
     for list in [vec![d.clone()], vec![d.clone(), d], vec![]] {
         let len = list.len();
@@ -203,7 +305,7 @@ async fn stale_unreadable_or_untrusted_inputs_cannot_dispatch() {
             assert!(read(&mi, &catalog).await.is_err());
         }
     }
-    assert_eq!(mi.transport.finish().len(), 7);
+    assert_eq!(mi.transport.finish().len(), 11);
 
     let spec = SPEC
         .replace("\"read\",\"write\"", "\"write\"")

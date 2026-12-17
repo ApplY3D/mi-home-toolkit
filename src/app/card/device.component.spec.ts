@@ -1,0 +1,1963 @@
+import { signal } from '@angular/core'
+import { TestBed } from '@angular/core/testing'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { MiService } from '../mi.service'
+import { DeviceComponent } from './device.component'
+import { format } from './device-view'
+import { specUrl } from '../platform/spec-url'
+import { accessKey } from './device-details.component'
+import { ReadQueue } from './read-queue'
+
+// Small synthetic examples of the granted and read-only rows for these models.
+// Tests never load device images, published specifications or account data.
+const bulb = {
+  did: '1',
+  model: 'yeelink.light.color5',
+  name: 'Desk lamp',
+  isOnline: true,
+  lanControl: true,
+  token: 'dummy-secret',
+}
+const value = (value: number | boolean | string, choice: string | null = null) => ({
+  kind: 'Value',
+  value,
+  choice,
+})
+const toggle = { ticket: 'switch', domain: { kind: 'Toggle' } }
+const range = { ticket: 'level', domain: { kind: 'Range', min: 1, max: 100, step: 1 } }
+const rgb = { ticket: 'color', domain: { kind: 'Rgb' } }
+const power = {
+  piid: 1,
+  hint: 'Power',
+  label: 'Switch Status',
+  state: value(false),
+  control: toggle,
+}
+const brightness = {
+  piid: 2,
+  hint: 'Brightness',
+  label: 'Brightness',
+  unit: 'percentage',
+  state: value(64),
+  control: range,
+}
+const color = { piid: 4, hint: 'Rgb', label: 'Color', unit: 'rgb', state: value(16744448) }
+const light = {
+  siid: 2,
+  label: 'Light',
+  properties: [{ ...power, state: value(true) }, brightness, color],
+}
+const available = { kind: 'Available', truncated: false, verifySpec: false }
+const snapshot = {
+  ...available,
+  services: [light],
+  lights: [{ field: 'Rgb', state: value(16744448), control: rgb }],
+}
+const matched = (v: boolean | number, ticket = 'rotated') => ({
+  kind: 'Acknowledged',
+  pending: false,
+  check: { kind: 'Matched', state: value(v), ticket },
+})
+const lan = { kind: 'Available', enabled: false, ticket: 'lan' }
+const command = (kind: string, label: string, aiid: number) => ({
+  kind,
+  label,
+  aiid,
+  ticket: label,
+  inputs: [],
+})
+const actionView = (...actions: unknown[]) => ({
+  ...available,
+  services: [{ siid: 4, label: 'Controls', properties: [], actions }],
+})
+function pending() {
+  let resolve!: (value: unknown) => void
+  const promise = new Promise<unknown>((yes) => (resolve = yes))
+  return { resolve, promise }
+}
+
+describe('device cards', () => {
+  const visible = new Map<Element, (on: boolean) => void>()
+  const session = signal({ id: 1, revision: 0 })
+  const mi = {
+    sessionId: 1,
+    auth: { session },
+    getReadings: vi.fn(),
+    getSpec: vi.fn(),
+    readLanControl: vi.fn(),
+    setProperty: vi.fn(),
+    setLight: vi.fn(),
+    invokeAction: vi.fn(),
+    getDevice: vi.fn(),
+  }
+
+  beforeEach(() => {
+    vi.stubGlobal(
+      'IntersectionObserver',
+      class {
+        target?: Element
+        constructor(private callback: (entries: { isIntersecting: boolean }[]) => void) {}
+        observe(target: Element) {
+          this.target = target
+          visible.set(target, (on) => this.callback([{ isIntersecting: on }]))
+        }
+        disconnect() {
+          if (this.target) visible.delete(this.target)
+        }
+      }
+    )
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response('<svg></svg>'))
+    TestBed.configureTestingModule({ providers: [ReadQueue, { provide: MiService, useValue: mi }] })
+    session.set({ id: 1, revision: 0 })
+    mi.getReadings.mockImplementation(async () => structuredClone(snapshot))
+    mi.readLanControl.mockResolvedValue(lan)
+    mi.setProperty.mockResolvedValue(matched(true))
+    mi.setLight.mockResolvedValue(matched(true))
+    mi.invokeAction.mockResolvedValue({ kind: 'Acknowledged' })
+  })
+  afterEach(() => {
+    vi.useRealTimers()
+    TestBed.resetTestingModule()
+    vi.restoreAllMocks()
+    vi.resetAllMocks()
+    vi.unstubAllGlobals()
+    visible.clear()
+  })
+
+  async function render(device = bulb, show = true) {
+    const fixture = TestBed.createComponent(DeviceComponent)
+    const host: HTMLElement = fixture.nativeElement
+    const find = (selector: string) => host.querySelector<HTMLButtonElement>(selector)!
+    const button = (label: string) =>
+      Array.from(host.querySelectorAll('button')).find((b) => b.textContent.includes(label))!
+    const settle = async () => {
+      await Promise.resolve()
+      await fixture.whenStable()
+    }
+    const replace = async (next: typeof device) => {
+      fixture.componentRef.setInput('device', next)
+      await settle()
+      if (show) visible.get(host)!(true)
+      await settle()
+    }
+    await replace(device)
+    const open = async () => {
+      find('article [aria-haspopup]').click()
+      await settle()
+      return host.querySelector<HTMLDialogElement>('dialog[open]')!
+    }
+    return {
+      host,
+      fixture,
+      find,
+      button,
+      open,
+      settle,
+      replace,
+      show: (on = true) => visible.get(host)!(on),
+    }
+  }
+
+  for (const summary of [false, true]) {
+    it('names both channels on read-only cards and details, summary=' + summary, async () => {
+      const services = ['Left', 'Right'].map((label, i) => ({
+        label,
+        siid: 2 + i,
+        properties: [
+          { ...power, control: undefined, state: value(i === 0) },
+          { ...brightness, control: undefined },
+        ],
+      }))
+      mi.getReadings.mockResolvedValue({
+        ...available,
+        verifySpec: !summary,
+        services: summary
+          ? [
+              ...services,
+              {
+                siid: 4,
+                label: 'Controls',
+                properties: [],
+                actions: [command('Identify', 'Locate', 1)],
+              },
+            ]
+          : services,
+      })
+      const { host, open } = await render({ ...bulb, lanControl: false })
+      const card = host.querySelector('article')!
+      const panel = await open()
+      for (const surface of [card, panel]) {
+        expect(surface.textContent).toContain('Left on, Right off')
+        expect(surface.querySelector('[role=switch],input')).toBeNull()
+      }
+      expect(card.textContent).toMatch(/Left brightness\s*64%/)
+      expect(card.textContent).toMatch(/Right brightness\s*64%/)
+      const channels = panel.querySelectorAll('section')
+      expect(channels[0].textContent).toMatch(/Left.*Power\s*On.*Brightness\s*64%/)
+      expect(channels[1].textContent).toMatch(/Right.*Power\s*Off.*Brightness\s*64%/)
+    })
+  }
+
+  for (const end of ['return', 'move', 'refresh']) {
+    it('preserves one picker activation across window deactivation, ' + end, async () => {
+      const { open, find, settle } = await render()
+      const input = (await open()).querySelector<HTMLInputElement>('input[type=color]')!
+      input.focus()
+      press(input)
+      expect(input.dispatchEvent(new MouseEvent('click', { detail: 1, cancelable: true }))).toBe(
+        true
+      )
+      const focus = vi.spyOn(document, 'hasFocus').mockReturnValue(false)
+      input.dispatchEvent(new FocusEvent('blur'))
+      focus.mockReturnValue(true)
+      window.dispatchEvent(new Event('focus'))
+      const other = find('dialog [aria-label="Refresh status"]')
+      if (end === 'move') other.focus()
+      if (end === 'refresh') other.click()
+      await settle()
+      change(input, '#0102ff')
+      await settle()
+      change(input, '#0103ff')
+      expect(mi.setLight).toHaveBeenCalledTimes(end === 'return' ? 1 : 0)
+    })
+  }
+
+  for (const panel of [false, true]) {
+    it('routes Escape to the active drag even without slider focus, panel=' + panel, async () => {
+      const card = await render()
+      const stage = panel ? await card.open() : card.host.querySelector('article')!
+      const slider = stage.querySelector<HTMLInputElement>('input[type=range]')!
+      const key = () =>
+        stage.dispatchEvent(
+          new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+        )
+      press(slider)
+      move(slider, 81)
+      expect(document.activeElement === slider).toBe(false)
+      expect(key()).toBe(false)
+      expect(slider.value).toBe('64')
+      change(slider, '81')
+      expect(mi.setProperty).not.toHaveBeenCalled()
+      expect(key()).toBe(true)
+    })
+  }
+
+  for (const end of ['up', 'cancel', 'blur']) {
+    it('resumes renewal after an uncommitted range ' + end + ' outside the slider', async () => {
+      const { host, advance } = await clockCard()
+      const slider = host.querySelector<HTMLInputElement>('input[type=range]')!
+      press(slider, { pointerId: 3 })
+      await advance(271000)
+      expect(mi.getReadings).toHaveBeenCalledTimes(1)
+      if (end === 'blur') window.dispatchEvent(new Event('blur'))
+      else
+        document.body.dispatchEvent(
+          new PointerEvent('pointer' + end, { pointerId: 3, bubbles: true })
+        )
+      await advance(50)
+      expect(mi.getReadings).toHaveBeenCalledTimes(2)
+      expect(
+        slider.dispatchEvent(
+          new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+        )
+      ).toBe(true)
+      change(slider, '82')
+      expect(mi.setProperty).not.toHaveBeenCalled()
+    })
+  }
+
+  it('keeps pre-expiry refresh after a window focus during a cancelled edit', async () => {
+    const { host, advance } = await clockCard()
+    const slider = host.querySelector<HTMLInputElement>('input[type=range]')!
+    press(slider)
+    window.dispatchEvent(new Event('focus'))
+    slider.dispatchEvent(new PointerEvent('pointercancel', { pointerId: 1, bubbles: true }))
+    await advance(275000)
+    expect(mi.getReadings).toHaveBeenCalledTimes(2)
+    expect(mi.setProperty).not.toHaveBeenCalled()
+  })
+
+  it('accepts a native range change following pointerup exactly once', async () => {
+    const { host, settle } = await render()
+    const slider = host.querySelector<HTMLInputElement>('input[type=range]')!
+    press(slider, { pointerId: 2 })
+    move(slider, 81)
+    slider.dispatchEvent(new PointerEvent('pointerup', { pointerId: 2, bubbles: true }))
+    change(slider, '81')
+    await settle()
+    change(slider, '82')
+    expect(mi.setProperty).toHaveBeenCalledExactlyOnceWith(bulb, 2, 2, 'level', 81)
+  })
+
+  it('ignores preview gestures even when the ticket has expired', async () => {
+    const { open, button, settle } = await render()
+    const panel = await open()
+    button('Edit card').click()
+    await settle()
+    expect(panel.querySelector('app-shortcut-order input, app-shortcut-order select')).toBeNull()
+    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 300100)
+    const level = panel.querySelector<HTMLButtonElement>('[data-key="2-2"]')!
+    level.click()
+    await settle()
+    level.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft' }))
+    await settle()
+    expect(panel.querySelector('[data-key]')).toBe(level)
+    expect(mi.getReadings).toHaveBeenCalledTimes(1)
+    expect(mi.setProperty).not.toHaveBeenCalled()
+  })
+
+  it('renews actionable LAN alongside an unverified read-only view', async () => {
+    mi.getReadings.mockResolvedValue({ ...available, verifySpec: true, services: [] })
+    const { advance, find } = await clockCard(true)
+    await advance(360000)
+    expect(mi.readLanControl).toHaveBeenCalledTimes(2)
+    expect(mi.getReadings.mock.calls.map(([, force]) => force)).toEqual([false, false])
+    find('article app-lan-control button').click()
+    expect(mi.setLight).toHaveBeenCalledExactlyOnceWith(bulb, 'Lan', 'lan', true)
+  })
+
+  it('refreshes already visible controls once when a sibling replaces the client', async () => {
+    const { find, settle, host } = await render()
+    const slider = host.querySelector<HTMLInputElement>('article input[type=range]')!
+    press(slider)
+    move(slider, 77)
+    mi.readLanControl.mockResolvedValue({ ...lan, ticket: 'new-client' })
+    session.set({ id: 1, revision: 1 })
+    await settle()
+    await settle()
+    expect(mi.getReadings).toHaveBeenCalledTimes(2)
+    expect(mi.readLanControl).toHaveBeenCalledTimes(2)
+    change(slider, '77')
+    expect(mi.setProperty).not.toHaveBeenCalled()
+    find('article app-lan-control button').click()
+    expect(mi.setLight).toHaveBeenCalledExactlyOnceWith(bulb, 'Lan', 'new-client', true)
+  })
+
+  it('defaults to both channel switches and labels the sliders after rearranging', async () => {
+    const channels = ['Left', 'Right'].map((label, i) => ({
+      siid: i + 2,
+      label,
+      properties: [{ ...power, control: { ...toggle, ticket: label } }, { ...brightness }],
+    }))
+    mi.getReadings.mockImplementation(async () =>
+      structuredClone({ ...available, services: channels })
+    )
+    const { host, fixture, settle } = await render({ ...bulb, lanControl: false })
+    const toggles = host.querySelectorAll('article [role=switch]')
+    expect(Array.from(toggles, (el) => el.textContent)).toEqual([
+      expect.stringContaining('Left'),
+      expect.stringContaining('Right'),
+    ])
+    fixture.componentInstance.order.set([{ key: '3-2' }, { key: '2-2' }, { key: '3-1' }])
+    await settle()
+    const sliders = host.querySelectorAll('article .level-track')
+    expect(Array.from(sliders, (el) => el.textContent)).toEqual([
+      expect.stringContaining('Right'),
+      expect.stringContaining('Left'),
+    ])
+    host.querySelector<HTMLButtonElement>('article [role=switch]')!.click()
+    expect(mi.setProperty).toHaveBeenCalledExactlyOnceWith(expect.anything(), 3, 1, 'Right', true)
+  })
+
+  it('visibly names the main and ambient channels when lamp15 sliders and RGB are mixed', async () => {
+    mi.getReadings.mockResolvedValue({
+      ...available,
+      services: [],
+      lights: [
+        { field: 'Temperature', state: value(42), control: range },
+        { field: 'BackgroundTemperature', state: value(62), control: range },
+        { field: 'BackgroundRgb', state: value(255), control: rgb },
+      ],
+    })
+    const { host } = await render({ ...bulb, model: 'yeelink.light.lamp15' })
+    const content = host.querySelector('article')!.textContent
+    expect(content).toMatch(/Main.*42 K/i)
+    expect(content).toMatch(/Ambient.*62 K/i)
+    expect(host.querySelector('[aria-label^="Ambient color"] span')?.textContent).toContain(
+      'Ambient'
+    )
+  })
+
+  it('keeps both read-only fan speed labels and exposes no speed controls', async () => {
+    const levels = ['Gear Fan Level', 'Stepless Fan Level'].map((label, i) => ({
+      piid: 4 + i * 2,
+      hint: 'Speed',
+      label,
+      state: value(i + 2),
+    }))
+    mi.getReadings.mockResolvedValue({
+      ...available,
+      services: [{ siid: 2, label: 'Fan', properties: [power, ...levels] }],
+    })
+    const { open } = await render({ ...bulb, model: 'dmaker.fan.p5', lanControl: false })
+    const panel = await open()
+    for (const field of levels) expect(panel.textContent).toContain(field.label)
+    expect(panel.querySelector('[role=group],input,select')).toBeNull()
+  })
+
+  function press(target: Element, init: PointerEventInit = {}) {
+    target.dispatchEvent(
+      new PointerEvent('pointerdown', {
+        pointerId: 1,
+        button: 0,
+        isPrimary: true,
+        bubbles: true,
+        ...init,
+      })
+    )
+  }
+
+  function mockModeChoices() {
+    const mode = {
+      piid: 5,
+      label: 'Mode',
+      hint: 'Mode',
+      state: value(1),
+      control: {
+        ticket: 'mode',
+        domain: {
+          kind: 'Choice',
+          options: ['Auto', 'Normal', 'Night', 'Breeze'].map((label, value) => ({ label, value })),
+        },
+      },
+    }
+    mi.getReadings.mockImplementation(async () =>
+      structuredClone({ ...available, services: [{ siid: 2, label: 'Fan', properties: [mode] }] })
+    )
+  }
+
+  for (const end of ['right click', 'secondary touch', 'context menu']) {
+    it('never traps Escape or renewal after a slider ' + end, async () => {
+      const { host, advance } = await clockCard()
+      const slider = host.querySelector<HTMLInputElement>('article input[type=range]')!
+      if (end === 'context menu') {
+        press(slider)
+        move(slider, 70)
+        slider.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true }))
+      } else
+        press(
+          slider,
+          end === 'right click' ? { button: 2 } : { isPrimary: false, pointerType: 'touch' }
+        )
+      expect(
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }))
+      ).toBe(true)
+      change(slider, '72')
+      expect(mi.setProperty).not.toHaveBeenCalled()
+      await advance(271000)
+      expect(mi.getReadings).toHaveBeenCalledTimes(2)
+    })
+  }
+
+  for (const end of ['release outside', 'letter', 'arrow', 'Escape release', 'right click']) {
+    it('requires an actual color picker activation after ' + end, async () => {
+      const { host, advance } = await clockCard()
+      const input = host.querySelector<HTMLInputElement>('article input[type=color]')!
+      input.focus()
+      if (end === 'release outside') {
+        press(input)
+        document.body.dispatchEvent(new PointerEvent('pointerup', { pointerId: 1, bubbles: true }))
+      } else if (end === 'right click') press(input, { button: 2 })
+      else if (end === 'Escape release') {
+        input.click()
+        input.dispatchEvent(new KeyboardEvent('keyup', { key: 'Escape' }))
+      } else
+        input.dispatchEvent(
+          new KeyboardEvent('keydown', { key: end === 'letter' ? 'z' : 'ArrowLeft' })
+        )
+      await advance(10)
+      change(input, '#112233')
+      expect(mi.setLight).not.toHaveBeenCalled()
+      await advance(271000)
+      expect(mi.getReadings).toHaveBeenCalledTimes(2)
+    })
+  }
+
+  for (const end of ['current option', 'other option', 'outside', 'refresh', 'expiry', 'escape']) {
+    it(
+      'holds one original choice while focus moves into options, then retires on ' + end,
+      async () => {
+        mockModeChoices()
+        const { host, advance, fixture } = await clockCard()
+        const select = host.querySelector<HTMLSelectElement>('article select')!
+        const current = select.options[1]
+        const next = select.options[2]
+        press(select)
+        select.dispatchEvent(new FocusEvent('blur', { relatedTarget: current }))
+        select.dispatchEvent(new FocusEvent('focusout', { relatedTarget: current, bubbles: true }))
+        current.dispatchEvent(new KeyboardEvent('keyup', { key: 'ArrowDown', bubbles: true }))
+        await advance(271000)
+        expect(mi.getReadings).toHaveBeenCalledTimes(1)
+        if (end === 'expiry') await advance(30000)
+        if (end === 'refresh') {
+          fixture.componentInstance.controls()!.refresh('manual')
+          await advance(10)
+        }
+        if (end === 'outside')
+          current.dispatchEvent(
+            new FocusEvent('focusout', { relatedTarget: document.body, bubbles: true })
+          )
+        else if (end === 'escape')
+          current.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+        else {
+          const option = end === 'current option' ? current : next
+          press(option)
+          option.dispatchEvent(new PointerEvent('pointerup', { pointerId: 1, bubbles: true }))
+          if (option === next) change(select, '2')
+          option.dispatchEvent(new FocusEvent('focusout', { relatedTarget: select, bubbles: true }))
+          option.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1 }))
+        }
+        await advance(20)
+        expect(mi.getReadings).toHaveBeenCalledTimes(2)
+        change(select, '3')
+        if (end === 'other option')
+          expect(mi.setProperty).toHaveBeenCalledExactlyOnceWith(expect.anything(), 2, 5, 'mode', 2)
+        else expect(mi.setProperty).not.toHaveBeenCalled()
+      }
+    )
+  }
+
+  it('rejects a secondary press or unmatched typeahead without capturing a later change', async () => {
+    mockModeChoices()
+    const { open } = await render()
+    const select = (await open()).querySelector('select')!
+    press(select, { button: 2 })
+    change(select, '0')
+    for (const key of ['z', ' ']) {
+      select.dispatchEvent(new KeyboardEvent('keydown', { key }))
+      select.dispatchEvent(new KeyboardEvent('keyup', { key }))
+      change(select, '0')
+    }
+    expect(mi.setProperty).not.toHaveBeenCalled()
+  })
+
+  it('does not transfer a held color press across a refresh', async () => {
+    const { open, find, settle } = await render()
+    const input = (await open()).querySelector<HTMLInputElement>('input[type=color]')!
+    press(input)
+    find('dialog [aria-label="Refresh status"]').click()
+    await settle()
+    input.dispatchEvent(new PointerEvent('pointerup', { pointerId: 1 }))
+    input.dispatchEvent(new MouseEvent('click', { detail: 1 }))
+    change(input, '#112233')
+    expect(mi.setLight).not.toHaveBeenCalled()
+  })
+
+  it('retires a dismissed color picker but accepts a changed value after Enter is released', async () => {
+    const { open, settle } = await render()
+    const input = (await open()).querySelector<HTMLInputElement>('input[type=color]')!
+    const enter = () => input.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter' }))
+    input.click()
+    enter()
+    change(input, '#112233')
+    expect(mi.setLight).not.toHaveBeenCalled()
+    input.click()
+    input.value = '#aabbcc'
+    input.dispatchEvent(new Event('input'))
+    enter()
+    change(input, '#aabbcc')
+    await settle()
+    change(input, '#112233')
+    expect(mi.setLight).toHaveBeenCalledExactlyOnceWith(bulb, 'Rgb', 'color', 0xaabbcc)
+  })
+
+  function change(el: HTMLInputElement | HTMLSelectElement, value: string) {
+    el.value = value
+    el.dispatchEvent(new Event('change'))
+  }
+
+  for (const end of ['commit', 'refresh', 'blur', 'pointercancel', 'cancel']) {
+    it(
+      'requires new picker intent after ' + end + ' even with repeated native changes',
+      async () => {
+        const { open, find, settle } = await render()
+        const picker = (await open()).querySelector<HTMLInputElement>('input[type=color]')!
+        const updated = structuredClone(snapshot)
+        updated.lights[0].control.ticket = 'rgb-2'
+        mi.getReadings.mockResolvedValue(updated)
+        picker.click()
+        if (end === 'commit') change(picker, '#0102ff')
+        else if (end === 'refresh') find('dialog [aria-label="Refresh status"]').click()
+        else picker.dispatchEvent(new Event(end))
+        await settle()
+        for (const hex of ['#0203fe', '#0304ff']) {
+          change(picker, hex)
+          await settle()
+        }
+        expect(mi.setLight).toHaveBeenCalledTimes(end === 'commit' ? 1 : 0)
+        picker.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }))
+        picker.click()
+        change(picker, '#123456')
+        expect(mi.setLight).toHaveBeenLastCalledWith(
+          bulb,
+          'Rgb',
+          end === 'commit' || end === 'refresh' ? 'rgb-2' : 'color',
+          0x123456
+        )
+      }
+    )
+  }
+
+  it('ties each native selection to one activation including an assistive click', async () => {
+    mockModeChoices()
+    const { open, settle, find } = await render()
+    const select = (await open()).querySelector('select')!
+    // Arrowing past the last choice produces no native change. That key
+    // must not arm a later, unrelated selection.
+    select.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown' }))
+    select.dispatchEvent(new KeyboardEvent('keyup', { key: 'ArrowDown' }))
+    change(select, '0')
+    expect(mi.setProperty).not.toHaveBeenCalled()
+    select.dispatchEvent(new MouseEvent('click', { detail: 0 }))
+    change(select, '0')
+    await settle()
+    expect(mi.setProperty).toHaveBeenCalledTimes(1)
+    change(select, '0')
+    await settle()
+    press(select)
+    expect(select.dispatchEvent(new MouseEvent('click', { detail: 1, cancelable: true }))).toBe(
+      true
+    )
+    select.dispatchEvent(new FocusEvent('focusout', { relatedTarget: document.body }))
+    change(select, '0')
+    select.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown' }))
+    find('dialog [aria-label="Refresh status"]').click()
+    await settle()
+    change(select, '0')
+    await settle()
+    change(select, '0')
+    expect(mi.setProperty).toHaveBeenCalledTimes(1)
+    select.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown' }))
+    change(select, '0')
+    expect(mi.setProperty).toHaveBeenCalledTimes(2)
+  })
+
+  function move(slider: HTMLInputElement, n: number) {
+    slider.value = String(n)
+    slider.dispatchEvent(new Event('input'))
+  }
+
+  it('does not transfer a native activation across device replacement or teardown', async () => {
+    const { host, replace, settle, fixture } = await render()
+    const picker = host.querySelector<HTMLInputElement>('article input[type=color]')!
+    picker.click()
+    await replace({ ...bulb, did: 'other' })
+    change(picker, '#ef01ab')
+    await settle()
+    const current = host.querySelector<HTMLInputElement>('article input[type=color]')!
+    change(current, '#ef01ab')
+    current.click()
+    fixture.destroy()
+    change(current, '#ef01ab')
+    expect(mi.setLight).not.toHaveBeenCalled()
+  })
+
+  it('lets a keyboard adjustment start after a cancelled drag and refresh', async () => {
+    const { open, find, settle } = await render()
+    const slider = (await open()).querySelector<HTMLInputElement>('input[type=range]')!
+    press(slider)
+    move(slider, 78)
+    slider.dispatchEvent(new PointerEvent('pointercancel', { pointerId: 1, bubbles: true }))
+    find('dialog [aria-label="Refresh status"]').click()
+    await settle()
+    slider.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight' }))
+    move(slider, 65)
+    change(slider, '65')
+    slider.dispatchEvent(new KeyboardEvent('keyup', { key: 'ArrowRight' }))
+    expect(mi.setProperty).toHaveBeenCalledExactlyOnceWith(bulb, 2, 2, 'level', 65)
+  })
+
+  it('consumes only an active slider Escape and rejects late release', async () => {
+    const { open, settle } = await render()
+    const panel = await open()
+    const slider = panel.querySelector<HTMLInputElement>('input[type=range]')!
+    slider.focus()
+    const escape = () =>
+      slider.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Escape', cancelable: true, bubbles: true })
+      )
+    press(slider)
+    move(slider, 76)
+    expect(escape()).toBe(false)
+    await settle()
+    expect(slider.value).toBe('64')
+    expect(panel.open && document.activeElement === slider).toBe(true)
+    change(slider, '76')
+    expect(mi.setProperty).not.toHaveBeenCalled()
+    expect(escape()).toBe(true)
+  })
+
+  for (const cause of ['saved', 'memory', 'lan', 'superseded']) {
+    it('publishes only a consistent pair of grants after renewal during ' + cause, async () => {
+      if (cause === 'lan') mi.readLanControl.mockResolvedValueOnce({ kind: 'Renewed' })
+      else
+        mi.getReadings.mockImplementationOnce(async () => {
+          if (cause !== 'memory') session.set({ id: 1, revision: 1 })
+          return cause === 'superseded' ? snapshot : { kind: 'Renewed' }
+        })
+      const { find, settle } = await render()
+      await settle()
+      expect(mi.getReadings).toHaveBeenCalledTimes(2)
+      expect(mi.readLanControl).toHaveBeenCalledTimes(cause === 'lan' ? 2 : 1)
+      expect(mi.setLight).not.toHaveBeenCalled()
+      find('article app-lan-control button').click()
+      expect(mi.setLight).toHaveBeenCalledExactlyOnceWith(bulb, 'Lan', 'lan', true)
+    })
+  }
+
+  it('stops after a second renewal without exposing mixed grants', async () => {
+    mi.readLanControl.mockResolvedValue({ kind: 'Renewed' })
+    const { host, settle } = await render()
+    await settle()
+    expect(mi.getReadings).toHaveBeenCalledTimes(2)
+    expect(host.querySelector('article [role=switch]')).toBeNull()
+    expect(host.textContent).toContain('Retry status')
+  })
+
+  async function clockCard(lanControl = false) {
+    const card = await render({ ...bulb, lanControl }, false)
+    vi.useFakeTimers({ toFake: ['Date', 'performance', 'setTimeout', 'clearTimeout'] })
+    const advance = async (ms: number) => {
+      await vi.advanceTimersByTimeAsync(ms)
+      card.fixture.detectChanges()
+    }
+    card.show()
+    await advance(5)
+    return { ...card, advance }
+  }
+  it('keeps an idle visible card ready for one tap after six minutes, never polls while hidden', async () => {
+    const { advance, find, show } = await clockCard()
+    await advance(360000)
+    expect(mi.getReadings).toHaveBeenCalledTimes(2)
+    find('article app-property-control button').click()
+    expect(mi.setProperty).toHaveBeenCalledTimes(1)
+    await advance(10)
+    show(false)
+    await advance(900000)
+    expect(mi.getReadings).toHaveBeenCalledTimes(3)
+    show()
+    await advance(10)
+    expect(mi.getReadings).toHaveBeenCalledTimes(4)
+    expect(mi.setProperty).toHaveBeenCalledTimes(1)
+  })
+
+  it('renews actionable cloud controls without polling a failed LAN check', async () => {
+    mi.readLanControl.mockResolvedValue({ kind: 'Unavailable' })
+    const { host, find, advance } = await clockCard(true)
+    await advance(360000)
+    expect(mi.getReadings).toHaveBeenCalledTimes(2)
+    expect(mi.readLanControl).toHaveBeenCalledTimes(1)
+    expect(host.textContent).toContain('Retry status')
+    find('article app-property-control button').click()
+    expect(mi.setProperty).toHaveBeenCalledTimes(1)
+  })
+
+  it('reports a busy device without dropping a queued renewal or replaying the tap', async () => {
+    const { host, find, advance } = await clockCard()
+    const wait = pending()
+    TestBed.inject(ReadQueue).enqueue(bulb.did, async () => {
+      await wait.promise
+    })
+    await advance(275000)
+    find('article app-property-control button').click()
+    await advance(5)
+    expect(host.textContent).toContain('Device busy. Nothing sent.')
+    expect(mi.getReadings).toHaveBeenCalledTimes(1)
+    wait.resolve(null)
+    await advance(5)
+    expect(mi.getReadings).toHaveBeenCalledTimes(2)
+    expect(mi.setProperty).not.toHaveBeenCalled()
+    find('article app-property-control button').click()
+    expect(mi.setProperty).toHaveBeenCalledTimes(1)
+  })
+
+  it('defers refresh during a drag, retires it at expiry and rejects the late change', async () => {
+    const { host, advance } = await clockCard()
+    const slider = host.querySelector<HTMLInputElement>('input[type=range]')!
+    press(slider)
+    move(slider, 85)
+    await advance(299900)
+    expect(mi.getReadings).toHaveBeenCalledTimes(1)
+    expect(slider.value).toBe('85')
+    await advance(1000)
+    expect(slider.value).toBe('64')
+    change(slider, '85')
+    expect(mi.setProperty).not.toHaveBeenCalled()
+  })
+  it('clears drafts on hide even without focus loss', async () => {
+    const { host, show, settle } = await render()
+    const slider = host.querySelector<HTMLInputElement>('input[type=range]')!
+    press(slider)
+    move(slider, 88)
+    await settle()
+    show(false)
+    await settle()
+    expect(slider.value).toBe('64')
+    change(slider, '88')
+    expect(mi.setProperty).not.toHaveBeenCalled()
+  })
+
+  for (const kind of ['Offline', 'Unsupported', 'Busy', 'SpecUnavailable', 'Failed']) {
+    it('does not schedule stale notices or automatic retries for ' + kind, async () => {
+      if (kind === 'Failed') mi.getReadings.mockRejectedValue('private')
+      else mi.getReadings.mockResolvedValue({ kind })
+      const { advance, host } = await clockCard()
+      await advance(600000)
+      expect(host.textContent).not.toContain('out of date')
+      expect(mi.getReadings).toHaveBeenCalledTimes(1)
+    })
+  }
+
+  it('keeps a stable inert draft through a failed automatic refresh and recovery', async () => {
+    const { open, button, settle, fixture } = await render()
+    const panel = await open()
+    button('Edit card').click()
+    await settle()
+    const first = panel.querySelector('[data-key]')
+    mi.getReadings.mockRejectedValueOnce('failed')
+    fixture.componentInstance.controls()!.refresh('renew')
+    await settle()
+    expect(panel.querySelector('[data-key]')).toBe(first)
+    expect(panel.querySelector('input,select,[role=switch]')).toBeNull()
+    button('Cancel').click()
+    await settle()
+    button('Retry status').click()
+    await settle()
+    expect(panel.querySelector('app-shortcut-order')).toBeNull()
+    expect(panel.textContent).toContain('Edit card')
+  })
+
+  it('formats units and labeled empty values without treating arbitrary RGB as colors', () => {
+    const row = {
+      ...brightness,
+      control: undefined,
+      format: 'uint8',
+      hint: 'Brightness' as const,
+      state: { kind: 'Value' as const, value: 42, choice: null },
+    }
+    expect(format(row)).toBe('42%')
+    expect(format({ ...row, unit: 'kelvin' })).toBe('42 K')
+    expect(format({ ...row, unit: 'celsius' })).toBe('42 °C')
+    expect(
+      format({ ...row, unit: null, state: { ...row.state, value: '', choice: 'Quiet' } }, true)
+    ).toBe('Quiet (“”)')
+    expect(format({ ...row, hint: 'Rgb', state: { ...row.state, value: 'invalid' } })).toBe(
+      'Unavailable'
+    )
+  })
+
+  it('waits to refresh in the same two read slots and leaves queued cards usable', async () => {
+    const cards = await Promise.all(
+      ['1', '2', '3', '4'].map((did) => render({ ...bulb, did, lanControl: false }, false))
+    )
+    vi.useFakeTimers({ toFake: ['Date', 'performance', 'setTimeout', 'clearTimeout'] })
+    for (const card of cards) card.show()
+    await vi.advanceTimersByTimeAsync(1)
+    for (const card of cards) card.fixture.detectChanges()
+    const a = pending(),
+      b = pending()
+    mi.getReadings.mockReturnValueOnce(a.promise).mockReturnValueOnce(b.promise)
+    await vi.advanceTimersByTimeAsync(275000)
+    expect(mi.getReadings).toHaveBeenCalledTimes(6)
+    cards[2].find('article app-property-control button').click()
+    cards[3].show(false)
+    expect(mi.setProperty).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ did: '3' }),
+      2,
+      1,
+      'switch',
+      false
+    )
+    a.resolve(snapshot)
+    b.resolve(snapshot)
+    await vi.advanceTimersByTimeAsync(10)
+    expect(mi.getReadings.mock.calls.slice(4).map(([d]) => d.did)).toEqual(['1', '2', '3'])
+  })
+
+  it('stops before a second request when a card leaves the screen mid-refresh', async () => {
+    const wait = pending()
+    mi.getReadings.mockReturnValueOnce(wait.promise)
+    const { show, settle } = await render()
+    show(false)
+    wait.resolve(snapshot)
+    await settle()
+    expect(mi.readLanControl).not.toHaveBeenCalled()
+    show()
+    await settle()
+    expect(mi.getReadings).toHaveBeenCalledTimes(2)
+    expect(mi.readLanControl).toHaveBeenCalledTimes(1)
+  })
+
+  it('discards in-flight grants when another device renews a memory-only session', async () => {
+    const wait = pending()
+    mi.readLanControl.mockReturnValueOnce(wait.promise)
+    const desk = await render()
+    mi.getReadings.mockImplementationOnce(async () => {
+      session.set({ id: 1, revision: 1 })
+      return { kind: 'Renewed' }
+    })
+    await render({ ...bulb, did: 'other', lanControl: false })
+    wait.resolve({ ...lan, ticket: 'previous-session' })
+    await expect.poll(() => mi.readLanControl.mock.calls.length).toBe(2)
+    await desk.settle()
+    desk.find('article app-lan-control button').click()
+    expect(mi.setLight).toHaveBeenCalledExactlyOnceWith(bulb, 'Lan', 'lan', true)
+  })
+
+  it('retains read-only outage values without repeatedly refreshing the registry', async () => {
+    mi.getReadings.mockResolvedValue({
+      ...available,
+      verifySpec: true,
+      services: [
+        {
+          siid: 2,
+          label: 'Sensor',
+          properties: [{ piid: 1, hint: 'AirTemperature', unit: 'celsius', state: value(21) }],
+        },
+      ],
+    })
+    const { host, advance } = await clockCard()
+    await advance(600000)
+    expect(host.textContent).toContain('21 °C')
+    expect(host.textContent).toContain('Read-only')
+    expect(host.querySelector('app-property-control, [role=switch]')).toBeNull()
+    expect(mi.getReadings).toHaveBeenCalledTimes(1)
+  })
+
+  it('resets a rejected black draft when the current valid color is selected again', async () => {
+    const { open, settle } = await render()
+    const panel = await open()
+    const picker = panel.querySelector<HTMLInputElement>('input[type=color]')!
+    for (const hex of ['#000000', '#ff8000']) {
+      picker.click()
+      change(picker, hex)
+      await settle()
+      expect(!!panel.querySelector('[role=alert]')).toBe(hex === '#000000')
+    }
+    expect(mi.setLight).not.toHaveBeenCalled()
+  })
+
+  it('limits initial work to two visible online devices, serializes LAN and drops hidden or destroyed waiters', async () => {
+    const first = pending(),
+      second = pending(),
+      network = pending()
+    mi.getReadings.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise)
+    mi.readLanControl.mockReturnValueOnce(network.promise)
+    const cards = []
+    for (let i = 1; i <= 6; i++)
+      cards.push(await render({ ...bulb, did: String(i), isOnline: i !== 6 }, false))
+    expect(mi.getReadings).not.toHaveBeenCalled()
+    for (const card of cards) {
+      card.show()
+      card.show()
+    }
+    expect(mi.getReadings.mock.calls.map(([d]) => d.did)).toEqual(['1', '2'])
+    cards[2].show(false)
+    cards[3].fixture.destroy()
+    first.resolve(snapshot)
+    await cards[0].settle()
+    expect(mi.readLanControl).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ did: '1' }))
+    expect(mi.getReadings).toHaveBeenCalledTimes(2)
+    network.resolve(lan)
+    await expect.poll(() => mi.getReadings.mock.calls.map(([d]) => d.did)).toEqual(['1', '2', '5'])
+    second.resolve(snapshot)
+    await cards[1].settle()
+    expect(cards[5].host.textContent).toContain('Offline')
+    expect(mi.setLight).not.toHaveBeenCalled()
+    expect(mi.setProperty).not.toHaveBeenCalled()
+    expect(mi.invokeAction).not.toHaveBeenCalled()
+  })
+
+  it('enables and disables LAN in one gesture, rotating only on an exact readback', async () => {
+    const { host, find, settle } = await render()
+    const control = find('article app-lan-control [role=switch]')
+    expect(host.textContent).toContain('local network')
+    expect(control.getAttribute('aria-checked')).toBe('false')
+    const ack = pending()
+    mi.setLight.mockReturnValueOnce(ack.promise).mockResolvedValueOnce(matched(false))
+    control.focus()
+    control.click()
+    control.click()
+    find('article app-property-control button').click()
+    expect(mi.setLight).toHaveBeenCalledExactlyOnceWith(bulb, 'Lan', 'lan', true)
+    expect(mi.setProperty).not.toHaveBeenCalled()
+    expect(control.getAttribute('aria-checked')).toBe('false')
+    ack.resolve(matched(true))
+    await settle()
+    expect(control.getAttribute('aria-checked')).toBe('true')
+    expect(document.activeElement === control).toBe(true)
+    control.click()
+    expect(mi.setLight).toHaveBeenLastCalledWith(bulb, 'Lan', 'rotated', false)
+    await settle()
+    expect(control.getAttribute('aria-checked')).toBe('false')
+    expect(mi.readLanControl).toHaveBeenCalledTimes(1)
+  })
+
+  it('retains no LAN ticket from pending or unverified replies and never retries a send', async () => {
+    const { find, settle, host } = await render()
+    const next = pending()
+    mi.readLanControl.mockReturnValueOnce(next.promise)
+    mi.setLight.mockResolvedValueOnce({ ...matched(true), pending: true })
+    const control = find('article app-lan-control button')
+    control.click()
+    await expect.poll(() => mi.readLanControl.mock.calls.length).toBe(2)
+    control.click()
+    expect(mi.setLight).toHaveBeenCalledTimes(1)
+    next.resolve({ kind: 'Available', enabled: true, ticket: 'confirmed' })
+    await settle()
+    expect(host.textContent).toContain('Pending')
+    mi.setLight.mockResolvedValueOnce({
+      kind: 'Acknowledged',
+      pending: false,
+      check: { kind: 'Unavailable' },
+    })
+    mi.readLanControl.mockRejectedValueOnce('private')
+    control.click()
+    await expect.poll(() => mi.readLanControl.mock.calls.length).toBe(3)
+    await settle()
+    expect(mi.setLight).toHaveBeenLastCalledWith(bulb, 'Lan', 'confirmed', false)
+    expect(mi.setLight).toHaveBeenCalledTimes(2)
+    expect(find('article app-lan-control button')).toBeNull()
+    expect(host.textContent).toContain('unconfirmed')
+    expect(host.textContent).not.toContain('private')
+  })
+
+  it('ignores a late LAN read after device replacement', async () => {
+    const late = pending()
+    mi.readLanControl.mockReturnValueOnce(late.promise)
+    const { replace, find, settle } = await render()
+    await replace({ ...bulb, did: 'other', lanControl: false })
+    late.resolve({ kind: 'Available', enabled: true, ticket: 'old' })
+    await settle()
+    expect(find('article app-lan-control')).toBeNull()
+    expect(mi.setLight).not.toHaveBeenCalled()
+  })
+
+  it('never assumes LAN from a model, invents Off or exposes a raw error', async () => {
+    mi.readLanControl.mockResolvedValueOnce({ kind: 'Busy' }).mockRejectedValueOnce('private')
+    mi.getReadings.mockResolvedValue({ kind: 'Unsupported' })
+    const { host, find, button, settle, replace } = await render()
+    expect(host.textContent).toContain('Busy')
+    button('Retry status').click()
+    await settle()
+    expect(host.textContent).toContain('Unavailable')
+    expect(host.textContent).not.toMatch(/private|Off/)
+    expect(find('[role=switch]')).toBeNull()
+    await replace({ ...bulb, model: 'yeelink.light.mbulb3', lanControl: false })
+    expect(find('app-lan-control')).toBeNull()
+    expect(mi.readLanControl).toHaveBeenCalledTimes(2)
+  })
+
+  it('keeps a local slider draft through repeated key changes and commits only once per gesture', async () => {
+    const { host, settle } = await render()
+    const slider = host.querySelector<HTMLInputElement>('input[type=range]')!
+    function move(n: number) {
+      slider.value = String(n)
+      slider.dispatchEvent(new Event('input'))
+    }
+    press(slider)
+    move(65)
+    move(66)
+    expect(mi.setProperty).not.toHaveBeenCalled()
+    slider.dispatchEvent(new Event('change'))
+    slider.dispatchEvent(new Event('change'))
+    await settle()
+    expect(mi.setProperty).toHaveBeenCalledExactlyOnceWith(bulb, 2, 2, 'level', 66)
+    expect(mi.getReadings).toHaveBeenCalledTimes(2)
+    const next = host.querySelector<HTMLInputElement>('input[type=range]')!
+    for (const n of [65, 66, 67]) {
+      next.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', repeat: n !== 65 }))
+      next.value = String(n)
+      next.dispatchEvent(new Event('input'))
+      next.dispatchEvent(new Event('change'))
+    }
+    next.dispatchEvent(new KeyboardEvent('keyup', { key: 'Shift' }))
+    expect(mi.setProperty).toHaveBeenCalledTimes(1)
+    next.dispatchEvent(new KeyboardEvent('keyup', { key: 'ArrowRight' }))
+    await settle()
+    expect(mi.setProperty).toHaveBeenCalledTimes(2)
+    expect(mi.setProperty).toHaveBeenLastCalledWith(bulb, 2, 2, 'level', 67)
+    expect(mi.getReadings).toHaveBeenCalledTimes(3)
+  })
+
+  it('shows one color5 picker per surface, ignores black and never grants one to color2', async () => {
+    const { host, open, settle, replace } = await render()
+    const dialog = await open()
+    expect(dialog.querySelectorAll('input[type=color]')).toHaveLength(1)
+    expect(dialog.textContent).not.toContain('16744448')
+    const picker = dialog.querySelector<HTMLInputElement>('input[type=color]')!
+    picker.click()
+    picker.value = '#000000'
+    picker.dispatchEvent(new Event('change'))
+    await settle()
+    expect(dialog.textContent).toContain('other than black')
+    picker.click()
+    picker.value = '#0102ff'
+    picker.dispatchEvent(new Event('input'))
+    expect(mi.setLight).not.toHaveBeenCalled()
+    picker.dispatchEvent(new Event('change'))
+    picker.dispatchEvent(new Event('change'))
+    expect(mi.setLight).toHaveBeenCalledExactlyOnceWith(bulb, 'Rgb', 'color', 0x0102ff)
+    await settle()
+    mi.getReadings.mockResolvedValue({ ...available, services: [light] })
+    await replace({ ...bulb, model: 'yeelink.light.color2' })
+    await open()
+    expect(host.querySelector('input[type=color]')).toBeNull()
+    expect(host.textContent).toContain('#FF8000')
+  })
+
+  it('sends a single color preset through the existing RGB grant and drops it when the grant disappears', async () => {
+    const { find, settle } = await render()
+    const amber = find('article [aria-label^="Amber"]')
+    const ready = pending()
+    mi.setLight.mockReturnValueOnce(ready.promise)
+    mi.getReadings.mockResolvedValueOnce({ ...available, services: [light] })
+    amber.click()
+    amber.click()
+    expect(mi.setLight).toHaveBeenCalledExactlyOnceWith(bulb, 'Rgb', 'color', 0xffac44)
+    ready.resolve(matched(0xffac44))
+    await settle()
+    await expect.poll(() => !!find('article [aria-label^="Amber"]')).toBe(false)
+    expect(mi.getReadings).toHaveBeenCalledTimes(2)
+  })
+
+  it('keeps lamp15 main and ambient separate even when aggregate power says on', async () => {
+    const lamp = { ...bulb, model: 'yeelink.light.lamp15' }
+    mi.getReadings.mockResolvedValue({
+      ...available,
+      services: [{ ...light, properties: [{ ...power, state: value(true), control: undefined }] }],
+      lights: [
+        { field: 'Power', state: value(false), control: toggle },
+        { field: 'BackgroundPower', state: value(true), control: { ...toggle, ticket: 'ambient' } },
+        { field: 'BackgroundBrightness', state: value(40), control: range },
+      ],
+    })
+    const { host, find, settle } = await render(lamp)
+    expect(host.textContent).toContain('Main off, Ambient on')
+    expect(host.querySelector('[aria-label^="Ambient brightness"]')).not.toBeNull()
+    expect(host.textContent).not.toContain('Switch Status')
+    find('[aria-label^="Ambient light"]').click()
+    await settle()
+    expect(mi.setLight).toHaveBeenCalledExactlyOnceWith(lamp, 'BackgroundPower', 'ambient', false)
+    find('[aria-label^="Power"]').click()
+    expect(mi.setLight).toHaveBeenLastCalledWith(lamp, 'Power', 'switch', true)
+  })
+
+  function fanFixture() {
+    const fan = { ...bulb, model: 'zhimi.fan.za5', lanControl: false }
+    const choice = (labels: string[], start = 0) => ({
+      ticket: 'fan',
+      domain: { kind: 'Choice', options: labels.map((label, i) => ({ label, value: i + start })) },
+    })
+    const speed = {
+      piid: 2,
+      hint: 'Speed',
+      state: value(2),
+      control: choice(['1', '2', '3', '4'], 1),
+    }
+    const mode = {
+      piid: 5,
+      hint: 'Mode',
+      state: value(1, 'Straight Wind'),
+      control: choice(['Natural Wind', 'Straight Wind']),
+    }
+    const debug = { piid: 7, label: 'Vendor debug', state: value(1820) }
+    const view = (level: unknown) => ({
+      ...available,
+      services: [{ siid: 2, label: 'Fan', properties: [power, level, mode, debug] }],
+    })
+    mi.getReadings.mockResolvedValue(view(speed))
+    return { fan, speed, view }
+  }
+
+  it('previews the same full-width choice groups and selection without live controls', async () => {
+    const { fan } = fanFixture()
+    const { open, button, settle, host } = await render(fan)
+    const panel = await open()
+    button('Edit card').click()
+    await settle()
+    const groups = (parent: Element) =>
+      Array.from(parent.querySelectorAll('.shortcut-tiles > .full'), (tile) =>
+        Array.from(tile.querySelectorAll('.choice-row .btn'), (option) => [
+          option.textContent?.trim(),
+          option.classList.contains('btn-ghost'),
+        ])
+      )
+    const preview = groups(panel)
+    expect(preview.map((row) => row.map(([label]) => label))).toEqual([
+      ['1', '2', '3', '4'],
+      ['Natural Wind', 'Straight Wind'],
+    ])
+    expect(panel.querySelector('.layout-pick :is(button, select, input, [role=group])')).toBeNull()
+    panel.querySelector<HTMLElement>('.choice-row span')!.click()
+    await settle()
+    expect(panel.textContent).toContain('Always full width')
+    button('Done').click()
+    await settle()
+    expect(groups(host.querySelector('article')!)).toEqual(preview)
+    expect(mi.setProperty).not.toHaveBeenCalled()
+  })
+
+  it('uses only granted fan levels and sends numeric mode zero directly', async () => {
+    const { fan, speed, view } = fanFixture()
+    const { button, host, settle, replace, open } = await render(fan)
+    button('4').click()
+    await settle()
+    expect(mi.setProperty).toHaveBeenCalledExactlyOnceWith(fan, 2, 2, 'fan', 4)
+    button('Natural Wind').click()
+    await settle()
+    expect(mi.setProperty).toHaveBeenLastCalledWith(fan, 2, 5, 'fan', 0)
+    expect(host.textContent).not.toContain('Vendor debug')
+    const fanPanel = await open()
+    expect(fanPanel.querySelector('[role=group] span')?.classList.contains('sr-only')).toBe(false)
+    mi.getReadings.mockResolvedValue(view({ ...speed, control: undefined }))
+    await replace({ ...fan, model: 'dmaker.fan.p5' })
+    expect(host.querySelector('[role=group][aria-label^="Speed"]')).toBeNull()
+    expect(button('Straight Wind')).toBeDefined()
+    const panel = await open()
+    const select = panel.querySelector('select')!
+    press(select)
+    select.value = '0'
+    select.dispatchEvent(new Event('change'))
+    await settle()
+    expect(mi.setProperty).toHaveBeenLastCalledWith(
+      expect.objectContaining({ model: 'dmaker.fan.p5' }),
+      2,
+      5,
+      'fan',
+      0
+    )
+  })
+
+  it('renders sensor values without write affordances', async () => {
+    mi.getReadings.mockResolvedValue({
+      ...available,
+      services: [
+        {
+          siid: 2,
+          properties: [
+            { piid: 1, hint: 'AirTemperature', unit: 'celsius', state: value(22.4) },
+            { piid: 2, hint: 'Humidity', unit: 'percentage', state: value(48.5) },
+            { piid: 3, hint: 'Battery', unit: 'percentage', state: value(87) },
+          ],
+        },
+      ],
+    })
+    const { host } = await render({ ...bulb, model: 'miaomiaoce.sensor_ht.t2', lanControl: false })
+    expect(Array.from(host.querySelectorAll('dd'), (e) => e.textContent?.trim())).toEqual([
+      '22.4 °C',
+      '48.5%',
+      '87%',
+    ])
+    expect(host.querySelector('input,select,[role=switch]')).toBeNull()
+  })
+
+  for (const mode of ['Playback', 'Identify']) {
+    it(
+      'sends a stateless ' + mode + ' action once and restores fresh controls after pending',
+      async () => {
+        const device = {
+          ...bulb,
+          model: mode === 'Playback' ? 'xiaomi.wifispeaker.lx06' : 'roborock.vacuum.a15',
+          lanControl: false,
+        }
+        const actions = mode === 'Playback' ? ['Play', 'Pause', 'Next', 'Previous'] : ['Identify']
+        const grants = actions.map((label, i) => ({
+          ...command(mode, label, i + 1),
+          playback: mode === 'Playback' ? ['play', 'pause', 'next', 'previous'][i] : undefined,
+        }))
+        mi.getReadings.mockResolvedValue(actionView(...grants))
+        mi.invokeAction.mockResolvedValue({ kind: 'Pending' })
+        const { host, button, settle } = await render(device)
+        if (mode === 'Playback') {
+          expect(
+            Array.from(host.querySelectorAll('app-device-actions button'), (b) =>
+              b.textContent?.trim()
+            )
+          ).toEqual(['Previous', 'Play', 'Pause', 'Next'])
+        }
+        const trigger = button(mode === 'Playback' ? 'Play' : 'Locate (may sound)')
+        trigger.focus()
+        trigger.click()
+        trigger.click()
+        await settle()
+        expect(mi.invokeAction).toHaveBeenCalledExactlyOnceWith(device, 4, {
+          action: grants[0],
+          inputs: [],
+        })
+        expect(mi.getReadings).toHaveBeenCalledTimes(2)
+        expect(host.textContent).toContain('Pending')
+        expect(host.textContent).not.toMatch(/Playing|Completed/)
+        expect(host.querySelector('dialog[open]')).toBeNull()
+        expect(document.activeElement === trigger).toBe(true)
+      }
+    )
+  }
+
+  it('requires a clean, validated, stepped form for relative and timed operations', async () => {
+    const adjust = {
+      ...command('Adjust', 'Color Temperature Up', 2),
+      inputs: [
+        {
+          piid: 16,
+          label: 'Amount',
+          unit: 'kelvin',
+          domain: { kind: 'Range', min: 100, max: 500, step: 100 },
+        },
+      ],
+    }
+    const fade = {
+      ...command('Transition', 'Set Brightness', 3),
+      inputs: [
+        {
+          piid: 3,
+          label: 'Brightness',
+          unit: 'percentage',
+          domain: { kind: 'Range', min: 5, max: 100, step: 5 },
+        },
+        {
+          piid: 2,
+          label: 'Duration',
+          unit: 'minutes',
+          domain: { kind: 'Range', min: 1, max: 30, step: 1 },
+        },
+      ],
+    }
+    const lamp = { ...bulb, model: 'xiaomi.light.cd40', lanControl: false }
+    mi.getReadings.mockResolvedValue(actionView(adjust, fade))
+    const { host, button, open, settle } = await render(lamp)
+    expect(host.querySelector('app-device-actions')).toBeNull()
+    const dialog = await open()
+    button('Color Temperature Up').click()
+    await settle()
+    const select = dialog.querySelector('select')!
+    select.value = '200'
+    select.dispatchEvent(new Event('change'))
+    button('Cancel').click()
+    await settle()
+    button('Color Temperature Up').click()
+    await settle()
+    expect(dialog.querySelector('select')!.value).toBe('')
+    button('Cancel').click()
+    await settle()
+    const trigger = button('Set Brightness')
+    trigger.click()
+    await settle()
+    expect(host.querySelectorAll('dialog[open]')).toHaveLength(1)
+    const [level, minutes] = Array.from(dialog.querySelectorAll('input'))
+    const edit = (el: HTMLInputElement, v: string) => {
+      el.value = v
+      el.dispatchEvent(new Event('input'))
+    }
+    edit(minutes, '3')
+    const confirm = button('Confirm Set Brightness')
+    for (const v of ['0', '56', '105', '55.5', '']) {
+      edit(level, v)
+      await settle()
+      expect(confirm.disabled).toBe(true)
+    }
+    edit(level, '55')
+    await settle()
+    expect(mi.invokeAction).not.toHaveBeenCalled()
+    confirm.focus()
+    confirm.click()
+    confirm.click()
+    await settle()
+    expect(mi.invokeAction).toHaveBeenCalledExactlyOnceWith(lamp, 4, {
+      action: fade,
+      inputs: [
+        { piid: 3, value: 55 },
+        { piid: 2, value: 3 },
+      ],
+    })
+    expect(document.activeElement === trigger).toBe(true)
+  })
+
+  it('handles successive Escape presses inside the editor and info before native dialog close', async () => {
+    const { open, button, settle, find } = await render()
+    const panel = await open()
+    const escape = async () => {
+      const event = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+      expect(panel.dispatchEvent(event)).toBe(false)
+      await settle()
+      expect(panel.open).toBe(true)
+    }
+    button('Edit card').click()
+    await settle()
+    find('[data-key="2-2"]').click()
+    await settle()
+    await escape()
+    expect(find('[data-key="2-2"]').getAttribute('aria-pressed')).toBe('false')
+    await escape()
+    expect(document.activeElement).toBe(button('Edit card'))
+    button('Device info').click()
+    await settle()
+    await escape()
+    expect(document.activeElement).toBe(button('Device info'))
+  })
+
+  it('lifts only the current shortcut after a stationary touch, before any movement', async () => {
+    const { open, button, settle, find } = await render()
+    const panel = await open()
+    button('Edit card').click()
+    await settle()
+    const tile = find('[data-key="2-2"]')
+    tile.setPointerCapture = vi.fn()
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+
+    press(tile, { pointerType: 'touch' })
+    await vi.advanceTimersByTimeAsync(200)
+    tile.dispatchEvent(new PointerEvent('pointercancel', { pointerId: 1 }))
+    press(tile, { pointerType: 'touch', pointerId: 2 })
+    await vi.advanceTimersByTimeAsync(150)
+    await settle()
+    expect(panel.querySelector('.lifted')).toBeNull()
+
+    await vi.advanceTimersByTimeAsync(160)
+    await settle()
+    expect(panel.querySelector('.lifted')).toBe(tile)
+    tile.dispatchEvent(new PointerEvent('pointerup', { pointerId: 2 }))
+    await vi.advanceTimersByTimeAsync(10)
+    await settle()
+    expect(panel.querySelector('.lifted')).toBeNull()
+    expect(mi.setLight).not.toHaveBeenCalled()
+    expect(mi.setProperty).not.toHaveBeenCalled()
+  })
+
+  it('edits a draft with the keyboard, preserves widths by identity, and scopes saves to the device', async () => {
+    const { host, open, button, settle, replace, find } = await render()
+    const first = () =>
+      host.querySelector('article app-device-readings input')!.getAttribute('type')
+    const dialog = await open()
+    button('Edit card').click()
+    await settle()
+    const level = find('[data-key="2-2"]')
+    level.click()
+    await settle()
+    button('Full width').click()
+    await settle()
+    level.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft' }))
+    await settle()
+    expect(dialog.querySelector('[data-key]')).toBe(level)
+    expect(document.activeElement).toBe(level)
+    expect(level.classList.contains('full')).toBe(true)
+    expect(first()).toBe('color')
+    button('Done').click()
+    await settle()
+    expect(first()).toBe('range')
+    expect(
+      host
+        .querySelector('article app-device-readings app-property-control')
+        ?.classList.contains('full')
+    ).toBe(true)
+    expect(document.activeElement).toBe(find('article [aria-haspopup]'))
+    await open()
+    button('Edit card').click()
+    await settle()
+    button('Reset to default').click()
+    await settle()
+    button('Cancel').click()
+    await settle()
+    expect(document.activeElement).toBe(button('Edit card'))
+    expect(first()).toBe('range')
+    expect(mi.getReadings).toHaveBeenCalledTimes(1)
+    expect(mi.setProperty).not.toHaveBeenCalled()
+    expect(mi.setLight).not.toHaveBeenCalled()
+    await replace({ ...bulb })
+    expect(first()).toBe('range')
+    await replace({ ...bulb, did: 'another' })
+    expect(first()).toBe('color')
+  })
+
+  it('adds all distinct shortcuts, removes without replacement, and keeps the checklist stable', async () => {
+    const lamp = { ...bulb, model: 'yeelink.light.lamp15' }
+    mi.getReadings.mockResolvedValue({
+      ...available,
+      services: [],
+      lights: [
+        { field: 'Power', state: value(true), control: toggle },
+        { field: 'Brightness', state: value(30), control: range },
+        {
+          field: 'Temperature',
+          state: value(3200),
+          control: { ticket: 'kelvin', domain: { kind: 'Range', min: 2700, max: 6500, step: 1 } },
+        },
+        { field: 'BackgroundPower', state: value(true), control: toggle },
+        { field: 'BackgroundBrightness', state: value(60), control: range },
+        { field: 'BackgroundRgb', state: value(0xff8000), control: rgb },
+      ],
+    })
+    const { open, button, settle, find } = await render(lamp)
+    const panel = await open()
+    button('Edit card').click()
+    await settle()
+    const keys = () =>
+      Array.from(panel.querySelectorAll<HTMLElement>('[data-key]'), (e) => e.dataset['key'])
+    expect(keys()).toEqual(['Brightness', 'BackgroundPower', 'BackgroundBrightness'])
+    expect(panel.querySelector('input,select,app-property-control,app-lan-control')).toBeNull()
+    button('Choose shortcuts').click()
+    await settle()
+    const checks = Array.from(panel.querySelectorAll<HTMLButtonElement>('[role=checkbox]'))
+    expect(checks.map((el) => el.getAttribute('aria-checked'))).toEqual([
+      'true',
+      'false',
+      'true',
+      'true',
+      'false',
+    ])
+    checks[1].click()
+    checks[4].click()
+    await settle()
+    expect(new Set(keys()).size).toBe(5)
+    expect(panel.querySelectorAll('[role=checkbox]')[4]).toBe(checks[4])
+    checks[0].click()
+    await settle()
+    expect(keys()).toEqual([
+      'BackgroundPower',
+      'BackgroundBrightness',
+      'Temperature',
+      'BackgroundRgb',
+    ])
+    panel.dispatchEvent(new Event('cancel'))
+    await settle()
+    find('[data-key="BackgroundRgb"]').click()
+    await settle()
+    expect(panel.textContent).toContain('Always full width')
+    button('Remove').click()
+    await settle()
+    expect(keys()).toEqual(['BackgroundPower', 'BackgroundBrightness', 'Temperature'])
+    button('Done').click()
+    await settle()
+    expect(find('article input[type=color]')).toBeNull()
+    expect(mi.getReadings).toHaveBeenCalledTimes(1)
+    expect(mi.readLanControl).toHaveBeenCalledTimes(1)
+    expect(mi.setLight).not.toHaveBeenCalled()
+  })
+
+  it('supports an empty layout and restores hidden keys in place after a grant returns', async () => {
+    const { open, button, settle, fixture, find, host } = await render()
+    const card = fixture.componentInstance.controls()!
+    fixture.componentInstance.order.set([{ key: '2-2', full: true }, { key: 'Rgb' }])
+    mi.getReadings.mockResolvedValueOnce({ ...available, services: [light] })
+    card.refresh('manual')
+    await settle()
+    expect(find('article input[type=color]')).toBeNull()
+    await open()
+    button('Edit card').click()
+    await settle()
+    find('[data-key]').click()
+    await settle()
+    button('Remove').click()
+    await settle()
+    button('Done').click()
+    await settle()
+    expect(host.querySelector('article input')).toBeNull()
+    card.refresh('manual')
+    await settle()
+    expect(find('article input[type=color]')).not.toBeNull()
+    expect(find('article input[type=range]')).toBeNull()
+  })
+
+  it('keeps a read-only overall service separate from both independently granted channels', async () => {
+    mi.getReadings.mockResolvedValue({
+      ...available,
+      services: [
+        { siid: 2, label: 'Overall', properties: [{ ...power, control: undefined }] },
+        ...['Top', 'Bottom'].map((label, i) => ({
+          siid: 3 + i,
+          label,
+          properties: [{ ...power, state: value(!i) }, { ...brightness }],
+        })),
+      ],
+    })
+    const { host, open, button, settle } = await render({
+      ...bulb,
+      model: 'xiaomi.light.ceil06',
+      lanControl: false,
+    })
+    expect(
+      Array.from(
+        host.querySelectorAll('article [role=switch],article input,article [role=img]'),
+        (el) => el.getAttribute('aria-label')?.split(' · ')[0]
+      )
+    ).toEqual(['Top power', 'Top brightness', 'Bottom power', 'Bottom brightness'])
+    expect(host.querySelector('.power-button')).toBeNull()
+    const panel = await open()
+    expect(panel.textContent).toContain('Overall')
+    for (const surface of [host.querySelector('article')!, panel]) {
+      expect(surface.querySelectorAll('input[type=range]')).toHaveLength(1)
+      expect(surface.querySelector('.channel-off')?.textContent).toContain('Off')
+      expect(surface.querySelector('[aria-label^="Top brightness"]')?.tagName).toBe('INPUT')
+    }
+    button('Device info').click()
+    await settle()
+    expect(panel.querySelector('details')?.textContent?.match(/64%/g)).toHaveLength(2)
+  })
+
+  it('does not dim controls from a missing or ambiguous switch, or an unrelated service', async () => {
+    mi.getReadings.mockResolvedValue({
+      ...available,
+      services: [
+        { siid: 2, label: 'Overall', properties: [power] },
+        {
+          siid: 3,
+          label: 'Left',
+          properties: [
+            { ...power, state: { kind: 'Unavailable' }, control: undefined },
+            brightness,
+          ],
+        },
+        {
+          siid: 4,
+          label: 'Right',
+          properties: [power, { ...power, piid: 5, control: undefined }, brightness],
+        },
+        { siid: 5, label: 'Side', properties: [brightness] },
+      ],
+    })
+    const { host } = await render({ ...bulb, lanControl: false })
+    expect(host.querySelectorAll('article input[type=range]')).toHaveLength(3)
+    expect(host.querySelector('.channel-off')).toBeNull()
+  })
+
+  it('identifies read-only channels even when a power value is missing', async () => {
+    mi.getReadings.mockResolvedValue({
+      ...available,
+      services: ['Left', 'Right'].map((label, i) => ({
+        siid: 2 + i,
+        label,
+        properties: [
+          { ...power, control: undefined, state: i ? { kind: 'Unavailable' } : value(true) },
+        ],
+      })),
+    })
+    const { host, open } = await render({ ...bulb, model: 'dummy.switch.wall', lanControl: false })
+    expect(host.textContent).toContain('Left on, Right state unavailable')
+    expect((await open()).textContent).toMatch(/Left.*On.*Right.*Unavailable/)
+    expect(host.querySelector('[role=switch],input')).toBeNull()
+  })
+
+  for (const identity of [{ did: 'group.42' }, { pid: '17' }, { pid: 17 }]) {
+    it(
+      'never exposes group secrets, commands or stray grants for ' + JSON.stringify(identity),
+      async () => {
+        const device = {
+          ...bulb,
+          ...identity,
+          extra: { member_list: { status: '1', member_ship: { secret: '1' } } },
+        }
+        const action = command('Identify', 'Identify', 1)
+        const service = { ...light, properties: [power, brightness], actions: [action] }
+        mi.getReadings.mockResolvedValue({ ...snapshot, services: [service] })
+        const { host, fixture, open, find } = await render(device)
+        const card = fixture.componentInstance.controls()!
+        await open()
+        expect(host.textContent).toContain('view only')
+        expect(host.textContent).toContain('Off')
+        expect(host.innerHTML).not.toMatch(
+          /member_ship|dummy-secret|LAN control|raw command|Edit card|Identify/
+        )
+        expect(
+          host.querySelector('[role=switch],input,select,app-lan-control,app-device-actions')
+        ).toBeNull()
+        expect(find('.device-data button.link')?.textContent).toContain('for ' + device.model)
+        const data = card.readings()!
+        if (data.kind !== 'Available') throw new Error('Missing report')
+        card.write(data.services[0].properties[0], true)
+        card.invoke(data.services[0], { action: data.services[0].actions![0], inputs: [] })
+        expect(mi.readLanControl).not.toHaveBeenCalled()
+        expect(mi.setLight).not.toHaveBeenCalled()
+        expect(mi.setProperty).not.toHaveBeenCalled()
+        expect(mi.invokeAction).not.toHaveBeenCalled()
+      }
+    )
+  }
+
+  it('keeps the same service focused when duplicate switch names change', async () => {
+    const switches = (...labels: string[]) => ({
+      ...available,
+      services: labels.map((label, i) => ({ siid: i + 2, label, properties: [power] })),
+    })
+    mi.getReadings.mockResolvedValueOnce(switches('Switch 3', 'Switch', 'Switch'))
+    const { open, fixture, settle } = await render()
+    const panel = await open()
+    const controls = () => panel.querySelectorAll<HTMLButtonElement>('section [role=switch]')
+    const second = controls()[1]
+    second.focus()
+    mi.getReadings.mockResolvedValueOnce(switches('Left', 'Center', 'Right'))
+    fixture.componentInstance.controls()!.refresh('renew')
+    await settle()
+    expect(controls()[1].textContent).toContain('Center')
+    expect(document.activeElement).toBe(second)
+  })
+
+  it('reports only populated sections for mixed light and service readings', async () => {
+    mi.getReadings.mockResolvedValue({
+      ...snapshot,
+      services: [
+        light,
+        { siid: 3, label: 'Side', properties: [power] },
+        { siid: 4, label: 'Controls', properties: [], actions: [command('Identify', 'Locate', 1)] },
+      ],
+    })
+    const { open, button, settle } = await render()
+    const panel = await open()
+    button('Device info').click()
+    await settle()
+    const sections = panel.querySelectorAll('details section')
+    expect(Array.from(sections, (section) => section.textContent)).toEqual([
+      expect.stringContaining('PIID 2'),
+      expect.stringContaining('PIID 1'),
+      expect.stringContaining('#FF8000'),
+    ])
+  })
+
+  it('explains an action-only service without exposing group actions', async () => {
+    mi.getSpec.mockResolvedValue({
+      services: [
+        { iid: 4, label: 'Controls', properties: [], actions: [{ iid: 1, label: 'Locate' }] },
+      ],
+    })
+    const { open, button, settle } = await render({ ...bulb, did: 'group.42' })
+    const panel = await open()
+    button('Capabilities').click()
+    await settle()
+    expect(panel.textContent).toContain('No properties listed')
+    expect(panel.textContent).not.toContain('Locate')
+  })
+
+  it('shows fixed published access positions and only links safe model segments', () => {
+    expect(accessKey([])).toEqual({ letters: '···', name: 'No access listed' })
+    expect(accessKey(['notify', 'read'])).toEqual({ letters: 'R·N', name: 'read, notify' })
+    expect(accessKey(['write']).letters).toBe('·W·')
+    expect(accessKey(['custom']).letters).toBe('???')
+    expect(accessKey(undefined).name).toBe('Unknown access')
+    for (const model of [
+      'a.b',
+      'a.b.c/../',
+      'a..b.c',
+      'https://example.invalid',
+      'x.a.b?token=',
+      'x.a.b#',
+    ])
+      expect(specUrl(model)).toBeNull()
+  })
+
+  it('rechecks stale grants without dispatching, never replays and accepts only a fresh gesture', async () => {
+    const { find, host, settle } = await render()
+    const wall = Date.now()
+    vi.spyOn(Date, 'now').mockReturnValue(wall + 300001)
+    const control = find('article app-lan-control button')
+    control.click()
+    await settle()
+    expect(mi.setLight).not.toHaveBeenCalled()
+    expect(mi.readLanControl).toHaveBeenCalledTimes(2)
+    expect(host.textContent).toContain('Choose again')
+    find('article app-lan-control button').click()
+    await settle()
+    expect(mi.setLight).toHaveBeenCalledTimes(1)
+    session.set({ id: 1, revision: 1 })
+    find('article app-property-control button').click()
+    await settle()
+    expect(mi.setProperty).not.toHaveBeenCalled()
+    expect(mi.getReadings).toHaveBeenCalledTimes(3)
+  })
+
+  it('refreshes once on resume after clock rollback and ignores repeat focus while current', async () => {
+    const { settle } = await render()
+    const now = performance.now()
+    vi.spyOn(performance, 'now').mockReturnValue(now - 60000)
+    for (let i = 0; i < 3; i++) window.dispatchEvent(new Event('focus'))
+    await settle()
+    window.dispatchEvent(new Event('focus'))
+    expect(mi.getReadings).toHaveBeenCalledTimes(2)
+    expect(mi.setProperty).not.toHaveBeenCalled()
+  })
+
+  it('forces discovery only on explicit metadata retries, never for a busy read', async () => {
+    mi.getReadings
+      .mockResolvedValueOnce({ kind: 'SpecUnavailable' })
+      .mockResolvedValueOnce({ kind: 'Busy' })
+    const { button, settle, host } = await render()
+    button('Retry status').click()
+    await settle()
+    expect(host.textContent).toContain('Device busy')
+    button('Retry status').click()
+    await settle()
+    expect(mi.getReadings.mock.calls.map(([, force]) => force)).toEqual([false, true, false])
+  })
+
+  for (const outcome of ['Unknown', 'Busy', 'Rejected', 'Stale', 'Renewed', 'Interrupted']) {
+    it(
+      'retires consumed grants after ' +
+        outcome +
+        ' and lets a failed follow-up be retried without replay',
+      async () => {
+        if (outcome === 'Interrupted') mi.setProperty.mockRejectedValueOnce('private')
+        else mi.setProperty.mockResolvedValueOnce({ kind: outcome })
+        const { host, button, find, settle } = await render()
+        mi.getReadings.mockRejectedValueOnce('private')
+        const power = find('article app-property-control button')
+        power.focus()
+        power.click()
+        power.click()
+        await settle()
+        expect(host.textContent).not.toMatch(/private|matches/)
+        expect(host.querySelector('article app-property-control')).toBeNull()
+        expect(host.textContent).toContain('Couldn’t get device status')
+        expect(mi.getReadings).toHaveBeenCalledTimes(2)
+        button('Retry status').click()
+        await settle()
+        expect(mi.getReadings).toHaveBeenCalledTimes(3)
+        expect(mi.setProperty).toHaveBeenCalledTimes(1)
+      }
+    )
+  }
+
+  it('drops old picker and slider gestures when status is refreshed mid-edit', async () => {
+    const { open, find, settle } = await render()
+    const dialog = await open()
+    const slider = dialog.querySelector<HTMLInputElement>('input[type=range]')!
+    const color = dialog.querySelector<HTMLInputElement>('input[type=color]')!
+    press(slider)
+    slider.value = '80'
+    slider.dispatchEvent(new Event('input'))
+    color.click()
+    find('dialog [aria-label="Refresh status"]').click()
+    await settle()
+    slider.value = '80'
+    slider.dispatchEvent(new Event('change'))
+    color.value = '#123456'
+    color.dispatchEvent(new Event('change'))
+    await settle()
+    expect(mi.getReadings).toHaveBeenCalledTimes(2)
+    expect(mi.setProperty).not.toHaveBeenCalled()
+    expect(mi.setLight).not.toHaveBeenCalled()
+  })
+
+  it('never promotes a private switch or formats a nonstandard bulb level as percent', async () => {
+    mi.getReadings.mockResolvedValue({
+      ...available,
+      services: [
+        {
+          siid: 2,
+          label: 'Light',
+          properties: [
+            { ...power, control: undefined, hint: undefined },
+            { ...brightness, control: undefined, hint: undefined, state: value(55000) },
+          ],
+        },
+      ],
+    })
+    const { host, button, open, settle } = await render({
+      ...bulb,
+      model: 'yeelink.light.mbulb3',
+      lanControl: false,
+    })
+    expect(host.querySelector('[role=switch],input')).toBeNull()
+    expect(host.textContent).not.toMatch(/55000|Off|LAN Control/)
+    await open()
+    button('Device info').click()
+    await settle()
+    expect(host.textContent).toContain('55000')
+    expect(host.textContent).not.toContain('55000%')
+  })
+
+  it('stops after an offline reading even if the inventory still says online', async () => {
+    mi.getReadings.mockResolvedValue({
+      ...available,
+      services: [{ ...light, properties: [{ ...power, state: { kind: 'Offline' } }] }],
+    })
+    const { host } = await render()
+    expect(host.textContent).toContain('Offline')
+    expect(host.querySelector('app-lan-control')?.textContent).toContain('Offline')
+    expect(host.querySelector('[role=switch]')).toBeNull()
+    expect(mi.readLanControl).not.toHaveBeenCalled()
+  })
+
+  for (const moved of [true, false]) {
+    it('keeps useful focus after a failed automatic read, moved=' + moved, async () => {
+      const late = pending()
+      mi.getReadings
+        .mockResolvedValueOnce(actionView(command('Playback', 'Next', 3)))
+        .mockRejectedValueOnce('private')
+      mi.invokeAction.mockReturnValueOnce(late.promise)
+      const { button, find, settle } = await render({ ...bulb, lanControl: false })
+      const action = button('Next')
+      const destination = find(
+        moved ? 'article [aria-haspopup]' : 'article [aria-label="Refresh device"]'
+      )
+      action.focus()
+      action.click()
+      await settle()
+      if (moved) destination.focus()
+      late.resolve({ kind: 'Acknowledged' })
+      await settle()
+      await expect
+        .poll(() => !action.isConnected && document.activeElement === destination)
+        .toBe(true)
+    })
+  }
+
+  it('drops queued work and late replies after teardown or session change', async () => {
+    const a = pending(),
+      b = pending()
+    mi.getReadings.mockReturnValueOnce(a.promise).mockReturnValueOnce(b.promise)
+    const first = await render(),
+      second = await render({ ...bulb, did: '2' })
+    await render({ ...bulb, did: '3' })
+    first.fixture.destroy()
+    session.set({ id: 2, revision: 0 })
+    a.resolve(snapshot)
+    b.resolve(snapshot)
+    await second.settle()
+    expect(mi.getReadings).toHaveBeenCalledTimes(2)
+    expect(mi.readLanControl).not.toHaveBeenCalled()
+    expect(second.host.querySelector('article [role=switch]')).toBeNull()
+  })
+
+  it('holds a replacement for the same DID until the old send settles, then ignores its reply', async () => {
+    const pendingWrite = pending()
+    mi.setProperty.mockReturnValueOnce(pendingWrite.promise)
+    const { host, find, replace } = await render()
+    find('article app-property-control button').click()
+    await replace({ ...bulb, model: 'yeelink.light.color2', name: 'New Lamp' })
+    expect(mi.getReadings).toHaveBeenCalledTimes(1)
+    pendingWrite.resolve(matched(true))
+    await expect.poll(() => mi.getReadings.mock.calls.length).toBe(2)
+    expect(mi.getReadings).toHaveBeenLastCalledWith(
+      expect.objectContaining({ name: 'New Lamp' }),
+      false
+    )
+    expect(host.textContent).not.toContain('matches')
+    expect(mi.setProperty).toHaveBeenCalledTimes(1)
+  })
+
+  it('shares one snapshot and drops technical data and token on native or explicit dismissal', async () => {
+    const debug = { piid: 16, label: 'Debug', state: value('9223372036854775807') }
+    mi.getReadings.mockResolvedValue({
+      ...snapshot,
+      services: [{ ...light, properties: [power, debug] }],
+    })
+    const { host, find, button, open, settle } = await render()
+    for (const close of ['native', 'button']) {
+      const dialog = await open()
+      expect(host.innerHTML).not.toContain(bulb.token)
+      expect(host.textContent).not.toContain('9223372036854775807')
+      button('Device info').click()
+      await settle()
+      expect(host.textContent).toContain('9223372036854775807')
+      expect(host.innerHTML).not.toContain(bulb.token)
+      button('Reveal token').click()
+      await settle()
+      expect(host.textContent).toContain(bulb.token)
+      if (close === 'native') dialog.close()
+      else button('Close').click()
+      await settle()
+      expect(host.innerHTML).not.toContain(bulb.token)
+      expect(document.activeElement === find('article [aria-haspopup]')).toBe(true)
+    }
+    expect(mi.getReadings).toHaveBeenCalledTimes(1)
+    expect(mi.readLanControl).toHaveBeenCalledTimes(1)
+  })
+})

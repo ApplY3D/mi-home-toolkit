@@ -14,7 +14,7 @@ pub use readings::{
 mod spec;
 mod store;
 
-use crate::{HttpRequest, HttpTransport};
+use crate::{HttpRequest, HttpTransport, TransportError};
 use cache::{Entry, SpecEntry, Specs};
 #[cfg(not(target_arch = "wasm32"))]
 pub use files::FileStore;
@@ -86,6 +86,7 @@ const FORMAT: u8 = 1;
 
 #[derive(Clone, Copy, Debug)]
 enum Failure {
+    Outage,
     Transient,
     Invalid,
     Superseded,
@@ -139,6 +140,16 @@ struct Published {
     release: Release,
     #[serde(serialize_with = "Specification::serialize_document")]
     spec: Specification,
+}
+
+// Control views must verify restored records once per process. Unlike a
+// manual refresh this still shares active requests and respects backoff.
+#[derive(Clone, Copy, PartialEq)]
+enum Lookup {
+    Inspect,
+    Controls,
+    RetryControls,
+    Refresh,
 }
 
 struct Selection {
@@ -250,8 +261,9 @@ impl<S: Store> Catalog<S> {
             Err(error) => {
                 let replacement = match (error, previous.as_deref()) {
                     (Failure::Invalid, Some(_)) => Some(String::new()),
-                    (Failure::Transient, Some(text)) if entry.manual() => entry
+                    (Failure::Transient | Failure::Outage, Some(text)) => entry
                         .current()
+                        .filter(|_| entry.invalidates(error))
                         .and_then(|record| record.mark_for_retry(text, slot)),
                     _ => None,
                 };
@@ -282,7 +294,12 @@ impl<S: Store> Catalog<S> {
         spec_type: Option<&str>,
         refresh: bool,
     ) -> Result<Option<Specification>, Unavailable> {
-        let Some(selection) = self.select(transport, model, spec_type, refresh).await? else {
+        let mode = if refresh {
+            Lookup::Refresh
+        } else {
+            Lookup::Inspect
+        };
+        let Some(selection) = self.select(transport, model, spec_type, mode).await? else {
             return Ok(None);
         };
         let mut spec = selection.record.data.spec.clone();
@@ -297,8 +314,9 @@ impl<S: Store> Catalog<S> {
         transport: &impl HttpTransport,
         model: &str,
         spec_type: Option<&str>,
-        refresh: bool,
+        mode: Lookup,
     ) -> Result<Option<Selection>, Unavailable> {
+        let verify = mode == Lookup::Controls;
         let hint = spec_type.filter(|s| !s.is_empty());
         if !valid_model(model) || hint.is_some_and(|s| device_urn(s).is_err()) {
             return Ok(None);
@@ -320,12 +338,16 @@ impl<S: Store> Catalog<S> {
         });
         let (index, stale) = registry
             .get(
-                refresh,
+                mode,
                 || self.now(),
                 |record, retry| {
                     // A failed manual refresh needs recovery even for an
                     // unresolved model. Entry::get still enforces outage backoff.
-                    if retry || record.retry || !record.fresh(now, INDEX_TTL) {
+                    if retry
+                        || record.retry
+                        || !record.fresh(now, INDEX_TTL)
+                        || (verify && !record.verified)
+                    {
                         return false;
                     }
                     matches!(record.data.resolve(model, hint), Ok(Some(_)))
@@ -392,9 +414,14 @@ impl<S: Store> Catalog<S> {
             });
             entry
                 .get(
-                    refresh,
+                    mode,
                     || self.now(),
-                    |cached, retry| !cached.retry && !retry && cached.fresh(self.now(), SPEC_TTL),
+                    |cached, retry| {
+                        !cached.retry
+                            && !retry
+                            && cached.fresh(self.now(), SPEC_TTL)
+                            && (!verify || cached.verified)
+                    },
                     load,
                 )
                 .await?
@@ -438,7 +465,13 @@ async fn fetch(
     let response = transport
         .execute(request)
         .await
-        .map_err(|_| Failure::Transient)?;
+        .map_err(|error| match error {
+            TransportError::Timeout | TransportError::Connection => Failure::Outage,
+            TransportError::Request | TransportError::Response => Failure::Transient,
+        })?;
+    if (500..600).contains(&response.status) {
+        return Err(Failure::Outage);
+    }
     if response.status != 200 || response.body.len() > limit {
         return Err(Failure::Transient);
     }

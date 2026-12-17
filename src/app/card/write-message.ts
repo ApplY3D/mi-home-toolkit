@@ -1,24 +1,23 @@
-import type { WriteResult } from '../types'
+import type { ActionResult, WriteResult } from '../types'
 
-export const outcomes = {
-  Busy: 'Device busy. Change was not sent.',
-  Stale: 'Reading expired or changed. Change was not sent.',
-  Invalid: 'Invalid value. Change was not sent.',
-  Rejected: 'Cloud rejected the change.',
-  Renewed: 'Session renewed. Outcome unknown. No retry.',
-  Unknown: 'Outcome unknown. No retry.',
-}
-
-export function writeMessage(result: WriteResult) {
-  if (result.kind !== 'Acknowledged') return outcomes[result.kind]
-  const prefix = result.pending
-    ? 'Cloud accepted the request as pending. '
-    : 'Cloud acknowledged the request. '
-  const verification = {
-    Matched: 'Cloud value matches.',
-    Different: 'Cloud still reports a different value.',
-    Renewed: 'Session renewed during verification. Value unknown.',
-    Unavailable: 'Unable to verify the new value.',
+export function writeMessage(result: WriteResult | ActionResult) {
+  if (result.kind !== 'Acknowledged') {
+    return {
+      Busy: 'Device busy. Nothing sent.',
+      Stale: 'Settings changed. Nothing sent.',
+      Invalid: 'Invalid value. Nothing sent.',
+      Rejected: 'Request rejected.',
+      Renewed: 'Session renewed. Check the device before trying again.',
+      Unknown: 'Delivery uncertain. Check the device before trying again.',
+      Pending: 'Pending. Check the device for completion.',
+    }[result.kind]
   }
-  return prefix + verification[result.check.kind]
+  if (!('check' in result)) return 'Sent. Completion unconfirmed.'
+  if (result.pending) return 'Pending. Check the device for completion.'
+  return {
+    Matched: 'Reported value matches.',
+    Different: 'Reported value differs.',
+    Renewed: 'Session renewed. Change unconfirmed.',
+    Unavailable: 'Change unconfirmed. Check the device.',
+  }[result.check.kind]
 }

@@ -184,6 +184,74 @@ async fn lan_is_explicit_in_both_directions_and_only_a_match_rotates_authority()
 }
 
 #[tokio::test]
+async fn group_inventory_disables_lan_and_legacy_rpcs_even_for_a_known_bulb() {
+    let mut group = device("100000001", "Lights", BULB, true);
+    group["pid"] = json!(17);
+    group["lanControl"] = json!(true);
+    let mi = authenticated(vec![
+        inventory(vec![
+            group,
+            device("group.42", "Lights", "mijia.light.group3", true),
+        ]),
+        response(200, INDEX),
+    ]);
+    let cards = mi.get_devices(None, Some("ru")).await.unwrap();
+    for card in serde_json::to_value(cards).unwrap().as_array().unwrap() {
+        assert!(card.get("lanControl").is_none());
+        assert_eq!(card["token"], "");
+    }
+    let catalog = Catalog::default();
+    assert!(matches!(
+        mi.read_properties(&catalog, "ru", &target(BULB), false, || true)
+            .await,
+        Ok(crate::miot::Readings::NoSpec)
+    ));
+    assert!(matches!(
+        mi.read_lan_control(&catalog, "ru", &target(BULB), || true)
+            .await,
+        Ok(LanControl::Stale)
+    ));
+    for field in ["Lan", "Power"] {
+        let request = change(BULB, field, &json!("forged"), json!(true));
+        assert_eq!(write(&mi, &catalog, &request).await["kind"], "Stale");
+    }
+    for did in [
+        "100000001",
+        "group.42",
+        "group.unknown",
+        "100000001?x",
+        "x/../100000001",
+    ] {
+        assert!(mi
+            .call_device(did, "set_power", None, Some("ru"))
+            .await
+            .is_err());
+    }
+    assert_eq!(mi.transport.finish().len(), 2);
+}
+
+#[tokio::test]
+async fn conflicting_group_identity_blocks_raw_until_a_clean_refresh() {
+    let did = "100000001";
+    let bulb = device(did, "Bulb", BULB, true);
+    let mut group = bulb.clone();
+    group["pid"] = json!("17");
+    let mi = authenticated(vec![
+        inventory(vec![bulb.clone(), group.clone()]),
+        inventory(vec![group, bulb.clone()]),
+        inventory(vec![bulb]),
+        response(200, ACK),
+    ]);
+    for _ in 0..2 {
+        mi.get_device(did, None).await.unwrap();
+        assert!(mi.call_device(did, "manual", None, None).await.is_err());
+    }
+    mi.get_device(did, None).await.unwrap();
+    mi.call_device(did, "manual", None, None).await.unwrap();
+    assert_eq!(mi.transport.finish().len(), 4);
+}
+
+#[tokio::test]
 async fn unsupported_offline_unsafe_or_mismatched_inventory_cannot_issue_lan_tickets() {
     let too_long = "a".repeat(129);
     for (did, model, online) in [

@@ -934,9 +934,8 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
             info.warning |= previous.is_some() && prepared.is_none();
             let (write, obsolete) = self.select_account(&mut state, prepared, None);
             info.account = state.index.selected;
-            if previous.is_some() {
-                info.revision += 1;
-            }
+            // Even memory-only renewals replace the client that issued the grants.
+            info.revision += 1;
             state.session = Some(Session {
                 client: Arc::new(fresh),
                 info: info.clone(),

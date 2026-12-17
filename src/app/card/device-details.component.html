@@ -1,0 +1,241 @@
+@let item = device();
+@let group = card().group;
+@let view = card().view();
+@if (group) {
+  <p class="secondary">
+    Groups are view only. The reported state can differ from individual devices.
+  </p>
+}
+<dl class="device-data">
+  @if (group) {
+    <dt>Type</dt>
+    <dd>{{ item.model.split('.')[1] === 'light' ? 'Light group' : 'Device group' }}</dd>
+  }
+  <dt>Model</dt>
+  <dd>
+    <code>{{ item.model }}</code>
+    @if (url(); as href) {
+      @if (openSpec) {
+        <button
+          type="button"
+          class="link font-semibold text-primary"
+          [attr.aria-disabled]="specLink() === 'opening'"
+          (click)="showSpec($event)"
+        >
+          Spec ↗<span class="sr-only"> for {{ item.model }}, opens in your browser</span>
+        </button>
+        @if (specLink() === 'failed') {
+          <span role="alert">Could not open the spec. Try again.</span>
+        }
+      } @else {
+        <a
+          class="link font-semibold text-primary"
+          [href]="href"
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          Spec ↗<span class="sr-only"> for {{ item.model }}, opens in a new tab</span>
+        </a>
+      }
+    }
+  </dd>
+  @if (!group) {
+    <dt>IP address</dt>
+    <dd>
+      <code class="select-all">{{ item.localip || 'Unavailable' }}</code>
+      @if (item.localip) {
+        <button type="button" class="btn btn-sm" (click)="copyIp()">Copy</button>
+        <span role="status">{{ copyStatus() }}</span>
+      }
+    </dd>
+    <dt>MAC</dt>
+    <dd>
+      <code>{{ item.mac || 'Unavailable' }}</code>
+    </dd>
+    <dt>Device ID</dt>
+    <dd>
+      <code>{{ item.did }}</code>
+    </dd>
+    <dt>Token</dt>
+    <dd>
+      @if (item.token) {
+        <code class="select-all">{{ showToken() ? item.token : '••••••••' }}</code>
+        <button
+          type="button"
+          class="btn btn-sm"
+          [attr.aria-expanded]="showToken()"
+          (click)="showToken.set(!showToken())"
+        >
+          {{ showToken() ? 'Hide' : 'Reveal' }}<span class="sr-only"> token</span>
+        </button>
+      } @else {
+        Unavailable
+      }
+    </dd>
+  }
+</dl>
+@if (card().hasLan) {
+  <app-lan-control class="pt-2" [controls]="card()" [info]="true" />
+  @if (card().message()) {
+    <p role="status">{{ card().message() }}</p>
+  }
+  @if (card().retry()) {
+    <button
+      type="button"
+      class="btn"
+      [attr.aria-disabled]="card().busy()"
+      (click)="card().refresh('manual')"
+    >
+      Retry status
+    </button>
+  }
+}
+@if (!group && item.isOnline) {
+  <div class="device-links">
+    <button
+      type="button"
+      aria-haspopup="dialog"
+      [attr.aria-disabled]="card().working()"
+      (click)="raw.emit()"
+    >
+      <app-icon class="size-[20px]" icon="terminal" />
+      <span>Send raw command<small>For advanced users</small></span>
+      <app-chevron class="-rotate-90" />
+    </button>
+  </div>
+}
+<div class="device-report">
+  <details>
+    <summary>
+      <span
+        >Reported values<small>{{
+          view ? 'Last values from the device' : 'No values available'
+        }}</small></span
+      >
+      <app-chevron />
+    </summary>
+    <div>
+      @if (view?.snapshot?.truncated) {
+        <p>Only the first group of values is available.</p>
+      }
+      @let values = report();
+      @for (service of values.services; track service.siid) {
+        <section>
+          <h3>
+            {{ service.label }} <small>SIID {{ service.siid }}</small>
+          </h3>
+          @for (row of service.properties; track row.piid) {
+            <div>
+              <span
+                >{{ row.label }} <small>PIID {{ row.piid }}</small></span
+              >
+              <span>{{ format(row, true) }}</span>
+            </div>
+          }
+        </section>
+      }
+      @for (section of values.lights; track section.id) {
+        <section>
+          <h3>{{ section.name || 'Light' }}</h3>
+          @for (field of section.fields; track field.key) {
+            <div>
+              <span>{{ field.label }}</span
+              ><span>{{ format(field.row) }}</span>
+            </div>
+          }
+        </section>
+      }
+      @if (!values.lights.length && !values.services.length) {
+        <p>No values reported.</p>
+      }
+    </div>
+  </details>
+  <button
+    class="capabilities"
+    type="button"
+    [attr.aria-expanded]="inspect()"
+    (click)="inspect.set(!inspect())"
+  >
+    <span>Capabilities<small>Published specification</small></span>
+    <app-chevron />
+  </button>
+  @if (inspect()) {
+    <div>
+      @if (spec.isLoading()) {
+        <p role="status">Loading published specification…</p>
+      } @else if (spec.error()) {
+        <p role="alert">Specification unavailable.</p>
+        <button type="button" class="btn btn-sm" (click)="spec.reload()">Retry</button>
+      } @else if (spec.value(); as data) {
+        @if (data.stale) {
+          <p role="status" class="device-warning">
+            This read-only cached specification may be outdated. Write access is hidden.
+          </p>
+        }
+        <p class="secondary">Published access only. Device support is unverified.</p>
+        <div class="flex flex-wrap gap-x-3 text-xs" aria-label="Letter key">
+          <span><b>R</b> read</span><span><b>W</b> write</span><span><b>N</b> notify</span>
+          <span>· not listed</span><span>? unknown</span>
+        </div>
+        @for (service of data.services; track service.iid) {
+          <section>
+            <h3>
+              {{ service.label }} <small>SIID {{ service.iid }}</small>
+            </h3>
+            @for (property of service.properties; track property.iid) {
+              @let key = accessKey(property.access);
+              <div>
+                <span
+                  >{{ property.label }}
+                  <small
+                    >PIID {{ property.iid }} · {{ property.format || 'Unknown format' }}
+                    @if (property.unit && property.unit !== 'none') {
+                      · {{ property.unit }}
+                    }
+                    @if (property.range; as range) {
+                      · {{ range[0] }} to {{ range[1] }}, step {{ range[2] }}
+                    }
+                  </small>
+                  @for (choice of property.values; track $index) {
+                    <small class="block">{{ choice.value }} {{ choice.label }}</small>
+                  }
+                </span>
+                <span [attr.title]="key.name">
+                  <code
+                    aria-hidden="true"
+                    class="rounded-md bg-base-200 px-1.5 text-xs font-bold tracking-wider whitespace-nowrap"
+                    >{{ key.letters }}</code
+                  >
+                  <span class="sr-only">{{ key.name }}</span>
+                </span>
+              </div>
+            }
+            @let actions = group ? [] : service.actions;
+            @for (action of actions; track action.iid) {
+              <div>
+                <span
+                  >{{ action.label }} <small>AIID {{ action.iid }}</small>
+                  <small class="block">Input PIIDs · {{ references(action.inputs) }}</small>
+                  <small class="block">Output PIIDs · {{ references(action.outputs) }}</small>
+                </span>
+              </div>
+            }
+            @if (!service.properties.length && !actions.length) {
+              <p>{{ group ? 'No properties listed.' : 'No properties or actions listed.' }}</p>
+            }
+          </section>
+        }
+        <p class="secondary">
+          {{ data.label }} <code class="block text-xs">{{ data.urn }}</code>
+        </p>
+      } @else {
+        <p role="status">No published MIoT specification matches this model.</p>
+      }
+      @if (!spec.isLoading() && !spec.error()) {
+        <button type="button" class="btn btn-sm" (click)="spec.reload()">
+          Refresh specification
+        </button>
+      }
+    </div>
+  }
+</div>

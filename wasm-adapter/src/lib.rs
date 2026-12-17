@@ -154,19 +154,33 @@ impl Attempt {
 struct Session {
     owner: AttemptId,
     id: u32,
+    revision: u32,
     country: String,
     client: Rc<Client>,
 }
 
+#[derive(Serialize)]
+struct DeviceReply<T> {
+    session: serde_json::Value,
+    result: Result<T>,
+}
+
 impl Session {
-    fn info(&self) -> Result<JsValue> {
-        output(&json!({
+    fn info(&self) -> serde_json::Value {
+        json!({
             "id": self.id,
-            "revision": 0,
+            "revision": self.revision,
             "country": self.country,
             "account": null,
             "warning": false
-        }))
+        })
+    }
+
+    fn reply<T: Serialize>(&self, result: Result<T>) -> Result<JsValue> {
+        output(&DeviceReply {
+            session: self.info(),
+            result,
+        })
     }
 }
 
@@ -174,7 +188,7 @@ impl Session {
 struct State {
     frontend: u32,
     sequence: u32,
-    revision: u32,
+    last_session_id: u32,
     attempt: Option<Attempt>,
     session: Option<Session>,
     verified_devices: Option<Vec<Device>>,
@@ -218,15 +232,15 @@ impl State {
         country: String,
     ) -> Result<JsValue> {
         self.verified_devices = None;
-        self.revision += 1;
-        self.session
-            .insert(Session {
-                owner,
-                id: self.revision,
-                country,
-                client,
-            })
-            .info()
+        self.last_session_id += 1;
+        let session = self.session.insert(Session {
+            owner,
+            id: self.last_session_id,
+            revision: 0,
+            country,
+            client,
+        });
+        output(&session.info())
     }
 
     fn cancel(&mut self, id: AttemptId, prompt_id: Option<u32>) -> Result<JsValue> {
@@ -238,7 +252,7 @@ impl State {
             return Err(Cancelled);
         } else if let Some(session) = self.session.as_ref().filter(|s| s.owner == id) {
             // Publication won the race with cancellation. Reconcile the UI.
-            return session.info();
+            return output(&session.info());
         }
         self.attempt = None;
         Ok(JsValue::NULL)
@@ -366,7 +380,7 @@ impl Browser {
                             })
                             .await
                     },
-                    |_, _| output(&miio::miot::ActionResult::Renewed),
+                    |_, _| Ok(miio::miot::ActionResult::Renewed),
                 )
                 .await
             }
@@ -380,7 +394,7 @@ impl Browser {
                             })
                             .await
                     },
-                    |_, _| output(&miio::miot::LanControl::Renewed),
+                    |_, _| Ok(miio::miot::LanControl::Renewed),
                 )
                 .await
             }
@@ -394,7 +408,7 @@ impl Browser {
                             })
                             .await
                     },
-                    |_, error| output(&miio::miot::WriteResult::renewed(error)),
+                    |_, error| Ok(miio::miot::WriteResult::renewed(error)),
                 )
                 .await
             }
@@ -408,7 +422,7 @@ impl Browser {
                             })
                             .await
                     },
-                    |_, error| output(&miio::miot::WriteResult::renewed(error)),
+                    |_, error| Ok(miio::miot::WriteResult::renewed(error)),
                 )
                 .await
             }
@@ -430,7 +444,7 @@ impl Browser {
                             )
                             .await
                     },
-                    |_, _| output(&miio::miot::Readings::Renewed),
+                    |_, _| Ok(miio::miot::Readings::Renewed),
                 )
                 .await
             }
@@ -439,13 +453,13 @@ impl Browser {
                     let mut state = self.state.borrow_mut();
                     state.session(session_id)?;
                     if let Some(list) = state.verified_devices.take() {
-                        return output(&list);
+                        return state.session(session_id)?.reply(Ok(list));
                     }
                 }
                 self.request(
                     session_id,
                     async |s| s.client.get_devices(None, Some(&s.country)).await,
-                    |list, _| output(&list),
+                    |list, _| Ok(list.to_vec()),
                 )
                 .await
             }
@@ -454,12 +468,11 @@ impl Browser {
                     session_id,
                     async |s| s.client.get_device(&did, Some(&s.country)).await,
                     |list, _| {
-                        output(
-                            &list
-                                .iter()
-                                .filter(|d| d.matches_id(&did))
-                                .collect::<Vec<_>>(),
-                        )
+                        Ok(list
+                            .iter()
+                            .filter(|d| d.matches_id(&did))
+                            .cloned()
+                            .collect())
                     },
                 )
                 .await
@@ -582,17 +595,14 @@ impl Browser {
         &self,
         id: u32,
         run: impl AsyncFnOnce(&Session) -> anyhow::Result<R>,
-        recover: impl FnOnce(&[Device], &anyhow::Error) -> Result<JsValue>,
+        recover: impl FnOnce(&[Device], &anyhow::Error) -> Result<R>,
     ) -> Result<JsValue> {
         let snapshot = self.state.borrow().session(id)?.clone();
         self.state.borrow_mut().verified_devices = None;
         let sequence = self.state.borrow().sequence;
         let result = run(&snapshot).await;
         let error = match result {
-            Ok(value) => {
-                self.state.borrow().session(id)?;
-                return output(&value);
-            }
+            Ok(value) => return self.state.borrow().session(id)?.reply(Ok(value)),
             Err(error) => error,
         };
         let renewal = {
@@ -618,6 +628,7 @@ impl Browser {
                     else {
                         return false;
                     };
+                    session.revision += 1;
                     session.client = Rc::new(fresh);
                     true
                 })
@@ -626,7 +637,7 @@ impl Browser {
         let mut state = self.state.borrow_mut();
         let current = state.session(id)?;
         match outcome {
-            Ok(list) => recover(&list, &error),
+            Ok(list) => current.reply(recover(&list, &error)),
             Err(RenewalError::RetryLater) => Err(RequestFailed),
             Err(RenewalError::Superseded) => Err(StaleSession),
             Err(RenewalError::SignIn)

@@ -591,3 +591,50 @@ async fn multiple_lights_require_their_own_ticket_and_an_online_snapshot() {
         json!({"params":[{"did":"d1","siid":5,"piid":1,"value":false}]}),
     );
 }
+
+#[tokio::test]
+async fn sibling_status_retry_during_an_outage_suspends_grants_but_keeps_signed_readings() {
+    let (mi, mut catalog) = lamp(SPEC).await;
+    let start = 1_800_000_000;
+    catalog.clock = Some(start);
+    let request = change(&snapshot(&mi, &catalog).await, 0, json!(true));
+    let other = authenticated(vec![
+        inventory(vec![device("d1", "Lamp", MODEL, true)]),
+        response(503, "offline"),
+        response(200, ON),
+    ]);
+    other.get_devices(None, Some("ru")).await.unwrap();
+    let retry = other
+        .read_properties(&catalog, "ru", &target(), true, || true)
+        .await
+        .unwrap();
+    // Even before this client reads again, its old ticket must be unusable.
+    assert_eq!(write(&mi, &catalog, &request).await["kind"], "Stale");
+    let read_only = |view: Value| {
+        assert_eq!(view["kind"], "Available");
+        assert_eq!(view["verifySpec"], true);
+        assert_eq!(view["services"][0]["properties"][0]["state"]["value"], true);
+        assert!(!view.to_string().contains("ticket"));
+    };
+    read_only(serde_json::to_value(retry).unwrap());
+    for elapsed in [10, 80] {
+        catalog.clock = Some(start + elapsed);
+        if elapsed == 80 {
+            mi.transport.append_response(response(503, "offline"));
+        }
+        mi.transport.append_response(response(200, ON));
+        read_only(read(&mi, &catalog).await.unwrap());
+    }
+    assert_eq!(other.transport.finish().len(), 3);
+    assert_eq!(mi.transport.finish().len(), 7);
+
+    catalog.clock = Some(start + 141);
+    mi.transport.append_response(response(200, INDEX));
+    let fresh = change(&snapshot(&mi, &catalog).await, 0, json!(true));
+    assert_ne!(fresh["ticket"], request["ticket"]);
+    assert_eq!(write(&mi, &catalog, &request).await["kind"], "Stale");
+    mi.transport.append_response(response(200, ACK));
+    mi.transport.append_response(response(200, ON));
+    assert_eq!(write(&mi, &catalog, &fresh).await["kind"], "Acknowledged");
+    assert_eq!(mi.transport.finish().len(), 4);
+}
