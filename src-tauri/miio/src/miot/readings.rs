@@ -3,6 +3,7 @@
 mod actions;
 mod controls;
 mod policy;
+mod yeelight;
 use super::{spec, Catalog, Property, Selection, Store, Unavailable, INDEX_TTL, SPEC_TTL};
 use crate::{Device, HttpTransport, MiCloudProtocol, SessionExpired};
 pub use actions::{ActionControl, ActionInput, ActionKind, ActionResult, Argument, Invocation};
@@ -15,6 +16,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 use tokio::sync::Semaphore;
+pub(crate) use yeelight::supports_lan;
+pub use yeelight::{LanControl, LightChange, LightField, LightReading};
 
 // Local budgets, not claims about a server limit. Send at most five
 // sequential batches per card, never queue an unbounded set of refreshes.
@@ -34,7 +37,8 @@ struct Member {
     model: String,
     spec_type: Option<String>,
     online: bool,
-    controls: Option<Snapshot>,
+    controls: Option<Box<Snapshot>>,
+    lan: Option<Box<Snapshot>>,
 }
 
 // Track the order requests started, independently of the order replies arrive.
@@ -143,6 +147,7 @@ impl PendingInventory<'_> {
                     spec_type: d.spec_type.clone(),
                     online: d.is_online,
                     controls: None,
+                    lan: None,
                 };
                 list.members.insert(did.to_owned(), (order, member));
             } else {
@@ -193,6 +198,8 @@ pub enum Readings {
     Renewed,
     Available {
         services: Vec<ReadingService>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        lights: Vec<LightReading>,
         truncated: bool,
         #[serde(rename = "verifySpec")]
         verify_spec: bool,
@@ -292,9 +299,12 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
             return Ok(Readings::Busy);
         };
         // A new attempt supersedes the previous view even if it fails.
-        self.inventory.take_controls(target, order);
+        self.inventory.update(target, order, |m| m.controls = None);
         let device_current =
             || current() && self.inventory.member(country, target) == Some((order, online));
+        if !device_current() {
+            return Ok(Readings::Stale);
+        }
         let selection = catalog
             .select(
                 &self.transport,
@@ -307,16 +317,27 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
             return Ok(Readings::Stale);
         }
         let selection = match selection {
-            Ok(Some(selection)) => selection,
-            Ok(None) => return Ok(Readings::NoSpec),
+            Ok(selection) => selection,
             Err(_) => return Ok(Readings::SpecUnavailable),
         };
-        if !selection.eligible(catalog, target) {
+        let valid = || {
+            device_current()
+                && selection
+                    .as_ref()
+                    .is_none_or(|s| s.eligible(catalog, target))
+        };
+        if !valid() {
             return Ok(Readings::Stale);
+        }
+        let spec = selection.as_ref().map(|s| &s.record.data.spec);
+        let fields = yeelight::lights(target, spec);
+        // A missing pin or failed lookup cannot authorize another protocol.
+        if spec.is_none() && (target.spec_type.is_some() || fields.is_empty()) {
+            return Ok(Readings::NoSpec);
         }
 
         let mut plan = Vec::new();
-        for service in &selection.record.data.spec.services {
+        for service in spec.into_iter().flat_map(|s| &s.services) {
             if service
                 .urn
                 .split(':')
@@ -333,7 +354,6 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
         }
         let truncated = plan.len() > MAX_PROPERTIES;
         plan.truncate(MAX_PROPERTIES);
-        let valid = || device_current() && selection.eligible(catalog, target);
         let mut services: Vec<ReadingService> = Vec::new();
         let mut batch_failed = false;
         for (i, batch) in plan.chunks(BATCH).enumerate() {
@@ -362,7 +382,9 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
             };
             append_batch(&mut services, &target.did, batch, rows);
         }
-        let verify_spec = !selection.index.verified || !selection.record.verified;
+        let verify_spec = selection
+            .as_ref()
+            .is_some_and(|s| !s.index.verified || !s.record.verified);
         if !valid() {
             return Ok(Readings::Stale);
         }
@@ -372,18 +394,46 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
             .iter()
             .flat_map(|s| &s.properties)
             .any(|row| matches!(row.state, ReadingState::Offline));
-        let spec = &selection.record.data.spec;
-        if services.is_empty() && !actions::supported(spec) {
+        if services.is_empty() && !spec.is_some_and(actions::supported) && fields.is_empty() {
             return Ok(Readings::Unsupported);
         }
+        let mut lights = Vec::new();
         if !verify_spec && !offline && !batch_failed {
             let Some(now) = catalog.wall_time() else {
                 return Ok(Readings::Stale);
             };
-            let snapshot = Snapshot::issue(&selection, &mut services, now);
-            self.inventory.publish(target, order, snapshot);
+            let mut snapshot = if let Some(selection) = &selection {
+                Snapshot::issue(selection, &mut services, now)
+            } else {
+                let Some(view) = Snapshot::unmapped(catalog, now) else {
+                    return Ok(Readings::Stale);
+                };
+                if !view.eligible(catalog, target) {
+                    return Ok(Readings::Stale);
+                }
+                view
+            };
+            if !fields.is_empty() {
+                let reply = self
+                    .read_lights(country, target, &fields, &mut snapshot)
+                    .await;
+                if !device_current() || !snapshot.eligible(catalog, target) {
+                    return Ok(Readings::Stale);
+                }
+                lights = match reply {
+                    Ok(rows) => rows,
+                    Err(e) if e.is::<SessionExpired>() => return Err(e),
+                    Err(_) if services.is_empty() => anyhow::bail!("Light read unavailable"),
+                    // A failed supplemental exchange must not discard MIoT data.
+                    Err(_) => Vec::new(),
+                };
+            }
+            if !self.inventory.publish(target, order, snapshot) {
+                return Ok(Readings::Stale);
+            }
         }
         Ok(Readings::Available {
+            lights,
             verify_spec,
             services,
             truncated,

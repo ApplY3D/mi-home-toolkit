@@ -4,12 +4,14 @@ import type {
   ActionRequest,
   ActionResult,
   Device,
+  LightReading,
   Reading,
   ReadingService,
   WriteResult,
 } from '../types'
 import { DeviceActionsComponent } from './device-actions.component'
-import { PropertyControlComponent } from './property-control.component'
+import { outcomes, writeMessage } from './write-message'
+import { PropertyControlComponent, rgbHex } from './property-control.component'
 
 const units = new Map([
   ['percentage', '%'],
@@ -26,15 +28,6 @@ const units = new Map([
   ['minutes', ' min'],
   ['hour', ' h'],
 ])
-
-const outcomes = {
-  Busy: 'Device busy. Change was not sent.',
-  Stale: 'Reading expired or changed. Change was not sent.',
-  Invalid: 'Invalid value. Change was not sent.',
-  Rejected: 'Cloud rejected the change.',
-  Renewed: 'Session renewed. Outcome unknown. No retry.',
-  Unknown: 'Outcome unknown. No retry.',
-}
 
 @Component({
   selector: 'app-device-readings',
@@ -74,11 +67,54 @@ const outcomes = {
               <p role="status">Session renewed. Refresh to request new readings.</p>
             }
             @case ('Available') {
-              @if (hasReadings(result.services)) {
+              @if (result.lights?.length || hasReadings(result.services)) {
                 <p class="text-xs">Cloud snapshot · Values may be cached</p>
               }
               @if (result.verifySpec) {
                 <p role="status">Refresh readings to check the specification for controls.</p>
+              }
+              @if (result.lights?.length) {
+                <h3 class="mt-2 font-semibold">Yeelight</h3>
+                <p class="text-xs">
+                  Color and temperature are stored settings. Changing either can switch modes.
+                  Adjustments require the light to be on.
+                </p>
+                <dl class="grid grid-cols-2 gap-x-3 gap-y-1">
+                  @for (light of result.lights; track light.field) {
+                    @let info = fields[light.field];
+                    @let state = light.state;
+                    <dt>{{ info.label }}</dt>
+                    <dd class="text-end">
+                      @if (state.kind === 'Value') {
+                        {{ lightValue(light, state.value) }}
+                      } @else {
+                        <span class="italic">Unknown</span>
+                      }
+                    </dd>
+                    @if (state.kind === 'Value' && light.control; as control) {
+                      <dd class="col-span-2 mb-2">
+                        <app-property-control
+                          [label]="info.label"
+                          [control]="control"
+                          [reported]="state.value"
+                          [unit]="info.unit"
+                          [blocked]="blocked()"
+                          (apply)="write(light, $event)"
+                        />
+                        @if (operation(); as op) {
+                          @if (op.field === light.field) {
+                            <p role="status">
+                              Requested {{ op.requested }}. {{ op.message }}
+                              @if (op.refresh) {
+                                Refresh readings before another change.
+                              }
+                            </p>
+                          }
+                        }
+                      </dd>
+                    }
+                  }
+                </dl>
               }
               @for (service of result.services; track service.siid) {
                 <h3 class="mt-2 font-semibold">{{ service.label }}</h3>
@@ -101,7 +137,7 @@ const outcomes = {
                           [reported]="state.value"
                           [unit]="suffix(property.unit)"
                           [blocked]="blocked()"
-                          (apply)="write(service.siid, property, $event)"
+                          (apply)="write(property, $event, service.siid)"
                         />
                         @if (operation(); as op) {
                           @if (op.siid === service.siid && op.piid === property.piid) {
@@ -109,6 +145,8 @@ const outcomes = {
                               Requested {{ op.requested }}. {{ op.message }}
                               @if (op.refresh) {
                                 Refresh readings before another change.
+                              } @else if (!op.busy && result.lights?.length) {
+                                Refresh readings to update Yeelight controls.
                               }
                             </p>
                           }
@@ -171,7 +209,8 @@ export class DeviceReadingsComponent {
   operation = linkedSignal({
     source: this.device,
     computation: (): {
-      siid: number
+      siid?: number
+      field?: LightReading['field']
       piid?: number
       aiid?: number
       requested: string
@@ -260,27 +299,59 @@ export class DeviceReadingsComponent {
     }
   }
 
-  async write(siid: number, property: Reading, value: boolean | number) {
-    const { control, state, piid } = property
-    if (this.blocked() || !control || state.kind !== 'Value' || value === state.value) return
-    const snapshot = this.readings.value()
-    const device = this.device()
+  fields = {
+    Power: { label: 'Main power', unit: '' },
+    Brightness: { label: 'Main brightness', unit: '%' },
+    Temperature: { label: 'Main color temperature', unit: ' K' },
+    Rgb: { label: 'Main RGB', unit: '' },
+    BackgroundPower: { label: 'Background power', unit: '' },
+    BackgroundBrightness: { label: 'Background brightness', unit: '%' },
+    BackgroundTemperature: { label: 'Background color temperature', unit: ' K' },
+    BackgroundRgb: { label: 'Background RGB', unit: '' },
+  }
+
+  lightValue(light: LightReading, value: string | number | boolean) {
+    if (light.field === 'Rgb' || light.field === 'BackgroundRgb') return rgbHex(value)
+    return this.format(value, null, null) + this.fields[light.field].unit
+  }
+
+  async write(property: Reading | LightReading, value: boolean | number, siid?: number) {
+    const { control, state } = property
     if (
-      snapshot?.kind !== 'Available' ||
-      !device.isOnline ||
-      !snapshot.services.some((s) => s.siid === siid && s.properties.includes(property))
+      this.destroyRef.destroyed ||
+      this.blocked() ||
+      !control ||
+      state.kind !== 'Value' ||
+      value === state.value
     )
       return
-    const choice =
-      control.domain.kind === 'Choice'
-        ? control.domain.options.find((option) => option.value === value)?.label
-        : null
-    const requested = this.format(value, choice ?? null, property.unit)
-    const request = { siid, piid, requested, busy: true, message: 'Sending…', refresh: false }
+    const snapshot = this.readings.value()
+    const device = this.device()
+    if (snapshot?.kind !== 'Available' || !device.isOnline) return
+
+    let requested: string
+    let send: () => Promise<WriteResult>
+    if ('field' in property) {
+      if (!snapshot.lights?.includes(property)) return
+      requested = this.lightValue(property, value)
+      send = () => this.mi.setLight(device, property.field, control.ticket, value)
+    } else {
+      if (
+        siid === undefined ||
+        !snapshot.services.some((s) => s.siid === siid && s.properties.includes(property))
+      )
+        return
+      const choice =
+        control.domain.kind === 'Choice'
+          ? control.domain.options.find((option) => option.value === value)?.label
+          : null
+      requested = this.format(value, choice ?? null, property.unit)
+      send = () => this.mi.setProperty(device, siid, property.piid, control.ticket, value)
+    }
+    const key = 'field' in property ? { field: property.field } : { siid, piid: property.piid }
+    const request = { ...key, requested, busy: true, message: 'Sending…', refresh: false }
     this.operation.set(request)
-    const result = await this.mi
-      .setProperty(device, siid, piid, control.ticket, value)
-      .catch((): WriteResult => ({ kind: 'Unknown' }))
+    const result = await send().catch((): WriteResult => ({ kind: 'Unknown' }))
     if (
       this.destroyRef.destroyed ||
       this.device() !== device ||
@@ -290,42 +361,29 @@ export class DeviceReadingsComponent {
       return
 
     let refresh = true
-    let message: string
-    if (result.kind !== 'Acknowledged') {
-      message = outcomes[result.kind]
-    } else {
+    if (result.kind === 'Acknowledged') {
       const { check, pending } = result
-      message = pending
-        ? 'Cloud accepted the request as pending. '
-        : 'Cloud acknowledged the request. '
       if (check.kind === 'Matched' || check.kind === 'Different') {
         const ticket = !pending && check.kind === 'Matched' ? check.ticket : undefined
         refresh = !ticket
-        message +=
-          check.kind === 'Matched'
-            ? 'Cloud value matches.'
-            : 'Cloud still reports a different value.'
-        const next = {
-          ...property,
-          state: check.state,
-          control: ticket ? { ...control, ticket } : control,
+        const update = { state: check.state, control: ticket ? { ...control, ticket } : control }
+        if ('field' in property) {
+          const lights = snapshot.lights?.map((p) => (p === property ? { ...p, ...update } : p))
+          this.readings.set({ ...snapshot, lights })
+        } else {
+          const services = snapshot.services.map((service) => {
+            if (service.siid !== siid) return service
+            const properties = service.properties.map((p) =>
+              p === property ? { ...p, ...update } : p,
+            )
+            return { ...service, properties }
+          })
+          const lights = snapshot.lights?.map(({ field, state }) => ({ field, state }))
+          this.readings.set({ ...snapshot, services, lights })
         }
-        const services = snapshot.services.map((service) => {
-          if (service.siid !== siid) return service
-          return {
-            ...service,
-            properties: service.properties.map((p) => (p === property ? next : p)),
-          }
-        })
-        this.readings.set({ ...snapshot, services })
-      } else {
-        message +=
-          check.kind === 'Renewed'
-            ? 'Session renewed during verification. Value unknown.'
-            : 'Unable to verify the new value.'
       }
     }
-    this.operation.set({ ...request, busy: false, refresh, message })
+    this.operation.set({ ...request, busy: false, refresh, message: writeMessage(result) })
   }
 
   refresh() {

@@ -12,6 +12,7 @@ use std::collections::HashSet;
 #[serde(tag = "kind")]
 pub enum Domain {
     Toggle,
+    Rgb,
     Range { min: u32, max: u32, step: u32 },
     Choice { options: Vec<Choice> },
 }
@@ -20,6 +21,7 @@ impl Domain {
     pub(super) fn contains(&self, value: &Value) -> bool {
         match self {
             Self::Toggle => value.is_boolean(),
+            Self::Rgb => matches!(value.as_u64(), Some(1..=0xffffff)),
             Self::Range { min, max, step } => value
                 .as_u64()
                 .and_then(|v| u32::try_from(v).ok())

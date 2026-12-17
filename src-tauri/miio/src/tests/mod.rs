@@ -9,6 +9,7 @@ mod e2e_login_wrong_password_captcha;
 mod e2e_login_wrong_password_no_captcha;
 mod e2e_miot;
 mod e2e_renewal;
+mod e2e_yeelight;
 mod fixtures;
 mod login;
 mod mock_transport;

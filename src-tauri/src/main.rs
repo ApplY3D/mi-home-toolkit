@@ -162,6 +162,26 @@ async fn invoke_action(
 }
 
 #[tauri::command]
+async fn read_lan_control(
+    state: State<'_, AppState>,
+    session_id: u64,
+    target: miio::miot::ReadTarget,
+) -> Result<DeviceReply<miio::miot::LanControl>, CommandError> {
+    let result = state.read_lan_control(session_id, &target).await;
+    device_reply(&state, session_id, result).await
+}
+
+#[tauri::command]
+async fn set_light(
+    state: State<'_, AppState>,
+    session_id: u64,
+    change: miio::miot::LightChange,
+) -> Result<DeviceReply<miio::miot::WriteResult>, CommandError> {
+    let result = state.set_light(session_id, &change).await;
+    device_reply(&state, session_id, result).await
+}
+
+#[tauri::command]
 async fn set_property(
     state: State<'_, AppState>,
     session_id: u64,
@@ -260,6 +280,8 @@ fn main() {
             get_devices,
             get_spec,
             get_readings,
+            read_lan_control,
+            set_light,
             set_property,
             invoke_action,
             call_device

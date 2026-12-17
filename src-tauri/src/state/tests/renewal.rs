@@ -876,3 +876,92 @@ async fn native_playback_cancellation_region_and_renewal_never_repeat_an_action(
         assert!(app.requests.try_recv().is_err());
     }
 }
+
+#[tokio::test]
+async fn lan_ticket_is_exclusive_and_dies_on_cancel_replacement_or_verification_expiry() {
+    use miio::miot::{Check, LanControl, WriteResult};
+    for end in ["cancel", "replacement", "renew"] {
+        let mut app = TestApp::new().await;
+        let id = app.renewable(false).await.id;
+        let devices = DEVICES.replace("dummy.light.demo", "yeelink.light.color5");
+        let list = app.list(id);
+        app.respond(response(&devices)).await;
+        bounded(list).await.unwrap().unwrap();
+        let target = json!({"did":"d1","model":"yeelink.light.color5"});
+        let read = |state: Arc<AppState<Mock>>| {
+            let target = serde_json::from_value(target.clone()).unwrap();
+            tokio::spawn(async move { state.read_lan_control(id, &target).await })
+        };
+        let task = read(app.state.clone());
+        app.respond(response(r#"{"code":0,"result":["0"]}"#)).await;
+        let LanControl::Available {
+            enabled: false,
+            ticket,
+        } = bounded(task).await.unwrap().unwrap()
+        else {
+            panic!("expected LAN disabled")
+        };
+        let write = |state: Arc<AppState<Mock>>| {
+            let change = serde_json::from_value(json!({
+                "target":target,"field":"Lan","ticket":ticket,"value":true
+            }))
+            .unwrap();
+            tokio::spawn(async move { state.set_light(id, &change).await })
+        };
+        let task = write(app.state.clone());
+        let (request, reply) = app.next().await;
+        assert_eq!(request.url, "https://de.api.io.mi.com/app/home/rpc/d1");
+        assert!(matches!(
+            bounded(read(app.state.clone())).await.unwrap(),
+            Ok(LanControl::Busy)
+        ));
+        assert!(matches!(
+            bounded(write(app.state.clone())).await.unwrap(),
+            Ok(WriteResult::Busy)
+        ));
+        assert!(matches!(
+            app.state.call_device(id, "d1", "manual", None).await,
+            Err(RequestFailed)
+        ));
+        if end == "cancel" {
+            task.abort();
+            assert!(bounded(task).await.is_err());
+            assert!(reply.is_closed());
+        } else {
+            assert!(reply
+                .send(response(r#"{"code":0,"result":["ok"]}"#))
+                .is_ok());
+            let (check, reply) = app.next().await;
+            assert_eq!(check.url, request.url);
+            if end == "replacement" {
+                let list = app.list(id);
+                app.respond(response(&devices)).await;
+                bounded(list).await.unwrap().unwrap();
+                assert!(reply.send(response(EXPIRED)).is_ok());
+                assert!(matches!(
+                    bounded(task).await.unwrap(),
+                    Ok(WriteResult::Unknown)
+                ));
+            } else {
+                assert!(reply.send(response(EXPIRED)).is_ok());
+                assert!(app
+                    .verify_renewal("de")
+                    .await
+                    .send(response(&devices))
+                    .is_ok());
+                assert!(matches!(
+                    bounded(task).await.unwrap(),
+                    Ok(WriteResult::Acknowledged {
+                        pending: false,
+                        check: Check::Renewed
+                    })
+                ));
+            }
+        }
+        assert!(matches!(
+            bounded(write(app.state.clone())).await.unwrap(),
+            Ok(WriteResult::Stale)
+        ));
+        assert!(app.requests.try_recv().is_err());
+    }
+}

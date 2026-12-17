@@ -102,6 +102,14 @@ enum Command {
         session_id: u32,
         invocation: miio::miot::Invocation,
     },
+    ReadLanControl {
+        session_id: u32,
+        target: miio::miot::ReadTarget,
+    },
+    SetLight {
+        session_id: u32,
+        change: miio::miot::LightChange,
+    },
     SetProperty {
         session_id: u32,
         change: miio::miot::Change,
@@ -359,6 +367,34 @@ impl Browser {
                             .await
                     },
                     |_, _| output(&miio::miot::ActionResult::Renewed),
+                )
+                .await
+            }
+            Command::ReadLanControl { session_id, target } => {
+                self.request(
+                    session_id,
+                    async |s| {
+                        s.client
+                            .read_lan_control(&self.catalog, &s.country, &target, || {
+                                self.current_client(session_id, s)
+                            })
+                            .await
+                    },
+                    |_, _| output(&miio::miot::LanControl::Renewed),
+                )
+                .await
+            }
+            Command::SetLight { session_id, change } => {
+                self.request(
+                    session_id,
+                    async |s| {
+                        s.client
+                            .set_light(&self.catalog, &s.country, &change, || {
+                                self.current_client(session_id, s)
+                            })
+                            .await
+                    },
+                    |_, error| output(&miio::miot::WriteResult::renewed(error)),
                 )
                 .await
             }

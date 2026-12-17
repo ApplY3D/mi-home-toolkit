@@ -38,7 +38,7 @@ describe('desktop sign-in and devices', () => {
   const dispatch: Parameters<typeof mockIPC>[0] = async (command, args) => {
     const session = auth.session()
     const value = await ipc(command, args)
-    if (['get_devices', 'get_device', 'get_readings', 'set_property', 'invoke_action', 'call_device'].includes(command)) {
+    if (['get_devices', 'get_device', 'get_readings', 'set_property', 'invoke_action', 'read_lan_control', 'set_light', 'call_device'].includes(command)) {
       return { session, result: { Ok: value } }
     }
     return value
@@ -414,20 +414,206 @@ describe('desktop sign-in and devices', () => {
     return { fixture, page }
   }
 
+  const bulb = { ...lamp, model: 'yeelink.light.color5', lanControl: true }
+  const bulbTarget = { did: bulb.did, model: bulb.model, specType: bulb.spec_type }
+
+  it('keeps keyboard focus on Read through busy and unavailable LAN states on a classic bulb', async () => {
+    const { page, fixture } = await renderLamp({ ...bulb, model: 'yeelink.light.mono4' })
+    const section = page.querySelector('app-lan-control')!
+    const status = section.querySelector('[role=status]')!
+    const read = button(page, 'Read LAN')
+    const next = pending<unknown>()
+    ipc.mockReturnValueOnce(next.promise)
+    read.focus()
+    read.click()
+    await expect.poll(() => status.textContent).toContain('Reading')
+    read.click()
+    expect(ipc).toHaveBeenCalledTimes(3)
+    expect(read.disabled).toBe(false)
+    expect(read.getAttribute('aria-disabled')).toBe('true')
+    expect(read.getAttribute('aria-busy')).toBe('true')
+    expect(document.activeElement === read).toBe(true)
+    next.resolve({ kind: 'Unavailable' })
+    await fixture.whenStable()
+    expect(status.textContent).toContain('unavailable')
+    expect(status.textContent).not.toContain('Off')
+    expect(document.activeElement === read).toBe(true)
+    expect(read.getAttribute('aria-disabled')).toBe('false')
+    const held = new KeyboardEvent('keydown', { key: 'Enter', repeat: true, bubbles: true, cancelable: true })
+    expect(read.dispatchEvent(held)).toBe(false)
+    expect(section.querySelectorAll('button')).toHaveLength(1)
+  })
+
+  it('moves focus before removing a LAN button and leaves outside focus alone', async () => {
+    const { page, fixture } = await renderLamp(bulb)
+    const read = button(page, 'Read LAN')
+    const status = page.querySelector('app-lan-control [role=status]')!
+    const pendingWrite = pending<unknown>()
+    ipc.mockReturnValueOnce({ kind: 'Available', enabled: false, ticket: 'old' })
+      .mockReturnValueOnce(pendingWrite.promise)
+    read.click()
+    await fixture.whenStable()
+    const enable = button(page, 'Enable LAN')
+    enable.focus()
+    enable.click()
+    expect(document.activeElement === read).toBe(true)
+    read.click()
+    await expect.poll(() => status.textContent).toContain('Enabling')
+    expect(ipc).toHaveBeenCalledTimes(4)
+    const outside = button(page, 'Details')
+    outside.focus()
+    pendingWrite.resolve({ kind: 'Acknowledged', pending: false, check: {
+      kind: 'Matched', state: { kind: 'Value', value: true }, ticket: 'next',
+    } })
+    await expect.poll(() => status.textContent).toContain('Cloud reports On')
+    expect(document.activeElement === outside).toBe(true)
+    ipc.mockReturnValueOnce({ kind: 'Unknown' })
+    button(page, 'Disable LAN').click()
+    await fixture.whenStable()
+    expect(document.activeElement === outside).toBe(true)
+    expect(status.textContent).toContain('Outcome unknown')
+    expect(status.textContent).not.toContain('Cloud reports')
+  })
+
+  it('requires a LAN read, sends an explicit enable once and only rotates after cloud readback', async () => {
+    const { page, fixture } = await renderLamp(bulb)
+    const section = page.querySelector<HTMLElement>('app-lan-control')!
+    expect(section.textContent).toContain('Unknown')
+    expect(section.querySelector('input')).toBeNull()
+    expect(section.querySelectorAll('button')).toHaveLength(1)
+    expect(ipc).toHaveBeenCalledTimes(2)
+    const read = button(section, 'Read LAN')
+    ipc.mockReturnValueOnce({ kind: 'Unavailable' })
+    read.click()
+    await fixture.whenStable()
+    expect(section.textContent).toContain('unavailable')
+    expect(section.textContent).not.toContain('Off')
+    expect(section.querySelectorAll('button')).toHaveLength(1)
+    expect(ipc).toHaveBeenLastCalledWith('read_lan_control', { sessionId: 1, target: bulbTarget })
+    const next = pending<unknown>()
+    ipc.mockReturnValueOnce({ kind: 'Available', enabled: false, ticket: 'old' })
+      .mockReturnValueOnce(next.promise)
+    read.click()
+    await fixture.whenStable()
+    expect(section.querySelector('[role=status]')!.textContent).toContain('Cloud reports Off')
+    const enable = button(section, 'Enable LAN')
+    enable.click()
+    enable.click()
+    read.click()
+    await expect.poll(() => section.textContent).toContain('Enabling')
+    expect(section.textContent).not.toContain('Cloud reports On')
+    expect(ipc).toHaveBeenCalledTimes(5)
+    expect(ipc).toHaveBeenLastCalledWith('set_light', { sessionId: 1, change: {
+      target: bulbTarget, field: 'Lan', ticket: 'old', value: true,
+    } })
+    next.resolve({ kind: 'Acknowledged', pending: false, check: {
+      kind: 'Matched', state: { kind: 'Value', value: true }, ticket: 'new',
+    } })
+    await expect.poll(() => section.textContent).toContain('Cloud reports On')
+    expect(section.textContent).toContain('Cloud value matches')
+    ipc.mockReturnValueOnce({ kind: 'Acknowledged', pending: false, check: {
+      kind: 'Different', state: { kind: 'Value', value: true },
+    } })
+    const disable = button(section, 'Disable LAN')
+    disable.focus()
+    disable.click()
+    await fixture.whenStable()
+    expect(document.activeElement === read).toBe(true)
+    expect(ipc).toHaveBeenLastCalledWith('set_light', { sessionId: 1, change: {
+      target: bulbTarget, field: 'Lan', ticket: 'new', value: false,
+    } })
+    expect(section.textContent).toContain('different value')
+    expect(section.textContent).toContain('Cloud reports On')
+    expect(section.querySelectorAll('button')).toHaveLength(1)
+  })
+
+  it('drops late LAN replies across list replacement and hides errors without inventing Off', async () => {
+    const { page, fixture } = await renderLamp(bulb)
+    const late = pending<unknown>()
+    ipc.mockReturnValueOnce(late.promise).mockReturnValueOnce([{ ...bulb, name: 'Replacement' }])
+    button(page, 'Read LAN').click()
+    page.querySelector<HTMLButtonElement>('[data-tip="Refresh"] button')!.click()
+    await expect.poll(() => page.textContent).toContain('Replacement')
+    late.resolve({ kind: 'Available', enabled: true, ticket: 'old' })
+    await fixture.whenStable()
+    expect(page.textContent).not.toContain('Disable LAN')
+    ipc.mockReturnValueOnce({ kind: 'Available', enabled: true, ticket: 'fresh' })
+      .mockRejectedValueOnce(new Error('private'))
+    button(page, 'Read LAN').click()
+    await fixture.whenStable()
+    button(page, 'Disable LAN').click()
+    await fixture.whenStable()
+    expect(page.textContent).toContain('Outcome unknown')
+    expect(page.textContent).not.toMatch(/private|Cloud reports|Disable LAN|Enable LAN/)
+    ipc.mockReturnValueOnce([{ ...bulb, isOnline: false }])
+    page.querySelector<HTMLButtonElement>('[data-tip="Refresh"] button')!.click()
+    await expect.poll(() => page.textContent).toContain('Offline')
+    expect(page.querySelector('app-lan-control')).toBeNull()
+  })
+
+  it('never infers LAN support from a model prefix', async () => {
+    const { page } = await renderLamp({ ...lamp, model: 'yeelink.light.color50' })
+    expect(page.querySelector('app-lan-control')).toBeNull()
+    expect(ipc.mock.calls.map(([name]) => name)).toEqual(['login', 'get_devices'])
+  })
+
+  it('keeps Lamp15 channels distinct and commits a nonzero RGB integer only on Apply', async () => {
+    const model = 'yeelink.light.lamp15'
+    const { page, fixture } = await renderLamp({ ...lamp, model })
+    ipc.mockReturnValueOnce({ ...editable, lights: [
+      { field: 'Power', state: { kind: 'Value', value: false },
+        control: { ticket: 'front', domain: { kind: 'Toggle' } } },
+      { field: 'BackgroundPower', state: { kind: 'Value', value: true },
+        control: { ticket: 'rear', domain: { kind: 'Toggle' } } },
+      { field: 'Temperature', state: { kind: 'Unavailable' } },
+      { field: 'BackgroundRgb', state: { kind: 'Value', value: 255 },
+        control: { ticket: 'rgb', domain: { kind: 'Rgb' } } },
+    ] })
+    button(page, 'Readings').click()
+    await fixture.whenStable()
+    const color = page.querySelector<HTMLInputElement>('input[type=color]')!
+    const apply = page.querySelector<HTMLButtonElement>('[aria-label="Apply Background RGB"]')!
+    expect(page.querySelector<HTMLInputElement>('input[aria-label="Main power"]')!.checked).toBe(false)
+    expect(page.querySelector<HTMLInputElement>('input[aria-label="Background power"]')!.checked).toBe(true)
+    expect(page.querySelector('[aria-label="Apply Main color temperature"]')).toBeNull()
+    expect(page.textContent).toContain('#0000FF')
+    color.value = '#000000'
+    color.dispatchEvent(new Event('input'))
+    apply.click()
+    await fixture.whenStable()
+    expect(apply.getAttribute('aria-disabled')).toBe('true')
+    color.value = '#ff0000'
+    color.dispatchEvent(new Event('input'))
+    await fixture.whenStable()
+    expect(ipc).toHaveBeenCalledTimes(3)
+    ipc.mockReturnValueOnce({ kind: 'Acknowledged', pending: false, check: { kind: 'Renewed' } })
+    apply.click()
+    apply.click()
+    await fixture.whenStable()
+    expect(ipc).toHaveBeenCalledTimes(4)
+    expect(ipc).toHaveBeenLastCalledWith('set_light', { sessionId: 1, change: {
+      target: { ...bulbTarget, model }, field: 'BackgroundRgb', ticket: 'rgb', value: 16711680,
+    } })
+    expect(page.textContent).toContain('Requested #FF0000')
+    expect(page.textContent).toContain('Session renewed during verification')
+    expect(page.querySelector<HTMLInputElement>('input[type=range]')!.disabled).toBe(true)
+    expect(color.disabled).toBe(true)
+  })
+
   it('keeps everyday controls visible and resets the explicit token reveal on close', async () => {
-    const { fixture, page } = await renderLamp({ ...lamp, model: 'yeelink.light.demo' })
+    const { fixture, page } = await renderLamp(bulb)
     expect(page.textContent).toContain('Online')
     expect(page.textContent).toContain('LAN Control')
     expect(page.querySelector('button[aria-label="Execute command"]')).toBeTruthy()
     const details = button(page, 'Details')
     expect(details.getAttribute('aria-expanded')).toBe('false')
-    for (const field of [lamp.did, lamp.mac, lamp.localip, 'yeelink.light.demo', lamp.token]) {
+    for (const field of [lamp.did, lamp.mac, lamp.localip, bulb.model, lamp.token]) {
       expect(page.textContent).not.toContain(field)
     }
     details.click()
     await fixture.whenStable()
     expect(details.getAttribute('aria-expanded')).toBe('true')
-    for (const field of [lamp.did, lamp.mac, lamp.localip, 'yeelink.light.demo']) {
+    for (const field of [lamp.did, lamp.mac, lamp.localip, bulb.model]) {
       expect(page.textContent).toContain(field)
     }
     expect(page.textContent).not.toContain(lamp.token)
@@ -443,7 +629,7 @@ describe('desktop sign-in and devices', () => {
     await fixture.whenStable()
     expect(page.textContent).not.toContain(lamp.token)
     expect(button(page, 'Reveal token').getAttribute('aria-expanded')).toBe('false')
-    expect(ipc.mock.calls.map(([cmd]) => cmd)).toEqual(['login', 'get_devices', 'call_device'])
+    expect(ipc.mock.calls.map(([cmd]) => cmd)).toEqual(['login', 'get_devices'])
   })
 
   const readings = {
@@ -489,6 +675,33 @@ describe('desktop sign-in and devices', () => {
       page.querySelector<HTMLButtonElement>(`button[aria-label="Apply Left · ${name}"]`)!
     return { page, fixture, apply }
   }
+
+  it('keeps reported RGB without a stale picker while MIoT adjustments continue', async () => {
+    const { page, fixture } = await renderLamp(bulb)
+    ipc.mockReturnValueOnce({ ...editable, lights: [
+      { field: 'Rgb', state: { kind: 'Value', value: 65280 },
+        control: { ticket: 'rgb', domain: { kind: 'Rgb' } } },
+    ] })
+    button(page, 'Readings').click()
+    await fixture.whenStable()
+    expect(page.querySelector('input[type=color]')).toBeTruthy()
+    const slider = page.querySelector<HTMLInputElement>('input[type=range]')!
+    for (const [ticket, value] of [['three', 55], ['rotated', 65]] as const) {
+      slider.value = String(value)
+      slider.dispatchEvent(new Event('input'))
+      ipc.mockReturnValueOnce({ kind: 'Acknowledged', pending: false, check: {
+        kind: 'Matched', state: { kind: 'Value', value }, ticket: 'rotated',
+      } })
+      page.querySelector<HTMLButtonElement>('[aria-label="Apply Left · Brightness"]')!.click()
+      await fixture.whenStable()
+      expect(ipc.mock.calls.at(-1)?.[1]).toMatchObject({ change: { ticket, value } })
+      expect(page.querySelector('input[type=color]')).toBeNull()
+      expect(page.textContent).toContain('#00FF00')
+      expect(page.textContent).toContain('Refresh readings to update Yeelight controls')
+      expect(slider.disabled).toBe(false)
+      expect(page.querySelector<HTMLSelectElement>('app-property-control select')!.disabled).toBe(false)
+    }
+  })
 
   const transition = {
     kind: 'Transition', aiid: 3, label: 'Set Brightness', ticket: 'fade',
