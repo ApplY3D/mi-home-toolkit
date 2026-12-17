@@ -4,7 +4,7 @@ use std::future::Future;
 use url::Url;
 
 #[cfg(not(target_arch = "wasm32"))]
-use std::marker::{Send as MaybeSend, Sync as MaybeSync};
+pub(crate) use std::marker::{Send as MaybeSend, Sync as MaybeSync};
 #[cfg(target_arch = "wasm32")]
 mod local {
     pub trait MaybeSend {}
@@ -13,7 +13,7 @@ mod local {
     impl<T: ?Sized> MaybeSync for T {}
 }
 #[cfg(target_arch = "wasm32")]
-use local::{MaybeSend, MaybeSync};
+pub(crate) use local::{MaybeSend, MaybeSync};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HttpMethod {

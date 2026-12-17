@@ -386,6 +386,7 @@ describe('desktop sign-in and devices', () => {
     spec_type: 'urn:miot-spec-v2:device:light:0000A001:dummy-demo:1',
   }
   const metadata = {
+    stale: false,
     urn: lamp.spec_type,
     label: 'Published lamp',
     services: [{
@@ -454,7 +455,7 @@ describe('desktop sign-in and devices', () => {
     button(page, 'View MIoT capabilities').click()
     await expect.poll(() => page.textContent).toContain('Loading published')
     expect(ipc).toHaveBeenLastCalledWith('get_spec', {
-      sessionId: first.id, model: lamp.model, specType: lamp.spec_type,
+      sessionId: first.id, model: lamp.model, specType: lamp.spec_type, refresh: false,
     })
     lookup.resolve(metadata)
     await fixture.whenStable()
@@ -463,8 +464,57 @@ describe('desktop sign-in and devices', () => {
       'Input PIIDs · 4, 3', 'Output PIIDs · None']) {
       expect(page.textContent).toContain(field)
     }
-    expect(page.querySelector('section input, section button')).toBeNull()
+    expect(page.querySelector('section input, section details button')).toBeNull()
     expect(ipc).toHaveBeenCalledTimes(3)
+  })
+
+  it('refreshes the same pin and labels cached fallback until recovery', async () => {
+    const { fixture, page } = await renderLamp()
+    ipc.mockReturnValueOnce(metadata)
+      .mockReturnValueOnce({ ...metadata, stale: true })
+      .mockReturnValueOnce({ ...metadata, label: 'Updated lamp' })
+    button(page, 'Details').click()
+    await fixture.whenStable()
+    button(page, 'View MIoT capabilities').click()
+    await expect.poll(() => page.textContent).toContain(metadata.label)
+    button(page, 'Refresh specification').click()
+    await expect.poll(() => page.textContent).toContain('cached specification may be outdated')
+    expect(page.textContent).toContain('read-only')
+    expect(page.textContent).toContain(metadata.label)
+    expect(ipc).toHaveBeenLastCalledWith('get_spec', {
+      sessionId: first.id, model: lamp.model, specType: lamp.spec_type, refresh: true,
+    })
+    button(page, 'Refresh specification').click()
+    await expect.poll(() => page.textContent).toContain('Updated lamp')
+    expect(page.textContent).not.toContain('outdated')
+    expect(page.textContent).not.toContain(lamp.token)
+  })
+
+  it('retries a failed explicit refresh of a missing pin and resets on reopen', async () => {
+    const { fixture, page } = await renderLamp()
+    ipc.mockReturnValueOnce(null)
+      .mockRejectedValueOnce('offline')
+      .mockReturnValueOnce(metadata)
+      .mockRejectedValueOnce('offline')
+      .mockReturnValueOnce(null)
+    button(page, 'Details').click()
+    await fixture.whenStable()
+    button(page, 'View MIoT capabilities').click()
+    await expect.poll(() => page.textContent).toContain('No published MIoT specification')
+    button(page, 'Refresh specification').click()
+    await expect.poll(() => page.textContent).toContain('Specification unavailable')
+    button(page, 'Retry').click()
+    await expect.poll(() => page.textContent).toContain(metadata.label)
+    const args = { sessionId: first.id, model: lamp.model, specType: lamp.spec_type }
+    expect(ipc).toHaveBeenLastCalledWith('get_spec', { ...args, refresh: true })
+
+    button(page, 'Refresh specification').click()
+    await expect.poll(() => page.textContent).toContain('Specification unavailable')
+    button(page, 'Hide MIoT capabilities').click()
+    await fixture.whenStable()
+    button(page, 'View MIoT capabilities').click()
+    await expect.poll(() => page.textContent).toContain('No published MIoT specification')
+    expect(ipc).toHaveBeenLastCalledWith('get_spec', { ...args, refresh: false })
   })
 
   it('separates an unavailable catalog from an unsupported model and retries explicitly', async () => {
@@ -480,6 +530,12 @@ describe('desktop sign-in and devices', () => {
     expect(page.textContent).not.toContain('Retry')
     expect(auth.session()).toEqual(first)
     expect(ipc.mock.calls.map(([cmd]) => cmd)).toEqual(['login', 'get_devices', 'get_spec', 'get_spec'])
+    ipc.mockReturnValueOnce(metadata)
+    button(page, 'Refresh specification').click()
+    await expect.poll(() => page.textContent).toContain(metadata.label)
+    expect(ipc).toHaveBeenLastCalledWith('get_spec', {
+      sessionId: first.id, model: lamp.model, specType: lamp.spec_type, refresh: true,
+    })
   })
 
   for (const change of ['card refresh', 'region', 'account', 'logout']) {

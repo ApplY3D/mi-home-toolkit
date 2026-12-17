@@ -15,7 +15,7 @@ use crate::{
     TransportError,
 };
 use serde_json::{json, Value};
-use std::time::Duration;
+mod cache;
 
 const MODEL: &str = "dummy.light.demo";
 const URN: &str = "urn:miot-spec-v2:device:light:0000A001:dummy-demo:10:0000C802";
@@ -192,11 +192,12 @@ async fn reject_conflicting_releases_unsafe_urns_and_mismatched_versions() {
         let transport = ScriptedTransport::new(vec![response(200, &index.to_string())]);
         let catalog = Catalog::default();
         assert!(catalog.lookup(&transport, MODEL, None).await.is_err());
+        assert!(catalog.lookup(&transport, MODEL, None).await.is_err());
         assert_eq!(transport.count(), 1);
         transport.append_response(response(200, INDEX));
         transport.append_response(response(200, SPEC));
         assert!(catalog
-            .lookup(&transport, MODEL, None)
+            .inspect(&transport, MODEL, None, true)
             .await
             .unwrap()
             .is_some());
@@ -308,26 +309,6 @@ async fn malformed_specs_do_not_enter_cache() {
         .await
         .unwrap()
         .is_some());
-}
-
-#[tokio::test(start_paused = true)]
-async fn index_and_instance_expire_after_a_day() {
-    let catalog = Catalog::default();
-    let transport = ScriptedTransport::new(vec![
-        response(200, INDEX),
-        response(200, SPEC),
-        response(200, INDEX),
-        response(200, SPEC),
-    ]);
-    for (hours, requests) in [(0, 2), (23, 2), (1, 4)] {
-        tokio::time::advance(Duration::from_secs(hours * 3600)).await;
-        catalog
-            .lookup(&transport, MODEL, None)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(transport.count(), requests);
-    }
 }
 
 // Synthetic variants of the public PM2.5 (Zhimi), massage-strength

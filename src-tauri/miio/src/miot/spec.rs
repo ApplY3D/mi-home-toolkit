@@ -5,6 +5,9 @@ use std::collections::HashSet;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Specification {
+    /// Last-known-good metadata for read-only inspection after a failed refresh.
+    #[serde(skip_deserializing)]
+    pub stale: bool,
     #[serde(rename(deserialize = "type"))]
     pub urn: String,
     #[serde(default, rename(deserialize = "description"))]
@@ -257,4 +260,67 @@ fn number_fits(format: &str, number: &Number) -> bool {
         _ => return false,
     };
     n.fract() == 0. && (min..=max).contains(&n)
+}
+
+impl Specification {
+    pub(super) fn mark_stale(&mut self) {
+        self.stale = true;
+        // Never expose even a tentative write flag on a fallback copy.
+        for service in &mut self.services {
+            for property in &mut service.properties {
+                property.access.retain(|flag| flag != "write");
+            }
+        }
+    }
+
+    // Store only validated, recognized fields. Reuse the public parser on
+    // read, preserving i64 numbers before the lossy JS boundary.
+    pub(super) fn serialize_document<S: Serializer>(
+        &self,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        use serde_json::json;
+        let services: Vec<_> = self
+            .services
+            .iter()
+            .map(|s| {
+                let properties: Vec<_> = s
+                    .properties
+                    .iter()
+                    .map(|p| {
+                        let choices: Vec<_> = p
+                            .values
+                            .iter()
+                            .map(|c| {
+                                json!({
+                                    "value": c.value, "description": c.label
+                                })
+                            })
+                            .collect();
+                        json!({
+                            "iid": p.iid, "type": p.urn, "description": p.label,
+                            "format": p.format, "access": p.access, "unit": p.unit,
+                            "value-range": p.range, "value-list": choices
+                        })
+                    })
+                    .collect();
+                let actions: Vec<_> = s
+                    .actions
+                    .iter()
+                    .map(|a| {
+                        json!({
+                            "iid": a.iid, "type": a.urn, "description": a.label,
+                            "in": a.inputs, "out": a.outputs
+                        })
+                    })
+                    .collect();
+                json!({
+                    "iid": s.iid, "type": s.urn, "description": s.label,
+                    "properties": properties, "actions": actions
+                })
+            })
+            .collect();
+        json!({"type": self.urn, "description": self.label, "services": services})
+            .serialize(serializer)
+    }
 }

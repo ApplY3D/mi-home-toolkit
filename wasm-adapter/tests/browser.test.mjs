@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { test } from 'node:test'
+import { IDBFactory, IDBObjectStore } from 'fake-indexeddb'
 import init, { Browser } from '../pkg/wasm_adapter.js'
 import { direct, image, inventory, key, response, sign, sts, token } from './fixtures.mjs'
 
@@ -1073,4 +1074,237 @@ test('published int64 bounds reach JavaScript without rounding', async (t) => {
   const counter = data.services[0].properties[0]
   assert.deepEqual(counter.access, ['read', 'write'])
   assert.deepEqual(counter.range, ['-9223372036854775808', '9223372036854775807', 1])
+})
+
+function publicStorage(t) {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'indexedDB')
+  Object.defineProperty(globalThis, 'indexedDB', { configurable: true, value: new IDBFactory() })
+  t.after(() => {
+    if (previous) Object.defineProperty(globalThis, 'indexedDB', previous)
+    else delete globalThis.indexedDB
+  })
+}
+
+async function records(operation) {
+  return new Promise((resolve, reject) => {
+    const open = indexedDB.open('mi-home-public-miot', 1)
+    open.onerror = reject
+    open.onsuccess = () => {
+      const db = open.result
+      const tx = db.transaction('records', 'readwrite')
+      const request = operation(tx.objectStore('records'))
+      tx.oncomplete = () => resolve(request.result)
+      tx.onabort = reject
+      db.close()
+    }
+  })
+}
+
+async function inspectAfterReload(t, args) {
+  const browser = new Browser()
+  t.after(() => browser.free())
+  const invoke = (command, args) => browser.invoke({ command, ...args })
+  const ready = await invoke('frontend_ready')
+  assert.equal(ready.session, null)
+  assert.deepEqual(ready.accounts, [])
+  await rejects(invoke('get_spec', { sessionId: 1, model }), 'StaleSession')
+  const { id: sessionId } = await invoke('login', { ...credentials, attempt: attempt() })
+  return invoke('get_spec', { sessionId, model, specType, ...args })
+}
+
+test('IndexedDB survives a new WASM instance, with only public fields and no session', async (t) => {
+  publicStorage(t)
+  const { invoke, login } = await fixture(
+    t, sign(), direct(), token(),
+    response({ instances: [{ ...index.instances[0], did: 'private-id' }] }),
+    response({ ...spec, token: 'private-token', services: [
+      { ...spec.services[0], extra: { secret: 'private-metadata' } },
+    ] }),
+    sign(), direct(), token(),
+    sign(), direct(), token(), response({ ...spec, description: 'Repaired' }),
+    sign(), direct(), token(), response(index)
+  )
+  const { id: sessionId } = await login().result
+  assert.deepEqual(await indexedDB.databases(), [])
+  const first = await invoke('get_spec', { sessionId, model, specType, token: 'private-device' })
+  assert.equal(first.stale, false)
+  await invoke('logout', { attempt: attempt(2) })
+  const saved = await records(store => store.getAll())
+  assert.equal(saved.length, 2)
+  assert.doesNotMatch(saved.join(''), /private|sample-token|example.invalid|userId|session|credentials/)
+  assert.deepEqual(await inspectAfterReload(t), first)
+
+  const keys = await records(store => store.getAllKeys())
+  assert.equal(keys[0], 0)
+  await records(store => store.put('{"partial":', keys[1]))
+  assert.equal((await inspectAfterReload(t)).label, 'Repaired')
+  await records(store => store.put('x'.repeat(4 * 1024 * 1024 + 1), 0))
+  assert.equal((await inspectAfterReload(t)).label, 'Repaired')
+})
+
+for (const failure of ['blocked', 'quota']) {
+  test('keeps working in memory when IndexedDB storage fails with ' + failure, async (t) => {
+    publicStorage(t)
+    if (failure === 'blocked') {
+      t.mock.method(indexedDB, 'open', () => { throw new Error('private diagnostic') })
+    } else {
+      t.mock.method(IDBObjectStore.prototype, 'put', function () {
+        this.transaction.abort()
+      })
+    }
+    const { invoke, login } = await fixture(t, sign(), direct(), token(), response(index), response(spec))
+    const { id: sessionId } = await login().result
+    for (let i = 0; i < 2; i++) {
+      const data = await invoke('get_spec', { sessionId, model, specType })
+      assert.equal(data.label, 'Lamp')
+      assert.equal(data.stale, false)
+    }
+  })
+}
+
+test('concurrent manual refreshes recheck both documents, label outages and recover', async (t) => {
+  publicStorage(t)
+  const { invoke, login } = await fixture(
+    t, sign(), direct(), token(), response(index), response(spec),
+    response(index), new Response('private', { status: 503 }),
+    response(index), response({ ...spec, description: 'New labels' }),
+    sign(), direct(), token()
+  )
+  const { id: sessionId } = await login().result
+  const args = { sessionId, model, specType }
+  await invoke('get_spec', args)
+  const refresh = () => invoke('get_spec', { ...args, refresh: true })
+  const [a, b] = await Promise.all([refresh(), refresh()])
+  assert.deepEqual(a, b)
+  assert.equal(a.stale, true)
+  assert.deepEqual(a.services[0].properties[0].access, ['read'])
+  assert.equal(a.label, 'Lamp')
+  const fresh = await refresh()
+  assert.equal(fresh.stale, false)
+  assert.equal(fresh.label, 'New labels')
+  assert.deepEqual(await inspectAfterReload(t), fresh)
+})
+
+test('two tabs cannot overwrite a newer successful refresh with a late spec', async (t) => {
+  publicStorage(t)
+  const started = Promise.withResolvers()
+  const pending = Promise.withResolvers()
+  const { invoke, login } = await fixture(
+    t, sign(), direct(), token(), response(index), response(spec),
+    response(index), () => { started.resolve(); return pending.promise },
+    sign(), direct(), token(), response(index), response({ ...spec, description: 'Latest' }),
+    sign(), direct(), token()
+  )
+  const { id: sessionId } = await login().result
+  await invoke('get_spec', { sessionId, model })
+  const late = invoke('get_spec', { sessionId, model, refresh: true })
+  await started.promise
+  assert.equal((await inspectAfterReload(t, { refresh: true })).label, 'Latest')
+  pending.resolve(response({ ...spec, description: 'Late' }))
+  await late
+  assert.equal((await inspectAfterReload(t)).label, 'Latest')
+})
+
+test('a changed registry revision supersedes an in-flight lookup for the same URN', async (t) => {
+  publicStorage(t)
+  const started = Promise.withResolvers()
+  const pending = Promise.withResolvers()
+  const { invoke, login } = await fixture(
+    t, sign(), direct(), token(),
+    response(index), () => { started.resolve(); return pending.promise },
+    response({ instances: [{ ...index.instances[0], ts: 100 }] }),
+    response({ ...spec, description: 'Revised' }),
+    sign(), direct(), token()
+  )
+  const { id: sessionId } = await login().result
+  const args = { sessionId, model, specType }
+  const late = invoke('get_spec', args)
+  await started.promise
+  const fresh = await invoke('get_spec', { ...args, refresh: true })
+  pending.resolve(response(spec))
+  await rejects(late, 'RequestFailed')
+  assert.equal(fresh.label, 'Revised')
+  assert.deepEqual(await inspectAfterReload(t), fresh)
+})
+
+test('a null-body 503 leaves exact metadata read-only, including after reload', async (t) => {
+  publicStorage(t)
+  const outage = () => new Response(null, { status: 503 })
+  const { invoke, login } = await fixture(
+    t, sign(), direct(), token(), response(index), response(spec),
+    response(index), outage(), sign(), direct(), token(), outage()
+  )
+  const { id: sessionId } = await login().result
+  const args = { sessionId, model, specType }
+  await invoke('get_spec', args)
+  const fallback = await invoke('get_spec', { ...args, refresh: true })
+  assert.equal(fallback.label, 'Lamp')
+  assert.equal(fallback.stale, true)
+  assert.deepEqual(fallback.services[0].properties[0].access, ['read'])
+  assert.deepEqual(await inspectAfterReload(t), fallback)
+})
+
+test('staggered refreshes share a pending spec across equivalent registries', async (t) => {
+  publicStorage(t)
+  const started = Promise.withResolvers()
+  const pending = Promise.withResolvers()
+  const replacing = Promise.withResolvers()
+  const { invoke, login } = await fixture(
+    t, sign(), direct(), token(), response(index), response(spec),
+    response(index), () => { started.resolve(); return pending.promise },
+    () => { replacing.resolve(); return response(index) },
+    sign(), direct(), token()
+  )
+  const { id: sessionId } = await login().result
+  const args = { sessionId, model, specType }
+  await invoke('get_spec', args)
+  const first = invoke('get_spec', { ...args, refresh: true })
+  await started.promise
+  const second = invoke('get_spec', { sessionId, model, refresh: true })
+  await replacing.promise
+  // Join the second registry check and wait for it to publish before replying.
+  assert.equal(await invoke('get_spec', { sessionId, model: 'dummy.unknown' }), null)
+  pending.resolve(response({ ...spec, description: 'Rechecked' }))
+  const [a, b] = await Promise.all([first, second])
+  assert.equal(a.label, 'Rechecked')
+  assert.equal(a.stale, false)
+  assert.deepEqual(b, a)
+  assert.deepEqual(await inspectAfterReload(t), a)
+})
+
+test('a stalled storage operation costs one timeout and later refresh can persist', async (t) => {
+  publicStorage(t)
+  let now = 0
+  let attempts = 0
+  const timer = globalThis.setTimeout
+  t.mock.method(performance, 'now', () => now)
+  t.mock.method(globalThis, 'setTimeout', (fn, delay, ...args) =>
+    timer(fn, delay === 2000 ? 0 : delay, ...args)
+  )
+  const open = t.mock.method(indexedDB, 'open', () => {
+    attempts++
+    // The transaction finished, but its completion event is still queued.
+    const request = { result: {
+      close() {},
+      transaction: () => ({
+        objectStore: () => ({ get: () => ({}) }),
+        abort() { throw new DOMException('Finished', 'InvalidStateError') },
+      }),
+    } }
+    queueMicrotask(() => request.onsuccess())
+    return request
+  })
+  const { invoke, login } = await fixture(
+    t, sign(), direct(), token(), response(index), response(spec),
+    response(index), response(spec), sign(), direct(), token()
+  )
+  const { id: sessionId } = await login().result
+  const args = { sessionId, model }
+  assert.equal((await invoke('get_spec', args)).label, 'Lamp')
+  assert.equal(attempts, 1)
+  open.mock.restore()
+  globalThis.setTimeout.mock.restore()
+  now += 60_001
+  await invoke('get_spec', { ...args, refresh: true })
+  assert.equal((await inspectAfterReload(t)).label, 'Lamp')
 })

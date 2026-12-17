@@ -46,6 +46,11 @@ import type { Device } from '../types'
           <p role="alert">Specification unavailable.</p>
           <button type="button" class="btn btn-sm mt-1" (click)="spec.reload()">Retry</button>
         } @else if (spec.value(); as data) {
+          @if (data.stale) {
+            <p class="alert alert-warning mb-2" role="status">
+              Refresh failed. This read-only cached specification may be outdated. Write access is hidden.
+            </p>
+          }
           <p class="mb-1">Published metadata only. Device support and current values are unverified.</p>
           <p class="font-medium">{{ data.label }}</p>
           <code class="text-xs">{{ data.urn }}</code>
@@ -89,6 +94,11 @@ import type { Device } from '../types'
         } @else {
           <p role="status">No published MIoT specification matches this model.</p>
         }
+        @if (!spec.isLoading() && !spec.error()) {
+          <button type="button" class="btn btn-sm btn-outline mt-2" (click)="spec.reload()">
+            Refresh specification
+          </button>
+        }
       </section>
     }
   `,
@@ -100,7 +110,10 @@ export class DeviceDetailsComponent {
   mi = inject(MiService)
   spec = resource({
     params: () => this.inspect() ? this.device() : undefined,
-    loader: ({ params }) => this.mi.getSpec(params),
+    // Both Refresh and Retry explicitly reload. Opening this disclosure
+    // starts from idle, so it can use the ordinary cache policy again.
+    loader: ({ params, previous }) =>
+      this.mi.getSpec(params, previous.status === 'resolved' || previous.status === 'error'),
   })
 
   references(ids: number[] | null) {

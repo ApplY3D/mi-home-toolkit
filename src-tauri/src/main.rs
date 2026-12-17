@@ -139,9 +139,15 @@ async fn get_spec(
     session_id: u64,
     model: String,
     spec_type: Option<String>,
+    refresh: Option<bool>,
 ) -> Result<Option<miio::miot::Specification>, CommandError> {
     state
-        .get_spec(session_id, &model, spec_type.as_deref())
+        .get_spec(
+            session_id,
+            &model,
+            spec_type.as_deref(),
+            refresh.unwrap_or_default(),
+        )
         .await
 }
 
@@ -200,6 +206,10 @@ fn main() {
             app.manage(tauri::async_runtime::block_on(AppState::new(
                 ReqwestTransport::new()?,
                 Arc::new(DesktopStore(app.path().app_local_data_dir().ok())),
+                app.path()
+                    .app_cache_dir()
+                    .ok()
+                    .map(|dir| dir.join("public-miot")),
             )));
             Ok(())
         })

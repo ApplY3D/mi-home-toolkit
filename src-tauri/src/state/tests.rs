@@ -163,7 +163,7 @@ impl TestApp {
     async fn start(store: Arc<FakeStore>) -> (Self, Startup) {
         let (tx, requests) = mpsc::unbounded_channel();
         let (notify, prompts) = mpsc::unbounded_channel();
-        let state = Arc::new(AppState::new(Mock(tx), store.clone()).await);
+        let state = Arc::new(AppState::new(Mock(tx), store.clone(), None).await);
         let startup = state.frontend_ready().await.unwrap();
         assert_eq!(startup.frontend, 1);
         (
@@ -1175,7 +1175,8 @@ async fn public_spec_is_unsigned_and_a_region_change_rejects_its_late_reply() {
     let mut app = TestApp::new().await;
     let id = app.authenticate(attempt(1)).await.id;
     let state = app.state.clone();
-    let task = tokio::spawn(async move { state.get_spec(id, "dummy.light.demo", None).await });
+    let task =
+        tokio::spawn(async move { state.get_spec(id, "dummy.light.demo", None, true).await });
     let (index, send) = app.next().await;
     assert_eq!(index.url, "https://miot-spec.org/miot-spec-v2/instances");
     assert_eq!(index.query, [("status".into(), "released".into())]);
@@ -1196,7 +1197,7 @@ async fn public_spec_is_unsigned_and_a_region_change_rejects_its_late_reply() {
     assert!(matches!(bounded(task).await.unwrap(), Err(StaleSession)));
     let cached = app
         .state
-        .get_spec(next.id, "dummy.light.demo", Some(urn))
+        .get_spec(next.id, "dummy.light.demo", Some(urn), false)
         .await
         .unwrap()
         .unwrap();
