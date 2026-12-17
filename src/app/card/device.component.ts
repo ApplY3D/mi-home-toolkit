@@ -13,7 +13,7 @@ import { Device } from '../types'
 import { DeviceReadingsComponent } from './device-readings.component'
 import { DeviceDetailsComponent } from './device-details.component'
 import { CommonModule } from '@angular/common'
-import { deviceToImageMap } from '../constants'
+import { deviceImageUrl } from '../data/device-images'
 import { IconComponent } from '../icon/icon.component'
 import { MiService } from '../mi.service'
 import { LanControlComponent } from './lan-control.component'
@@ -34,7 +34,8 @@ import { injectQuery } from '@tanstack/angular-query-experimental'
           <img
             class="!object-contain"
             style="width: 168px;"
-            [src]="deviceImage()"
+            alt=""
+            [attr.src]="deviceImage() || null"
           />
           <div class="absolute left-4 top-4 w-6! h-6!">
             @if (device.isOnline) {
@@ -156,7 +157,5 @@ export class DeviceComponent {
     if (this.device() === device) this.source.set('query')
   }
 
-  deviceImage = computed(() =>
-    deviceToImageMap.get(this.deviceComputed().model)
-  )
+  deviceImage = computed(() => deviceImageUrl(this.deviceComputed().model))
 }

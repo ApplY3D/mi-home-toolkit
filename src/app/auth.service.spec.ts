@@ -414,6 +414,25 @@ describe('desktop sign-in and devices', () => {
     return { fixture, page }
   }
 
+  it('omits blank and unknown image sources and keeps the card usable after an image error', async () => {
+    const { page } = await renderLamp({ ...lamp, model: 'quhwa.switch.0101' })
+    const card = page.querySelector<HTMLElement>('app-device')!
+    const refresh = card.querySelector<HTMLButtonElement>('[aria-label="Refresh device"]')!
+    expect(card.querySelector('img[src]')).toBeNull()
+
+    ipc.mockReturnValueOnce([{ ...lamp, model: 'lumi.switch.n0acn2' }])
+    refresh.click()
+    await expect.poll(() => card.querySelector('img')?.src).toMatch(/^https:.*\.png$/)
+    const image = card.querySelector('img')!
+    expect(image.getAttribute('alt')).toBe('')
+    image.dispatchEvent(new Event('error'))
+
+    ipc.mockReturnValueOnce([{ ...lamp, name: 'Replacement' }])
+    refresh.click()
+    await expect.poll(() => card.textContent).toContain('Replacement')
+    expect(card.querySelector('img[src]')).toBeNull()
+  })
+
   const bulb = { ...lamp, model: 'yeelink.light.color5', lanControl: true }
   const bulbTarget = { did: bulb.did, model: bulb.model, specType: bulb.spec_type }
 
