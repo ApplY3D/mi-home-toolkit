@@ -52,6 +52,7 @@ export class DeviceControls {
     )
   })
   private shown = false
+  private lanRechecked = false
   private edit?: () => void
   private stamp?: GrantStamp
   private timer?: ReturnType<typeof setTimeout>
@@ -140,9 +141,11 @@ export class DeviceControls {
     const view = this.view()
     const lan = this.lan()
     const hasLan = lan?.kind === 'Available' && !!lan.ticket
+    const recheckLan = lan?.kind === 'Busy' && !this.lanRechecked
     // Either channel can stay usable while the other is read-only or unavailable.
     const hasControls = view?.power?.row.control || view?.shortcuts.length || view?.actions.length
-    if (!hasControls && (!hasLan || (this.retry() && !view?.snapshot.verifySpec))) return
+    if (!hasControls && !recheckLan && (!hasLan || (this.retry() && !view?.snapshot.verifySpec)))
+      return
     const remaining = this.remaining()
     if (remaining <= 0) {
       this.cancelEdit()
@@ -221,9 +224,11 @@ export class DeviceControls {
             service.properties.some((row) => row.state.kind === 'Offline')
           ))
       // Renew active controls without repeatedly polling a failed LAN check.
+      // A busy check gets one automatic recheck. Others wait for Retry status.
       const previous = this.lan()
-      let lan: LanControl | null =
-        background && !offline && previous?.kind !== 'Available' ? previous : null
+      const recheck = background && previous?.kind === 'Busy' && !this.lanRechecked
+      const reuse = background && !offline && previous?.kind !== 'Available' && !recheck
+      let lan: LanControl | null = reuse ? previous : null
       if (this.hasLan && !offline && !lan) {
         lan = await this.mi
           .readLanControl(this.device)
@@ -232,6 +237,7 @@ export class DeviceControls {
         if (lan.kind === 'Renewed' || !stamp.current()) continue
       }
       this.stamp = stamp
+      if (!reuse) this.lanRechecked = recheck
       this.readings.set(offline ? { kind: 'Offline' } : result)
       this.lan.set(lan)
       return

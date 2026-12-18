@@ -360,7 +360,24 @@ details:not([open]) > .disclosure app-chevron,
   position: relative;
   box-shadow: none;
 }
-.layout-pick:not(:focus-visible) > .checkbox {
+/* Sits in the pill's corner, clear of its label and neighboring tiles. */
+.pick-mark {
+  position: absolute;
+  top: -3px;
+  inset-inline-end: -3px;
+  width: 14px;
+  height: 14px;
+  fill: var(--color-primary);
+  /* r=6.1 keeps the whole ring inside the box. */
+  stroke: var(--color-primary-content);
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.pick-mark path {
+  fill: none;
+}
+.layout-pick:not(:focus-visible) > .pick-mark {
   display: none;
 }
 /* 100cqi is this device's grid column, including fractional pixels. Give

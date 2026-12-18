@@ -10,11 +10,14 @@ import {
   output,
   signal,
 } from '@angular/core'
-import { ChevronComponent } from '../icon/icon.component'
+import { ChevronComponent, IconComponent } from '../icon/icon.component'
 import type { DeviceControls } from './device-controls'
 import { DeviceThumbnailComponent } from './device-thumbnail.component'
 import { type Field, fixedWidth, type Layout, resolveLayout, shortcutLabel } from './device-view'
 import { TileFaceComponent } from './tile-face.component'
+
+const arrangement = (layout: Layout | null) =>
+  layout && JSON.stringify(layout.map(({ key, full }) => [key, !!full]))
 
 type Drag = {
   id: number
@@ -36,7 +39,7 @@ type Drag = {
     '(window:blur)': 'stop()',
     '(document:visibilitychange)': 'stop()',
   },
-  imports: [ChevronComponent, DeviceThumbnailComponent, TileFaceComponent],
+  imports: [ChevronComponent, DeviceThumbnailComponent, IconComponent, TileFaceComponent],
   templateUrl: './shortcut-order.component.html',
 })
 export class ShortcutOrderComponent {
@@ -59,6 +62,17 @@ export class ShortcutOrderComponent {
   view!: NonNullable<ReturnType<DeviceControls['view']>>
   lan?: boolean
   draft = signal<Layout | null>(null)
+  private loaded: Layout | null = null
+  private initial: string | null = null
+  // What Done keeps. An unedited layout stays saved, even while missing grants
+  // make it match the defaults. An edit back to the defaults follows them.
+  choice = computed(() => {
+    const draft = this.draft()
+    if (draft === null || arrangement(draft) === this.initial) return draft && this.loaded
+    return arrangement(draft) === arrangement(this.view.defaults) ? null : draft
+  })
+  // Cancel replaces Back once Done would change the saved choice.
+  changed = computed(() => arrangement(this.choice()) !== arrangement(this.loaded))
   tiles = computed(() => resolveLayout(this.layout, this.view.shortcuts))
   checklist = computed(() =>
     this.view.sections
@@ -84,7 +98,9 @@ export class ShortcutOrderComponent {
     this.view = card.view()!
     const lan = card.lan()
     if (lan?.kind === 'Available') this.lan = lan.enabled
-    this.draft.set(card.order())
+    this.loaded = card.order()
+    this.draft.set(this.loaded)
+    this.initial = arrangement(this.layout)
   }
 
   get layout() {
@@ -125,8 +141,10 @@ export class ShortcutOrderComponent {
   }
 
   resize(field: Field, full: boolean) {
+    if (!!this.layout.find((item) => item.key === field.key)?.full === full) return
+    const key = field.key
     this.draft.set(
-      this.layout.map((item) => (item.key === field.key ? { key: item.key, full } : item))
+      this.layout.map((item) => (item.key !== key ? item : full ? { key, full } : { key }))
     )
     this.announcement = full ? 'Full width' : 'Auto width'
   }

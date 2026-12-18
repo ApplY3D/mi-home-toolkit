@@ -260,6 +260,7 @@ impl Snapshot {
             entry: entry.upgrade()?,
             record: record.upgrade()?,
             stale: false,
+            registry_stale: false,
         })
     }
 }

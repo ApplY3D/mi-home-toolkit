@@ -16,14 +16,25 @@
     <code>{{ item.model }}</code>
     @if (url(); as href) {
       @if (openSpec) {
+        @let slow = specLink() === 'slow';
         <button
           type="button"
           class="link font-semibold text-primary"
-          [attr.aria-disabled]="specLink() === 'opening'"
+          [attr.aria-disabled]="specLink() !== 'idle' && specLink() !== 'failed'"
+          [attr.aria-busy]="slow"
           (click)="showSpec($event)"
         >
-          Spec ↗<span class="sr-only"> for {{ item.model }}, opens in your browser</span>
+          Spec
+          <!-- The spinner takes the arrow's place without moving anything. -->
+          <span class="relative inline-block" aria-hidden="true">
+            <span [class.invisible]="slow">↗</span>
+            @if (slow) {
+              <span class="loading loading-spinner absolute inset-0 m-auto size-3"></span>
+            }
+          </span>
+          <span class="sr-only"> for {{ item.model }}, opens in your browser</span>
         </button>
+        <span role="status" class="sr-only">{{ slow ? 'Opening the spec…' : '' }}</span>
         @if (specLink() === 'failed') {
           <span role="alert">Could not open the spec. Try again.</span>
         }

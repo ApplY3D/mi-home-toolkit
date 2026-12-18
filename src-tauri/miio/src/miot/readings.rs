@@ -267,16 +267,23 @@ impl Selection {
     }
 
     // A fresh mapping can still support signed reads during a catalog outage.
-    // It can never issue controls or validate a mutation.
+    // It can never issue controls or validate a mutation. A registry that was
+    // reused unchanged plays no part, even if another model's lookup failed.
     fn readable<S: Store>(&self, catalog: &Catalog<S>, target: &ReadTarget) -> bool {
         use super::Failure::Outage;
         if !self.stale {
             return self.current(catalog, target);
         }
-        matches!(
-            (catalog.index.failure(), self.entry.record.failure()),
-            (Some(Outage), None | Some(Outage)) | (None, Some(Outage))
-        ) && self.current(catalog, target)
+        let spec = self.entry.record.failure();
+        let outage = if self.registry_stale {
+            matches!(
+                (catalog.index.failure(), spec),
+                (Some(Outage), None | Some(Outage))
+            )
+        } else {
+            matches!(spec, Some(Outage))
+        };
+        outage && self.current(catalog, target)
     }
 
     fn current<S: Store>(&self, catalog: &Catalog<S>, target: &ReadTarget) -> bool {
