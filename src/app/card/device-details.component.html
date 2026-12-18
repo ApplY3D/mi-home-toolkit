@@ -106,7 +106,7 @@
 }
 <div class="device-report">
   <details>
-    <summary>
+    <summary class="disclosure">
       <span
         >Reported values<small>{{
           view ? 'Last values from the device' : 'No values available'
@@ -151,7 +151,7 @@
     </div>
   </details>
   <button
-    class="capabilities"
+    class="capabilities disclosure"
     type="button"
     [attr.aria-expanded]="inspect()"
     (click)="inspect.set(!inspect())"
@@ -168,7 +168,7 @@
         <button type="button" class="btn btn-sm" (click)="spec.reload()">Retry</button>
       } @else if (spec.value(); as data) {
         @if (data.stale) {
-          <p role="status" class="device-warning">
+          <p role="status" class="alert alert-warning">
             This read-only cached specification may be outdated. Write access is hidden.
           </p>
         }

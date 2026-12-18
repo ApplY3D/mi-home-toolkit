@@ -1294,6 +1294,30 @@ describe('device cards', () => {
     )
   }
 
+  it('dismisses a pending confirmation first even after tabbing to Device info', async () => {
+    const action = {
+      ...command('Adjust', 'Brightness Up', 2),
+      inputs: [{ piid: 3, label: 'Amount', unit: 'percentage', domain: range.domain }],
+    }
+    mi.getReadings.mockResolvedValue(actionView(action))
+    const { open, button, settle } = await render()
+    const dialog = await open()
+    const trigger = button('Brightness Up')
+    trigger.click()
+    await settle()
+    const info = button('Device info')
+    info.focus()
+    const escape = () =>
+      new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+    expect(info.dispatchEvent(escape())).toBe(false)
+    await settle()
+    expect(dialog.open).toBe(true)
+    expect(trigger.getAttribute('aria-expanded')).toBe('false')
+    expect(document.activeElement).toBe(trigger)
+    expect(trigger.dispatchEvent(escape())).toBe(true)
+    expect(mi.invokeAction).not.toHaveBeenCalled()
+  })
+
   it('requires a clean, validated, stepped form for relative and timed operations', async () => {
     const adjust = {
       ...command('Adjust', 'Color Temperature Up', 2),
@@ -1952,7 +1976,7 @@ describe('device cards', () => {
       await settle()
       expect(host.textContent).toContain(bulb.token)
       if (close === 'native') dialog.close()
-      else button('Close').click()
+      else find('dialog [aria-label="Close"]').click()
       await settle()
       expect(host.innerHTML).not.toContain(bulb.token)
       expect(document.activeElement === find('article [aria-haspopup]')).toBe(true)

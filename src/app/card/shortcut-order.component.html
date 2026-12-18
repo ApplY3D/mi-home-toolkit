@@ -1,8 +1,8 @@
 @let device = card().device;
 @let list = tiles();
-<div class="sheet-bar">
-  <button class="btn btn-ghost" type="button" (click)="cancelled.emit()">
-    <app-chevron class="rotate-90" /> Cancel
+<div class="sheet-head">
+  <button class="icon-button" type="button" title="Cancel" (click)="cancelled.emit()">
+    <app-chevron class="rotate-90" /><span class="sr-only">Cancel</span>
   </button>
   <h2 tabindex="-1">
     Edit card<small>{{ device.name }}</small>
@@ -54,6 +54,13 @@
           (lostpointercapture)="stop($event)"
         >
           <app-tile-face [field]="field" [wide]="!!item.full" aria-hidden="true" />
+          @if (selected === field) {
+            <span
+              class="checkbox absolute -top-[8px] end-0 rounded-full"
+              aria-hidden="true"
+              aria-checked="true"
+            ></span>
+          }
         </button>
       }
       @if (list.length < view.shortcuts.length) {
@@ -79,11 +86,11 @@
     }
   </div>
 </div>
-<div class="rounded-[10px] border border-base-content/10">
+<div class="rounded-field border border-base-content/15">
   @if (choosing) {
     <div class="flex items-center justify-between gap-1 border-b border-base-content/10 p-1 pl-3">
       <strong>Shortcuts on this card</strong>
-      <button type="button" class="btn btn-ghost" (click)="choose(false)">Close</button>
+      <button type="button" class="btn btn-sm" (click)="choose(false)">Close</button>
     </div>
     <div class="grid grid-cols-[repeat(auto-fit,minmax(min(100%,11rem),1fr))]">
       @for (section of checklist(); track section.id) {
@@ -94,23 +101,14 @@
           @for (field of section.fields; track field.key) {
             @let at = position(field);
             <button
-              class="flex min-h-[44px] w-full items-center gap-2 px-3 text-start hover:bg-base-200"
+              class="flex min-h-[48px] w-full items-center gap-2.5 px-3 text-start hover:bg-base-200"
               type="button"
               role="checkbox"
               [attr.aria-label]="label(field)"
               [attr.aria-checked]="at >= 0"
               (click)="toggle(field)"
             >
-              <span
-                class="grid size-[20px] shrink-0 place-items-center rounded-md border border-base-content/55 text-[14px] leading-none"
-                [class.bg-primary]="at >= 0"
-                [class.text-primary-content]="at >= 0"
-                aria-hidden="true"
-              >
-                @if (at >= 0) {
-                  ✓
-                }
-              </span>
+              <span class="checkbox" aria-hidden="true" [attr.aria-checked]="at >= 0"></span>
               {{ field.hint === 'Power' ? 'On/off' : field.label }}
               @if (at >= 0) {
                 <small class="ml-auto">{{ at + 1 }}</small>
@@ -148,7 +146,7 @@
         <div
           role="group"
           aria-label="Width"
-          class="flex max-w-full flex-wrap rounded-[10px] border border-base-content/10 bg-base-200 p-0.5"
+          class="flex max-w-full flex-wrap rounded-field border border-base-content/15 bg-base-200 p-0.5"
         >
           <button
             type="button"

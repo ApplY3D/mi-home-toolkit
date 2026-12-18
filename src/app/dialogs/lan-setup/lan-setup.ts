@@ -262,7 +262,7 @@ export class LanSetup {
   }
 
   stop() {
-    if (!this.working()) return
+    if (!this.working() || this.stopping()) return
     this.stopping.set(true)
     for (const light of this.run()) {
       if (light.status() !== 'queued') continue

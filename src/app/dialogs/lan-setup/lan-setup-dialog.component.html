@@ -8,38 +8,24 @@
   (close)="!dialog.open && close(false, true)"
   (keydown)="(!$event.repeat || $event.key !== 'Enter')"
 >
-  <div
-    class="modal-box flex max-h-[calc(100dvh-1rem)] w-[calc(100%-1rem)] min-w-0 max-w-[30rem] flex-col gap-2.5 p-3 text-sm wrap-anywhere sm:p-4"
-  >
-    <header class="relative flex shrink-0 items-start gap-2">
-      <div class="min-w-0 grow">
-        <div class="flex items-center gap-1">
-          <h2 id="lan-title" class="text-lg font-semibold outline-none" tabindex="-1" autofocus>
-            LAN control
-          </h2>
-          <app-help-tip label="What LAN control does" tipId="lan-tip">
-            Lets apps on the same network control these lights directly, without a password.
-          </app-help-tip>
-        </div>
-        <p class="text-base-content/75">
+  <div class="modal-box">
+    <div class="sheet-head">
+      <app-icon class="sheet-icon" icon="lan" />
+      <h2 id="lan-title" tabindex="-1" autofocus>
+        LAN control
+        <small>
           {{ country() }} server ·
           @if (auth.currentAccount(); as account) {
             ••••{{ account.suffix }}
           } @else {
             Current account
           }
-        </p>
-      </div>
-      <button
-        type="button"
-        aria-label="Close"
-        class="btn btn-circle btn-ghost shrink-0"
-        [disabled]="setup()?.working()"
-        (click)="close()"
-      >
-        ✕
-      </button>
-    </header>
+        </small>
+      </h2>
+      <app-help-tip label="What LAN control does" tipId="lan-tip">
+        Lets apps on the same network control these lights directly, without a password.
+      </app-help-tip>
+    </div>
 
     @if (setup(); as s) {
       @let off = s.off();
@@ -49,10 +35,10 @@
       @let total = s.lights.length - s.unavailable().length;
       @let run = s.run();
       @let done = s.confirmed();
-      <div class="min-h-16 space-y-2.5 overflow-y-auto overscroll-contain">
+      <div class="sheet-body space-y-3">
         <div #status role="status" tabindex="-1" class="font-medium outline-none">
           @if (!s.supported) {
-            <p class="rounded-field bg-base-200 p-3">No supported lights on {{ country() }}</p>
+            <p class="notice">No supported lights on {{ country() }}</p>
           } @else if (s.working()) {
             <span class="loading loading-spinner loading-xs"></span>
             {{
@@ -61,10 +47,7 @@
                 : 'Turning on ' + s.started() + ' of ' + run.length + '…'
             }}
           } @else if (run.length) {
-            <div
-              class="rounded-field p-3"
-              [class]="done === run.length ? 'bg-base-200' : 'bg-warning/15'"
-            >
+            <div class="notice" [class.alert-warning]="done !== run.length">
               @if (done === run.length) {
                 LAN control is on for {{ done }} {{ done === 1 ? 'light' : 'lights' }}
               } @else {
@@ -88,7 +71,7 @@
           } @else if (off.length) {
             {{ off.length }} {{ off.length === 1 ? 'light has' : 'lights have' }} LAN control off.
           } @else if (s.on().length && !s.unknown().length) {
-            <p class="rounded-field bg-base-200 p-3">
+            <p class="notice">
               <span aria-hidden="true">✓ </span><strong>All set</strong><br />LAN control is already
               on for all checked lights.
             </p>
@@ -96,7 +79,7 @@
             Nothing to turn on right now
           }
           @if (s.note() && !run.length) {
-            <p class="mt-2 rounded-field bg-warning/15 p-2 font-normal">{{ s.note() }}</p>
+            <p class="alert alert-warning mt-2 font-normal">{{ s.note() }}</p>
           }
         </div>
 
@@ -134,7 +117,7 @@
             @if (off.length > 1) {
               <label class="row bg-base-200">
                 <input
-                  class="checkbox checkbox-sm checkbox-primary"
+                  class="checkbox"
                   type="checkbox"
                   #all
                   [disabled]="s.updating()"
@@ -148,7 +131,7 @@
             @for (light of off; track light) {
               <label class="row">
                 <input
-                  class="checkbox checkbox-sm checkbox-primary"
+                  class="checkbox"
                   type="checkbox"
                   #choice
                   [disabled]="light.status() === 'updating'"
@@ -180,11 +163,7 @@
             <div class="mb-1 flex flex-wrap items-center justify-between">
               <h3 class="font-semibold">Couldn't check ({{ s.unknown().length }})</h3>
               @if (!run.length) {
-                <button
-                  type="button"
-                  class="btn btn-link btn-sm px-1"
-                  (click)="s.recheck(); status.focus()"
-                >
+                <button type="button" class="btn btn-sm" (click)="s.recheck(); status.focus()">
                   Check again
                 </button>
               }
@@ -203,7 +182,9 @@
         @for (section of s.sections(); track section.label) {
           @if (section.lights.length) {
             <details class="lights" [open]="!!section.open">
-              <summary>{{ section.label }} ({{ section.lights.length }})</summary>
+              <summary class="disclosure">
+                {{ section.label }} ({{ section.lights.length }})<app-chevron />
+              </summary>
               @for (light of section.lights; track light) {
                 <div class="row">
                   <span
@@ -217,12 +198,17 @@
         }
       </div>
 
-      <footer class="flex shrink-0 flex-wrap-reverse justify-end gap-2">
+      <footer class="sheet-actions">
         @if (!s.supported) {
           <button type="button" class="btn" (click)="close()">Close</button>
           <button type="button" class="btn btn-primary" (click)="close(true)">Change server</button>
         } @else if (s.working()) {
-          <button type="button" class="btn" [disabled]="s.stopping()" (click)="s.stop()">
+          <button
+            type="button"
+            class="btn"
+            [disabled]="s.stopping()"
+            (click)="s.stop(); status.focus()"
+          >
             {{ s.stopping() ? 'Stopping…' : 'Stop' }}
           </button>
         } @else if (run.length) {
@@ -247,7 +233,7 @@
             }}
           </button>
         } @else {
-          <button type="button" class="btn btn-primary" (click)="close()">
+          <button type="button" class="btn" [class.btn-primary]="!checks.length" (click)="close()">
             {{ checks.length ? 'Cancel' : 'Done' }}
           </button>
         }

@@ -1,6 +1,7 @@
 import {
   ChangeDetectionStrategy,
   Component,
+  computed,
   inject,
   OnDestroy,
   linkedSignal,
@@ -22,15 +23,23 @@ import { IconComponent } from '../icon/icon.component'
       @if (!auth.qr() && auth.supportsSavedAccounts && auth.accounts().length) {
         <fieldset
           class="flex min-w-0 flex-col gap-2"
+          aria-labelledby="accounts-title"
           [disabled]="auth.loading() || !!auth.forgetting()"
         >
-          <legend class="font-semibold mb-2">Saved accounts</legend>
+          <legend
+            class="relative flex w-full items-center justify-between text-base font-semibold"
+          >
+            <span id="accounts-title">Saved accounts</span>
+            <app-help-tip label="About saved accounts" tipId="accounts-tip">
+              Sign out stops automatic sign-in. Forget removes the saved session.
+            </app-help-tip>
+          </legend>
           @for (account of auth.accounts(); track account.id) {
             @let active = account.id === auth.session()?.account;
             <div class="flex flex-wrap items-center justify-end gap-2">
               <button
                 type="button"
-                class="btn h-auto min-h-10 min-w-0 max-w-full grow basis-40 flex-wrap justify-between py-2 whitespace-normal wrap-anywhere disabled:text-base-content/60"
+                class="btn min-w-0 grow basis-40 flex-wrap justify-between"
                 [disabled]="account.status !== 'Ready' || active"
                 (click)="auth.restore(account.id)"
               >
@@ -53,7 +62,7 @@ import { IconComponent } from '../icon/icon.component'
               </button>
               <button
                 type="button"
-                class="btn btn-ghost btn-sm disabled:text-base-content/60"
+                class="btn btn-ghost btn-sm text-error"
                 [disabled]="active"
                 (click)="auth.forget(account.id)"
               >
@@ -61,13 +70,9 @@ import { IconComponent } from '../icon/icon.component'
               </button>
             </div>
           }
-          <p class="text-xs opacity-75">
-            Sign out stops automatic sign-in. Forget removes a saved session from this
-            computer.
-          </p>
         </fieldset>
         <div
-          class="divider my-1 h-auto min-h-4 text-center text-sm whitespace-normal before:basis-0 after:basis-0"
+          class="divider my-0 h-auto min-h-4 text-center text-sm whitespace-normal before:basis-0 after:basis-0"
         >
           Sign in to another account
         </div>
@@ -75,7 +80,7 @@ import { IconComponent } from '../icon/icon.component'
       @let qr = auth.qr();
       @if (qr) {
         <section class="flex flex-col gap-3 text-center">
-          <h2 class="font-semibold">Sign in with QR code</h2>
+          <h2 class="text-base font-semibold">Sign in with QR code</h2>
           <p class="text-sm">
             Device server · {{ auth.countryName(form.controls.country.value) }}
           </p>
@@ -105,8 +110,8 @@ import { IconComponent } from '../icon/icon.component'
           class="flex min-w-0 flex-col gap-2"
           [disabled]="auth.loading() || !!auth.forgetting()"
         >
-          <label class="input flex items-center gap-2">
-            <span class="label"><app-icon icon="email" class="w-4 h-4" /></span>
+          <label class="input">
+            <app-icon class="secondary size-4 shrink-0" icon="email" />
             <input
               formControlName="email"
               type="text"
@@ -117,12 +122,13 @@ import { IconComponent } from '../icon/icon.component'
               autocapitalize="none"
             />
           </label>
-          <label class="input flex items-center gap-2">
-            <span class="label"><app-icon icon="password" class="w-4 h-4" /></span>
+          <label class="input">
+            <app-icon class="secondary size-4 shrink-0" icon="password" />
             <input
               formControlName="password"
               type="password"
               placeholder="Password"
+              aria-label="Password"
               autocomplete="current-password"
             />
           </label>
@@ -131,57 +137,58 @@ import { IconComponent } from '../icon/icon.component'
             @for (country of auth.countries(); track country[0]) {
               <option [value]="country[0]">{{ country[1] }}</option>
             }
-            <option disabled>If not listed, try matching from above</option>
           </select>
         </fieldset>
       }
 
-      @if (auth.supportsSavedAccounts) {
-        <fieldset [disabled]="auth.loading() || !!auth.forgetting()">
-          <label class="flex min-h-8 cursor-pointer items-center gap-2 text-sm">
+      <div>
+        @if (auth.supportsSavedAccounts) {
+          <fieldset [disabled]="auth.loading() || !!auth.forgetting()">
+            <label class="flex min-h-11 cursor-pointer items-center gap-2 text-sm">
+              <input
+                class="checkbox shrink-0"
+                type="checkbox"
+                formControlName="remember"
+              />
+              Remember me on this computer
+            </label>
+          </fieldset>
+        }
+        <div class="relative flex items-center gap-1">
+          <label class="flex min-h-11 grow cursor-pointer items-center gap-2 text-sm">
             <input
-              class="checkbox checkbox-sm shrink-0"
+              #setup
+              class="checkbox shrink-0"
               type="checkbox"
-              formControlName="remember"
+              aria-describedby="setup-tip"
+              [checked]="setupLan()"
+              [disabled]="
+                (auth.loading() && (!qr || qr.kind === 'Verifying')) ||
+                !!auth.forgetting()
+              "
+              (change)="setupLan.set(setup.checked)"
             />
-            Remember me on this computer
+            Set up LAN control after sign-in
           </label>
-        </fieldset>
-      }
-      <div class="relative flex items-center gap-1">
-        <label class="flex min-h-8 grow cursor-pointer items-center gap-2 text-sm">
-          <input
-            #setup
-            class="checkbox checkbox-sm shrink-0"
-            type="checkbox"
-            aria-describedby="setup-tip"
-            [checked]="setupLan()"
-            [disabled]="
-              (auth.loading() && (!qr || qr.kind === 'Verifying')) ||
-              !!auth.forgetting()
-            "
-            (change)="setupLan.set(setup.checked)"
-          />
-          Set up LAN control after sign-in
-        </label>
-        <app-help-tip label="About LAN control setup" tipId="setup-tip">
-          After sign-in, pick the lights to turn it on for. Nothing changes until you
-          confirm.
-        </app-help-tip>
+          <app-help-tip label="About LAN control setup" tipId="setup-tip">
+            After sign-in, pick the lights to turn it on for. Nothing changes until you
+            confirm.
+          </app-help-tip>
+        </div>
       </div>
 
       @if (qr) {
         @if (qr.kind === 'Ready') {
-          <button type="button" class="btn" (click)="loginQr()">Show QR code</button>
+          <button type="button" class="btn btn-primary" (click)="loginQr()">
+            Show QR code
+          </button>
         }
         @if (qr.kind === 'Scan' || qr.kind === 'Stopped') {
-          <button type="button" class="btn" (click)="loginQr()">Get a new code</button>
+          <button type="button" class="btn btn-primary" (click)="loginQr()">
+            Get a new code
+          </button>
         }
-        <button
-          type="button"
-          class="btn btn-ghost h-auto min-h-10 whitespace-normal"
-          (click)="auth.cancel()"
-        >
+        <button type="button" class="btn" (click)="auth.cancel()">
           {{ auth.loading() ? 'Cancel and use password' : 'Use password' }}
         </button>
       } @else {
@@ -191,28 +198,29 @@ import { IconComponent } from '../icon/icon.component'
         >
           <button
             [disabled]="form.invalid || auth.loading()"
+            [attr.aria-busy]="auth.loading() && !auth.restoring()"
             type="submit"
-            class="btn w-full"
+            class="btn btn-primary w-full"
           >
             @if (auth.loading() && !auth.restoring()) {
               <span class="loading loading-spinner loading-xs"></span>
             } @else {
               <app-icon icon="login" class="w-4 h-4" />
             }
-            Login
+            Sign in
           </button>
-          <button type="button" class="btn btn-ghost" (click)="chooseQr()">
+          <button type="button" class="btn" (click)="chooseQr()">
             Sign in with QR code
           </button>
         </fieldset>
-        @if (auth.loading()) {
+        @if (auth.loading() && !auth.prompt()) {
           @if (auth.restoring()) {
             <p role="status" class="text-sm text-center">Checking saved session…</p>
           }
           <button type="button" class="btn" (click)="auth.cancel()">
             Cancel sign-in
           </button>
-        } @else if (auth.session()) {
+        } @else if (auth.session() && !auth.loading()) {
           <a routerLink="/devices" class="btn btn-link">Return to devices</a>
           <button type="button" class="btn" (click)="auth.logout()">Sign out</button>
         }
@@ -223,11 +231,11 @@ import { IconComponent } from '../icon/icon.component'
           <span>{{ notice }}</span>
           <button
             type="button"
-            class="btn btn-sm btn-circle"
+            class="icon-button"
             aria-label="Dismiss"
             (click)="auth.notice.set('')"
           >
-            ✕
+            <span aria-hidden="true">✕</span>
           </button>
         </div>
       }
@@ -239,82 +247,110 @@ import { IconComponent } from '../icon/icon.component'
       track prompt.attempt.sequence + ':' + prompt.id
     ) {
       <dialog
-        class="modal"
+        class="modal not-open:hidden"
+        aria-labelledby="challenge-title"
         app-dialog
         [visible]="true"
         (onClose)="auth.cancel(prompt)"
         (close)="auth.cancel(prompt)"
       >
-        <div class="modal-box flex min-w-0 max-w-sm flex-col gap-4 p-4 sm:p-6">
+        <div class="modal-box">
           @let challenge = prompt.challenge;
+          <div class="sheet-head">
+            <app-icon icon="password" class="sheet-icon" />
+            <h2
+              id="challenge-title"
+              tabindex="-1"
+              [attr.autofocus]="challenge.kind === 'ChooseDelivery' ? '' : null"
+            >
+              @switch (challenge.kind) {
+                @case ('ChooseDelivery') {
+                  Send a verification code
+                }
+                @case ('Captcha') {
+                  Image verification
+                }
+                @default {
+                  Two-factor authentication
+                }
+              }
+            </h2>
+          </div>
           @if (challenge.kind === 'ChooseDelivery') {
-            <h3 class="font-bold text-lg">Send a verification code</h3>
-            @for (channel of challenge.options; track channel) {
-              <button
-                type="button"
-                class="btn"
-                [class.btn-primary]="channel === challenge.default"
-                (click)="auth.answer(prompt, { kind: 'Select', channel })"
-              >
-                {{ channel === 'Sms' ? 'SMS' : 'Email' }}
-                {{ channel === challenge.default ? '(default)' : '' }}
+            <div class="sheet-actions">
+              <button type="button" class="btn" (click)="auth.cancel(prompt)">
+                Cancel sign-in
               </button>
-            }
+              @for (channel of deliveryOptions(); track channel) {
+                <button
+                  type="button"
+                  class="btn"
+                  [class.btn-primary]="channel === challenge.default"
+                  (click)="auth.answer(prompt, { kind: 'Select', channel })"
+                >
+                  {{ channel === 'Sms' ? 'SMS' : 'Email' }}
+                  {{ channel === challenge.default ? '(default)' : '' }}
+                </button>
+              }
+            </div>
           } @else {
             <form
-              class="flex flex-col gap-3"
+              class="contents"
               (submit)="
                 $event.preventDefault();
                 auth.answer(prompt, { kind: 'Submit', code: code.value.trim() })
               "
             >
               @if (challenge.kind === 'Captcha') {
-                <img
-                  class="mx-auto"
-                  width="125"
-                  height="45"
-                  [src]="challenge.image"
-                  alt="CAPTCHA"
-                />
-                <button
-                  type="button"
-                  class="btn btn-link"
-                  (click)="auth.answer(prompt, { kind: 'Refresh' })"
-                >
-                  Request new image
-                </button>
+                <div class="flex flex-wrap items-center gap-2">
+                  <img width="125" height="45" [src]="challenge.image" alt="CAPTCHA" />
+                  <button
+                    type="button"
+                    class="btn btn-link"
+                    (click)="auth.answer(prompt, { kind: 'Refresh' })"
+                  >
+                    Request new image
+                  </button>
+                </div>
               } @else {
-                <h3 class="font-bold text-lg">Two-factor authentication</h3>
                 <p>
                   Enter the code sent by
                   {{ challenge.channel === 'Sms' ? 'SMS' : 'email' }}.
                 </p>
                 @if (challenge.retry) {
-                  <p role="alert" class="text-error">
-                    Incorrect code. Please try again.
-                  </p>
+                  <p role="alert">Incorrect code. Try again.</p>
                 }
               }
-              <input
-                #code
-                (input)="submit.disabled = !code.value.trim()"
-                class="input"
-                required
-                autofocus
-                type="text"
-                autocorrect="off"
-                autocapitalize="none"
-                [autocomplete]="challenge.kind === 'Captcha' ? 'off' : 'one-time-code'"
-                [placeholder]="
-                  challenge.kind === 'Captcha' ? 'CAPTCHA' : 'Verification code'
-                "
-              />
-              <button #submit type="submit" class="btn w-full" disabled>Submit</button>
+              <label class="field">
+                {{
+                  challenge.kind === 'Captcha'
+                    ? 'Characters in the image'
+                    : 'Verification code'
+                }}
+                <input
+                  #code
+                  (input)="submit.disabled = !code.value.trim()"
+                  class="input"
+                  required
+                  autofocus
+                  type="text"
+                  autocorrect="off"
+                  autocapitalize="none"
+                  [autocomplete]="
+                    challenge.kind === 'Captcha' ? 'off' : 'one-time-code'
+                  "
+                />
+              </label>
+              <div class="sheet-actions">
+                <button type="button" class="btn" (click)="auth.cancel(prompt)">
+                  Cancel sign-in
+                </button>
+                <button #submit type="submit" class="btn btn-primary" disabled>
+                  Submit
+                </button>
+              </div>
             </form>
           }
-          <button type="button" class="btn" (click)="auth.cancel(prompt)">
-            Cancel sign-in
-          </button>
         </div>
       </dialog>
     }
@@ -336,6 +372,15 @@ export class LoginPageComponent implements OnDestroy {
     password: ['', Validators.required],
     country: ['cn', Validators.required],
     remember: false,
+  })
+
+  // Match tab order to the action row, keeping the suggested channel last.
+  deliveryOptions = computed(() => {
+    const prompt = this.auth.prompt()?.challenge
+    if (prompt?.kind !== 'ChooseDelivery') return []
+    return [...prompt.options].sort(
+      (a, b) => Number(a === prompt.default) - Number(b === prompt.default)
+    )
   })
 
   setupLan = linkedSignal({

@@ -31,10 +31,10 @@ type Draft = {
         <button
           #trigger
           type="button"
-          class="btn btn-ghost h-auto min-h-11 max-w-full rounded-full px-3 py-2 whitespace-normal wrap-anywhere aria-disabled:opacity-60"
+          class="btn"
           [class.btn-circle]="playback()"
           [class.bg-base-100]="action.playback === 'play' || action.playback === 'pause'"
-          [class.bg-base-200]="!playback()"
+          [class.btn-ghost]="playback()"
           [class.grow]="!playback()"
           [attr.title]="action.playback ? action.label : null"
           [attr.aria-disabled]="blocked() || !!selected()"
@@ -68,23 +68,14 @@ type Draft = {
     </div>
     @if (selected(); as draft) {
       @let action = draft.action;
-      <section
-        #form
-        class="mt-3 space-y-3 rounded-box bg-base-200 p-3"
-        (keydown.escape)="$event.preventDefault(); close()"
-      >
+      <section #form class="mt-3 space-y-3 rounded-field bg-base-200 p-3">
         <h4 class="font-semibold">{{ action.label }} · {{ service().label }}</h4>
         @for (param of draft.fields; track param) {
           @let range = param.domain;
-          <label class="block">
+          <label class="field">
             {{ param.label }} ({{ param.unit }})
             @if (options(range); as values) {
-              <select
-                class="select w-full"
-                #choice
-                required
-                (change)="param.value = amount(choice.value)"
-              >
+              <select class="select" #choice required (change)="param.value = amount(choice.value)">
                 <option value="" disabled selected>Choose amount</option>
                 @for (value of values; track value) {
                   <option [value]="value">{{ value }}</option>
@@ -93,7 +84,7 @@ type Draft = {
             } @else {
               <input
                 #field
-                class="input w-full"
+                class="input"
                 type="number"
                 required
                 [min]="range.min"
@@ -101,17 +92,17 @@ type Draft = {
                 [step]="range.step"
                 (input)="param.value = field.valueAsNumber"
               />
-              <span class="text-xs">
+              <span class="secondary">
                 {{ range.min }} to {{ range.max }}, step {{ range.step }}
               </span>
             }
           </label>
         }
-        <div class="flex flex-wrap justify-end gap-2">
-          <button type="button" class="btn btn-ghost" (click)="close()">Cancel</button>
+        <div class="sheet-actions">
+          <button type="button" class="btn" (click)="close()">Cancel</button>
           <button
             type="button"
-            class="btn btn-primary h-auto min-h-10 max-w-full shrink py-2 whitespace-normal wrap-anywhere disabled:text-base-content/60"
+            class="btn btn-primary"
             [disabled]="!valid(draft)"
             (click)="confirm(draft)"
           >
@@ -148,9 +139,19 @@ export class DeviceActionsComponent {
   private form = viewChild<ElementRef<HTMLElement>>('form')
 
   constructor() {
-    afterRenderEffect(() => {
-      if (this.selected())
-        this.form()?.nativeElement.querySelector<HTMLElement>('input, select, button')?.focus()
+    afterRenderEffect((cleanup) => {
+      const form = this.form()?.nativeElement
+      if (!form) return
+      // Tab can leave the confirmation without dismissing it.
+      const scope = form.closest('dialog') ?? form
+      const escape = (event: KeyboardEvent) => {
+        if (event.key !== 'Escape' || event.defaultPrevented) return
+        event.preventDefault()
+        this.close()
+      }
+      scope.addEventListener('keydown', escape)
+      cleanup(() => scope.removeEventListener('keydown', escape))
+      form.querySelector<HTMLElement>('input, select, button')?.focus()
     })
   }
 

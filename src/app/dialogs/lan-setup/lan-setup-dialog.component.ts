@@ -13,6 +13,7 @@ import {
 } from '@angular/core'
 import { AuthService } from '../../auth.service'
 import { ReadQueue } from '../../card/read-queue'
+import { ChevronComponent, IconComponent } from '../../icon/icon.component'
 import { MiService } from '../../mi.service'
 import type { Device } from '../../types'
 import { DialogDirective } from '../dialog.directive'
@@ -21,7 +22,7 @@ import { LanSetup } from './lan-setup'
 
 @Component({
   selector: 'app-lan-setup',
-  imports: [DialogDirective, HelpTipComponent],
+  imports: [ChevronComponent, IconComponent, DialogDirective, HelpTipComponent],
   templateUrl: './lan-setup-dialog.component.html',
   host: {
     '(window:focus)': 'setup()?.refreshStale()',
@@ -29,33 +30,33 @@ import { LanSetup } from './lan-setup'
   },
   styles: `
     .lights {
-      border: 1px solid color-mix(in oklab, var(--color-base-content) 15%, transparent);
+      border: 1px solid var(--line);
       border-radius: var(--radius-field);
     }
-    .row,
-    summary {
+    .row:first-child {
+      border-start-start-radius: inherit;
+      border-start-end-radius: inherit;
+    }
+    .row:last-child {
+      border-end-start-radius: inherit;
+      border-end-end-radius: inherit;
+    }
+    .row {
       display: flex;
-      gap: 0.625rem;
+      gap: 10px;
       align-items: center;
-      min-height: 2.75rem;
-      padding: 0.375rem 0.75rem;
+      min-height: 48px;
+      padding: 6px 12px;
     }
-    summary {
-      display: list-item;
-      font-weight: 500;
-      line-height: 2rem;
-    }
-    summary,
     label {
       cursor: pointer;
     }
-    summary:hover,
     label:hover {
       background: var(--color-base-200);
     }
     .row + .row,
     summary + .row {
-      border-top: 1px solid color-mix(in oklab, var(--color-base-content) 10%, transparent);
+      border-top: 1px solid var(--line);
     }
     .row input {
       flex: none;
@@ -67,28 +68,12 @@ import { LanSetup } from './lan-setup'
     }
     .row small {
       display: block;
-      font-weight: 400;
-      font-size: 0.75rem;
-      line-height: 1rem;
-      opacity: 0.75;
     }
     .row > span + span {
       max-width: 51%;
       text-align: end;
       font-size: 0.8125rem;
       line-height: 1.25;
-    }
-    footer button {
-      height: auto;
-      min-height: 2.75rem;
-      max-width: 100%;
-      white-space: normal;
-      padding-block: 0.375rem;
-    }
-    @media (max-width: 27rem) {
-      footer button {
-        width: 100%;
-      }
     }
   `,
 })
