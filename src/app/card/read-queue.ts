@@ -17,7 +17,8 @@ export class ReadQueue {
     }
   }
 
-  // Only reads can wait. A user operation either starts now or is discarded.
+  // Card gestures never wait. Setup batches use enqueue and check their
+  // confirmation, dialog lifetime and grant again when a slot opens.
   run(did: string, work: () => Promise<void>) {
     if (this.active.has(did) || this.destroy.destroyed) return false
     this.active.add(did)

@@ -40,6 +40,7 @@ export class AuthService {
   private sequence = 0
   private accountRead = 0
   private lastPrompt = 0
+  private setupSession?: number
   private active = signal<Attempt | null>(null)
 
   session = signal<Session | null>(null)
@@ -54,7 +55,7 @@ export class AuthService {
   countries = signal<[string, string][]>([])
   loading = computed(() => !!this.active())
   prompt = signal<Prompt | null>(null)
-  qr = signal<QrProgress | { kind: 'Loading' | 'Stopped' } | null>(null)
+  qr = signal<QrProgress | { kind: 'Ready' | 'Loading' | 'Stopped' } | null>(null)
   notice = signal('')
 
   async init() {
@@ -86,7 +87,15 @@ export class AuthService {
     return this.countries().find(([id]) => id === code)?.[1] ?? code
   }
 
+  takeLanSetup(sessionId: number) {
+    if (sessionId !== this.setupSession || this.session()?.id !== sessionId)
+      return false
+    this.setupSession = undefined
+    return true
+  }
+
   private replaceSession(session: Session | null) {
+    this.setupSession = undefined
     this.session.set(session)
     this.queries.clear()
     if (session?.warning) {
@@ -94,9 +103,10 @@ export class AuthService {
     }
   }
 
-  private async switchSession(session: Session | null) {
+  private async switchSession(session: Session | null, setupLan = false) {
     const previous = this.session()
     this.replaceSession(session)
+    if (setupLan) this.setupSession = session?.id
     // An outgoing saved session may have rotated before its last reply arrived.
     if (previous?.account || previous?.warning || session?.account || session?.warning)
       await this.refreshAccounts()
@@ -128,6 +138,7 @@ export class AuthService {
   }
 
   private begin() {
+    this.setupSession = undefined
     const attempt = this.nextAttempt()
     this.active.set(attempt)
     this.prompt.set(null)
@@ -139,12 +150,15 @@ export class AuthService {
     return attempt
   }
 
-  login(credentials: {
-    email: string
-    password: string
-    country: string
-    remember: boolean
-  }) {
+  login(
+    credentials: {
+      email: string
+      password: string
+      country: string
+      remember: boolean
+    },
+    setupLan?: () => boolean
+  ) {
     const attempt = this.begin()
     // Keep credentials out of the mutation cache and scope prompts to this login.
     const prompts = (prompt: Prompt) => {
@@ -160,20 +174,27 @@ export class AuthService {
     }
     return this.signIn(
       attempt,
-      command<Session>('login', { ...credentials, attempt }, prompts)
+      command<Session>('login', { ...credentials, attempt }, prompts),
+      setupLan
     )
   }
 
-  loginQr(country: string, remember: boolean) {
+  loginQr(country: string, remember: boolean, setupLan?: () => boolean) {
     const attempt = this.begin()
     this.qr.set({ kind: 'Loading' })
     // Each command owns its channel. Never accept a late image from an old ticket.
     const progress = (event: QrProgress) => {
-      if (this.active() === attempt && this.qr()?.kind !== 'Verifying') this.qr.set(event)
+      if (this.active() === attempt && this.qr()?.kind !== 'Verifying')
+        this.qr.set(event)
     }
     return this.signIn(
       attempt,
-      command<Session, QrProgress>('login_qr', { attempt, country, remember }, progress)
+      command<Session, QrProgress>(
+        'login_qr',
+        { attempt, country, remember },
+        progress
+      ),
+      setupLan
     )
   }
 
@@ -186,7 +207,11 @@ export class AuthService {
     )
   }
 
-  private async signIn(attempt: Attempt, result: Promise<Session>) {
+  private async signIn(
+    attempt: Attempt,
+    result: Promise<Session>,
+    setupLan?: () => boolean
+  ) {
     let session: Session
     try {
       session = await result
@@ -215,8 +240,10 @@ export class AuthService {
         await this.syncAccount(session.id, session)
       return
     }
+    // QR preferences may change during scanning. Only the winning attempt
+    // can hand setup to the next device list, never a restore or late approval.
     this.resetAttempt()
-    await this.switchSession(session)
+    await this.switchSession(session, setupLan?.())
     if (this.sequence === attempt.sequence && this.session()?.id === session.id)
       await this.router.navigateByUrl('/devices')
   }
@@ -228,7 +255,10 @@ export class AuthService {
     this.notice.set('')
     this.retry.set(null)
     try {
-      const accounts = await command<Account[]>('forget_account', { attempt, accountId })
+      const accounts = await command<Account[]>('forget_account', {
+        attempt,
+        accountId,
+      })
       if (this.frontend !== attempt.frontend) return
       if (this.sequence === attempt.sequence) {
         this.accountRead++
@@ -267,7 +297,7 @@ export class AuthService {
   }
 
   cancel(prompt?: Prompt) {
-    if (!prompt && this.qr()?.kind === 'Stopped') {
+    if (!prompt && (this.qr()?.kind === 'Stopped' || this.qr()?.kind === 'Ready')) {
       this.qr.set(null)
       this.notice.set('')
       return

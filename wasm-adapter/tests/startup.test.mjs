@@ -75,7 +75,9 @@ test('the production browser bundle starts, signs in and signs out without persi
   await waitFor(ready)
   assert.equal(location.pathname, '/login')
   assert.equal(document.documentElement.dataset.theme, 'light')
-  assert.equal(document.querySelector('input[type=checkbox]'), null)
+  const setup = () => document.querySelector('input[aria-describedby="setup-tip"]')
+  assert.equal(document.querySelectorAll('input[type=checkbox]').length, 1)
+  assert.equal(setup().checked, false)
   assert.doesNotMatch(document.body.innerText, /Remember me|Saved accounts/)
   assert.deepEqual(requests, [])
 
@@ -133,9 +135,14 @@ test('the production browser bundle starts, signs in and signs out without persi
   assert.match(document.querySelector('img').src, /^data:image\/svg\+xml;base64,/)
   assert.doesNotMatch(document.body.innerHTML, /scan-only|poll-only|Remember me/)
   assert.equal(window.localStorage.length + window.sessionStorage.length, 0)
+  setup().click()
   poll.resolve(direct())
   await waitFor(() => document.body.textContent.includes('No devices found for China'))
   assert.equal(location.pathname, '/devices')
+  await waitFor(() => document.querySelector('app-lan-setup dialog[open] footer'))
+  assert.match(document.body.textContent, /No supported lights/)
+  document.querySelector('app-lan-setup footer button').click()
+  await waitFor(() => !document.querySelector('app-lan-setup'))
   assert.deepEqual(requests.slice(9), [
     '/longPolling/loginUrl',
     '/lp/s',
@@ -217,5 +224,32 @@ test('the production browser bundle starts, signs in and signs out without persi
   button('Sign out').click()
   await waitFor(ready)
   assert.equal(document.querySelector('app-device-readings'), null)
+  assert.equal(setup().checked, false)
+
+  // A real WASM LAN grant is usable once. Only confirmation may send set_ps.
+  const bulb = { ...lamp, model: 'yeelink.light.color4', spec_type: undefined }
+  replies.push(sign(), direct(), token(), inventory(bulb), response({ code: 0, result: ['0'] }))
+  for (const field of document.querySelectorAll('form input:not([type=checkbox])')) {
+    field.value = 'dummy'
+    field.dispatchEvent(new window.Event('input'))
+  }
+  setup().click()
+  const before = requests.length
+  document.querySelector('form').requestSubmit()
+  await waitFor(() => button('Turn on for 1 light'))
+  assert.deepEqual(requests.slice(before), [
+    '/pass/serviceLogin',
+    '/pass/serviceLoginAuth2',
+    '/sts',
+    '/app/home/device_list',
+    '/app/home/rpc/d1',
+  ])
+  replies.push(response({ code: 0, result: ['ok'] }), response({ code: 0, result: ['1'] }))
+  const enable = button('Turn on for 1 light')
+  enable.click()
+  enable.click()
+  await waitFor(() => document.body.textContent.includes('LAN control is on for 1 light'))
+  assert.deepEqual(requests.slice(before + 5), ['/app/home/rpc/d1', '/app/home/rpc/d1'])
+  assert.doesNotMatch(document.body.innerText, /dummy-token|sample-token/)
   assert.equal(window.localStorage.length + window.sessionStorage.length, 0)
 })

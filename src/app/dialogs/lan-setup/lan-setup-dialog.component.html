@@ -1,0 +1,257 @@
+<dialog
+  #dialog
+  class="modal not-open:hidden"
+  aria-labelledby="lan-title"
+  app-dialog
+  [visible]="true"
+  (onEscapeClick)="close()"
+  (close)="!dialog.open && close(false, true)"
+  (keydown)="(!$event.repeat || $event.key !== 'Enter')"
+>
+  <div
+    class="modal-box flex max-h-[calc(100dvh-1rem)] w-[calc(100%-1rem)] min-w-0 max-w-[30rem] flex-col gap-2.5 p-3 text-sm wrap-anywhere sm:p-4"
+  >
+    <header class="relative flex shrink-0 items-start gap-2">
+      <div class="min-w-0 grow">
+        <div class="flex items-center gap-1">
+          <h2 id="lan-title" class="text-lg font-semibold outline-none" tabindex="-1" autofocus>
+            LAN control
+          </h2>
+          <app-help-tip label="What LAN control does" tipId="lan-tip">
+            Lets apps on the same network control these lights directly, without a password.
+          </app-help-tip>
+        </div>
+        <p class="text-base-content/75">
+          {{ country() }} server ·
+          @if (auth.currentAccount(); as account) {
+            ••••{{ account.suffix }}
+          } @else {
+            Current account
+          }
+        </p>
+      </div>
+      <button
+        type="button"
+        aria-label="Close"
+        class="btn btn-circle btn-ghost shrink-0"
+        [disabled]="setup()?.working()"
+        (click)="close()"
+      >
+        ✕
+      </button>
+    </header>
+
+    @if (setup(); as s) {
+      @let off = s.off();
+      @let chosen = s.selected();
+      @let selected = chosen.length;
+      @let checks = s.checking();
+      @let total = s.lights.length - s.unavailable().length;
+      @let run = s.run();
+      @let done = s.confirmed();
+      <div class="min-h-16 space-y-2.5 overflow-y-auto overscroll-contain">
+        <div #status role="status" tabindex="-1" class="font-medium outline-none">
+          @if (!s.supported) {
+            <p class="rounded-field bg-base-200 p-3">No supported lights on {{ country() }}</p>
+          } @else if (s.working()) {
+            <span class="loading loading-spinner loading-xs"></span>
+            {{
+              s.stopping()
+                ? 'Stopping. Finishing requests already sent…'
+                : 'Turning on ' + s.started() + ' of ' + run.length + '…'
+            }}
+          } @else if (run.length) {
+            <div
+              class="rounded-field p-3"
+              [class]="done === run.length ? 'bg-base-200' : 'bg-warning/15'"
+            >
+              @if (done === run.length) {
+                LAN control is on for {{ done }} {{ done === 1 ? 'light' : 'lights' }}
+              } @else {
+                {{
+                  done
+                    ? 'Turned on for ' + done + ' of ' + run.length + ' lights'
+                    : 'No lights were confirmed'
+                }}
+                @if (s.uncertain()) {
+                  <p class="font-normal">
+                    {{ s.uncertain() }} {{ s.uncertain() === 1 ? 'light' : 'lights' }} may have
+                    changed. Check before trying again.
+                  </p>
+                }
+              }
+            </div>
+          } @else if (checks.length) {
+            <span class="loading loading-spinner loading-xs"></span>
+            Checking {{ total - checks.length }} of {{ total }}
+            {{ total === 1 ? 'light' : 'lights' }}…
+          } @else if (off.length) {
+            {{ off.length }} {{ off.length === 1 ? 'light has' : 'lights have' }} LAN control off.
+          } @else if (s.on().length && !s.unknown().length) {
+            <p class="rounded-field bg-base-200 p-3">
+              <span aria-hidden="true">✓ </span><strong>All set</strong><br />LAN control is already
+              on for all checked lights.
+            </p>
+          } @else {
+            Nothing to turn on right now
+          }
+          @if (s.note() && !run.length) {
+            <p class="mt-2 rounded-field bg-warning/15 p-2 font-normal">{{ s.note() }}</p>
+          }
+        </div>
+
+        @if (run.length) {
+          <section class="lights" aria-label="Results">
+            @for (light of run; track light) {
+              <div class="row">
+                <span
+                  >{{ light.device.name }}<small>{{ light.device.model }}</small></span
+                >
+                <span
+                  [class.font-semibold]="light.status() === 'confirmed'"
+                  [class.text-error]="light.status() === 'rejected'"
+                >
+                  @switch (light.status()) {
+                    @case ('queued') {
+                      Waiting
+                    }
+                    @case ('sending') {
+                      <span class="loading loading-spinner loading-xs"></span> Sending…
+                    }
+                    @default {
+                      @if (light.status() === 'confirmed') {
+                        <span aria-hidden="true">✓ </span>
+                      }
+                      {{ light.description }}
+                    }
+                  }
+                </span>
+              </div>
+            }
+          </section>
+        } @else if (off.length) {
+          <section class="lights" aria-label="Off">
+            @if (off.length > 1) {
+              <label class="row bg-base-200">
+                <input
+                  class="checkbox checkbox-sm checkbox-primary"
+                  type="checkbox"
+                  #all
+                  [disabled]="s.updating()"
+                  [checked]="selected === off.length"
+                  [indeterminate]="selected > 0 && selected < off.length"
+                  (change)="s.select(off, all.checked)"
+                />
+                <span>Select all</span><span>{{ selected }} of {{ off.length }}</span>
+              </label>
+            }
+            @for (light of off; track light) {
+              <label class="row">
+                <input
+                  class="checkbox checkbox-sm checkbox-primary"
+                  type="checkbox"
+                  #choice
+                  [disabled]="light.status() === 'updating'"
+                  [checked]="light.selected()"
+                  (change)="s.select([light], choice.checked)"
+                />
+                <span
+                  >{{ light.device.name }}<small>{{ light.device.model }}</small></span
+                >
+                <span>{{ light.status() === 'updating' ? 'Updating…' : 'Off' }}</span>
+              </label>
+            }
+          </section>
+        }
+        @if (checks.length) {
+          <section class="lights" aria-label="Checking">
+            @for (light of checks; track light) {
+              <div class="row">
+                <span
+                  >{{ light.device.name }}<small>{{ light.device.model }}</small></span
+                >
+                <span><span class="loading loading-spinner loading-xs"></span> Checking…</span>
+              </div>
+            }
+          </section>
+        }
+        @if (s.unknown().length) {
+          <section>
+            <div class="mb-1 flex flex-wrap items-center justify-between">
+              <h3 class="font-semibold">Couldn't check ({{ s.unknown().length }})</h3>
+              @if (!run.length) {
+                <button
+                  type="button"
+                  class="btn btn-link btn-sm px-1"
+                  (click)="s.recheck(); status.focus()"
+                >
+                  Check again
+                </button>
+              }
+            </div>
+            <div class="lights">
+              @for (light of s.unknown(); track light) {
+                <div class="row">
+                  <span
+                    >{{ light.device.name }}<small>{{ light.device.model }}</small></span
+                  ><span>Unknown</span>
+                </div>
+              }
+            </div>
+          </section>
+        }
+        @for (section of s.sections(); track section.label) {
+          @if (section.lights.length) {
+            <details class="lights" [open]="!!section.open">
+              <summary>{{ section.label }} ({{ section.lights.length }})</summary>
+              @for (light of section.lights; track light) {
+                <div class="row">
+                  <span
+                    >{{ light.device.name }}<small>{{ light.device.model }}</small></span
+                  >
+                  <span>{{ section.status || light.description }}</span>
+                </div>
+              }
+            </details>
+          }
+        }
+      </div>
+
+      <footer class="flex shrink-0 flex-wrap-reverse justify-end gap-2">
+        @if (!s.supported) {
+          <button type="button" class="btn" (click)="close()">Close</button>
+          <button type="button" class="btn btn-primary" (click)="close(true)">Change server</button>
+        } @else if (s.working()) {
+          <button type="button" class="btn" [disabled]="s.stopping()" (click)="s.stop()">
+            {{ s.stopping() ? 'Stopping…' : 'Stop' }}
+          </button>
+        } @else if (run.length) {
+          @if (done < run.length || s.unknown().length) {
+            <button type="button" class="btn" (click)="s.recheck(); status.focus()">
+              Check again
+            </button>
+          }
+          <button type="button" class="btn btn-primary" (click)="close()">Done</button>
+        } @else if (off.length) {
+          <button type="button" class="btn" (click)="close()">Not now</button>
+          <button
+            type="button"
+            class="btn btn-primary"
+            [disabled]="!selected || s.updating()"
+            (click)="s.start(chosen)"
+          >
+            {{
+              selected
+                ? 'Turn on for ' + selected + (selected === 1 ? ' light' : ' lights')
+                : 'Select lights to turn on'
+            }}
+          </button>
+        } @else {
+          <button type="button" class="btn btn-primary" (click)="close()">
+            {{ checks.length ? 'Cancel' : 'Done' }}
+          </button>
+        }
+      </footer>
+    }
+  </div>
+</dialog>

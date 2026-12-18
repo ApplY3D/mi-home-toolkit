@@ -13,18 +13,15 @@ import type {
 import type { MiService } from '../mi.service'
 import { ReadQueue } from './read-queue'
 import { writeMessage } from './write-message'
-import { isGroup, present, resolveLayout, type Layout } from './device-view'
-
-// Start the clock before either request. Neither a rotated LAN ticket nor
-// a successful write extends the lifetime of the other controls.
-const lifetime = 5 * 60_000
-const renewBefore = 30_000
-type Stamp = { wall: number; monotonic: number; revision?: number }
+import { isGroup, present, resolveLayout, supportsLan, type Layout } from './device-view'
+import { GrantStamp, renewBefore } from './grant'
 
 export class DeviceControls {
   readings = signal<Readings | null | undefined>(undefined)
   lan = signal<LanControl | null>(null)
-  working = signal(false)
+  refreshingDevice = signal(false)
+  private operating = signal(false)
+  working = computed(() => this.refreshingDevice() || this.operating())
   changingLan = signal(false)
   busy = computed(() => this.working() || this.manual())
   message = signal('')
@@ -37,7 +34,7 @@ export class DeviceControls {
     return isGroup(this.device)
   }
   get hasLan() {
-    return !this.group && this.device.lanControl
+    return supportsLan(this.device)
   }
   onCard = computed(() => {
     const view = this.view()
@@ -56,7 +53,7 @@ export class DeviceControls {
   })
   private shown = false
   private edit?: () => void
-  private stamp?: Stamp
+  private stamp?: GrantStamp
   private timer?: ReturnType<typeof setTimeout>
   private cancel?: () => void
 
@@ -93,10 +90,7 @@ export class DeviceControls {
   }
 
   private remaining() {
-    if (!this.stamp || this.stamp.revision !== this.mi.auth.session()?.revision) return 0
-    const wall = Date.now() - this.stamp.wall
-    const elapsed = performance.now() - this.stamp.monotonic
-    return wall < 0 || elapsed < 0 ? 0 : lifetime - Math.max(wall, elapsed)
+    return this.stamp?.remaining() ?? 0
   }
 
   beginEdit(cancel: () => void) {
@@ -181,23 +175,23 @@ export class DeviceControls {
         (previous?.kind === 'Available' && previous.verifySpec))
     if (manual) this.message.set('')
     // Keep fresh controls interactive while a pre-expiry read waits for a slot.
-    if (!background) this.working.set(true)
+    if (!background) this.operating.set(true)
     const cancel = this.queue.enqueue(this.device.did, async () => {
       this.cancel = undefined
       if (!this.inView()) {
-        if (!background) this.working.set(false)
+        if (!background) this.operating.set(false)
         return
       }
       if (background && this.busy()) return
       if (this.edit && this.remaining() > 0) return this.schedule()
       this.cancelEdit()
-      this.working.set(true)
+      this.operating.set(true)
       this.stale.set(false)
       this.stamp = undefined
       try {
         await this.read(force, background)
       } finally {
-        this.working.set(false)
+        this.operating.set(false)
         this.schedule()
       }
     })
@@ -205,7 +199,7 @@ export class DeviceControls {
       this.cancel = () => {
         cancel()
         this.cancel = undefined
-        if (!background) this.working.set(false)
+        if (!background) this.operating.set(false)
       }
     }
   }
@@ -214,17 +208,12 @@ export class DeviceControls {
   // pair at most once. No operation is retried.
   private async read(force: boolean, background: boolean) {
     for (let attempt = 0; attempt < 2; attempt++) {
-      const stamp = {
-        wall: Date.now(),
-        monotonic: performance.now(),
-        revision: this.mi.auth.session()?.revision,
-      }
+      const stamp = new GrantStamp(this.mi)
       const result = await this.mi
         .getReadings(this.device, attempt === 0 && force)
         .catch(() => null)
       if (!this.inView()) return
-      if (result?.kind === 'Renewed' || this.mi.auth.session()?.revision !== stamp.revision)
-        continue
+      if (result?.kind === 'Renewed' || !stamp.current()) continue
       const offline =
         result?.kind === 'Offline' ||
         (result?.kind === 'Available' &&
@@ -240,7 +229,7 @@ export class DeviceControls {
           .readLanControl(this.device)
           .catch((): LanControl => ({ kind: 'Unavailable' }))
         if (!this.inView()) return
-        if (lan.kind === 'Renewed' || this.mi.auth.session()?.revision !== stamp.revision) continue
+        if (lan.kind === 'Renewed' || !stamp.current()) continue
       }
       this.stamp = stamp
       this.readings.set(offline ? { kind: 'Offline' } : result)
@@ -262,14 +251,14 @@ export class DeviceControls {
       this.cancel?.()
       this.cancelEdit()
       clearTimeout(this.timer)
-      this.working.set(true)
+      this.operating.set(true)
       this.changingLan.set(lan)
       this.message.set(label + ' · Sending…')
       const result = await operation().catch((): WriteResult => ({ kind: 'Unknown' }))
       if (!this.current()) return
       this.changingLan.set(false)
       this.message.set(label + ' · ' + writeMessage(result))
-      this.working.set(false)
+      this.operating.set(false)
       if (lan && 'check' in result && !result.pending) {
         const { check } = result
         if (
