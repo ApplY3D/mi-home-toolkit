@@ -58,9 +58,10 @@ export class DeviceComponent {
   focused: EventTarget | null = null
   private visible = false
   executeCommand = output<Device>()
-  device = input.required<Device>()
+  // The list can observe a newly inserted card before its device is bound.
+  device = input<Device | null>(null)
   manual = input(false)
-  currentDevice = linkedSignal<Device | null>(() => this.device())
+  currentDevice = linkedSignal(() => this.device())
   refreshFailed = linkedSignal({ source: this.device, computation: () => false })
   panel = linkedSignal({ source: this.currentDevice, computation: () => false })
   details = signal(false)
@@ -131,7 +132,8 @@ export class DeviceComponent {
     // detach the draft, so resume the original card when the DID is free
     // even if there is no longer a dialog to receive a result.
     afterRenderEffect(() => {
-      if (!this.manual()) queueMicrotask(() => this.resume())
+      if (this.manual()) this.controls()?.hidden()
+      else queueMicrotask(() => this.resume())
     })
     afterRenderEffect((cleanup) => {
       const card = this.controls()
@@ -163,7 +165,7 @@ export class DeviceComponent {
 
   resume() {
     if (this.destroy.destroyed) return
-    if (document.hidden) this.controls()?.hidden()
+    if (document.hidden || this.manual()) this.controls()?.hidden()
     else if (this.visible || this.panel()) this.controls()?.visible()
   }
 
@@ -224,7 +226,7 @@ export class DeviceComponent {
     const card = this.controls()
     if (!card || card.working() || (this.manual() && !afterCommand)) return
     card.cancelEdit()
-    card.working.set(true)
+    card.refreshingDevice.set(true)
     try {
       const updated = await this.mi.getDevice(card.device.did)
       if (this.destroy.destroyed || this.controls() !== card) return
@@ -233,7 +235,7 @@ export class DeviceComponent {
     } catch {
       if (!this.destroy.destroyed && this.controls() === card) this.refreshFailed.set(true)
     } finally {
-      card.working.set(false)
+      card.refreshingDevice.set(false)
       if (this.controls() === card) this.resume()
     }
   }

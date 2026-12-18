@@ -93,6 +93,10 @@ export function isGroup(device: Device) {
   return device.did.startsWith('group.') || String(device.pid) === '17'
 }
 
+export function supportsLan(device: Device) {
+  return device.lanControl === true && !isGroup(device)
+}
+
 function switchValue(field: Field) {
   const state = field.row.state
   return state?.kind === 'Value' && typeof state.value === 'boolean' ? state.value : undefined

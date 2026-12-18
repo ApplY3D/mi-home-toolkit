@@ -1,8 +1,15 @@
-import { ChangeDetectionStrategy, Component, inject, OnDestroy } from '@angular/core'
+import {
+  ChangeDetectionStrategy,
+  Component,
+  inject,
+  OnDestroy,
+  linkedSignal,
+} from '@angular/core'
 import { FormBuilder, ReactiveFormsModule, Validators } from '@angular/forms'
 import { RouterLink } from '@angular/router'
 import { AuthService } from '../auth.service'
 import { DialogDirective } from '../dialogs/dialog.directive'
+import { HelpTipComponent } from '../dialogs/help-tip.component'
 import { IconComponent } from '../icon/icon.component'
 
 @Component({
@@ -59,11 +66,14 @@ import { IconComponent } from '../icon/icon.component'
             computer.
           </p>
         </fieldset>
-        <div class="divider h-auto min-h-4 text-center text-sm whitespace-normal">
+        <div
+          class="divider my-1 h-auto min-h-4 text-center text-sm whitespace-normal before:basis-0 after:basis-0"
+        >
           Sign in to another account
         </div>
       }
-      @if (auth.qr(); as qr) {
+      @let qr = auth.qr();
+      @if (qr) {
         <section class="flex flex-col gap-3 text-center">
           <h2 class="font-semibold">Sign in with QR code</h2>
           <p class="text-sm">
@@ -72,7 +82,7 @@ import { IconComponent } from '../icon/icon.component'
           <div role="status" class="text-sm">
             @if (qr.kind === 'Scan') {
               <img
-                class="mx-auto mb-3"
+                class="mx-auto mb-2 size-[min(14rem,38dvh)]"
                 width="256"
                 height="256"
                 [src]="qr.image"
@@ -80,7 +90,7 @@ import { IconComponent } from '../icon/icon.component'
               />
               Scan with the Xiaomi Home app and confirm sign-in on your phone. Keep this
               code private.
-            } @else if (qr.kind !== 'Stopped') {
+            } @else if (qr.kind !== 'Stopped' && qr.kind !== 'Ready') {
               <span class="loading loading-spinner loading-xs"></span>
               {{
                 qr.kind === 'Loading'
@@ -89,12 +99,6 @@ import { IconComponent } from '../icon/icon.component'
               }}
             }
           </div>
-          @if (qr.kind === 'Scan' || qr.kind === 'Stopped') {
-            <button type="button" class="btn" (click)="loginQr()">Get a new code</button>
-          }
-          <button type="button" class="btn btn-ghost" (click)="auth.cancel()">
-            {{ auth.loading() ? 'Cancel and use password' : 'Use password' }}
-          </button>
         </section>
       } @else {
         <fieldset
@@ -106,7 +110,8 @@ import { IconComponent } from '../icon/icon.component'
             <input
               formControlName="email"
               type="text"
-              placeholder="Email/Phone/Xiaomi Account"
+              placeholder="Email, phone or ID"
+              aria-label="Email, phone or Xiaomi Account ID"
               autocomplete="username"
               autocorrect="off"
               autocapitalize="none"
@@ -128,18 +133,62 @@ import { IconComponent } from '../icon/icon.component'
             }
             <option disabled>If not listed, try matching from above</option>
           </select>
+        </fieldset>
+      }
 
-          @if (auth.supportsSavedAccounts) {
-            <label class="label my-1 whitespace-normal">
-              <input
-                class="checkbox checkbox-sm"
-                type="checkbox"
-                formControlName="remember"
-              />
-              Remember me on this computer
-            </label>
-          }
+      @if (auth.supportsSavedAccounts) {
+        <fieldset [disabled]="auth.loading() || !!auth.forgetting()">
+          <label class="flex min-h-8 cursor-pointer items-center gap-2 text-sm">
+            <input
+              class="checkbox checkbox-sm shrink-0"
+              type="checkbox"
+              formControlName="remember"
+            />
+            Remember me on this computer
+          </label>
+        </fieldset>
+      }
+      <div class="relative flex items-center gap-1">
+        <label class="flex min-h-8 grow cursor-pointer items-center gap-2 text-sm">
+          <input
+            #setup
+            class="checkbox checkbox-sm shrink-0"
+            type="checkbox"
+            aria-describedby="setup-tip"
+            [checked]="setupLan()"
+            [disabled]="
+              (auth.loading() && (!qr || qr.kind === 'Verifying')) ||
+              !!auth.forgetting()
+            "
+            (change)="setupLan.set(setup.checked)"
+          />
+          Set up LAN control after sign-in
+        </label>
+        <app-help-tip label="About LAN control setup" tipId="setup-tip">
+          After sign-in, pick the lights to turn it on for. Nothing changes until you
+          confirm.
+        </app-help-tip>
+      </div>
 
+      @if (qr) {
+        @if (qr.kind === 'Ready') {
+          <button type="button" class="btn" (click)="loginQr()">Show QR code</button>
+        }
+        @if (qr.kind === 'Scan' || qr.kind === 'Stopped') {
+          <button type="button" class="btn" (click)="loginQr()">Get a new code</button>
+        }
+        <button
+          type="button"
+          class="btn btn-ghost h-auto min-h-10 whitespace-normal"
+          (click)="auth.cancel()"
+        >
+          {{ auth.loading() ? 'Cancel and use password' : 'Use password' }}
+        </button>
+      } @else {
+        <fieldset
+          class="flex min-w-0 flex-col gap-2"
+          [disabled]="auth.loading() || !!auth.forgetting()"
+        >
           <button
             [disabled]="form.invalid || auth.loading()"
             type="submit"
@@ -152,7 +201,7 @@ import { IconComponent } from '../icon/icon.component'
             }
             Login
           </button>
-          <button type="button" class="btn btn-ghost" (click)="loginQr()">
+          <button type="button" class="btn btn-ghost" (click)="chooseQr()">
             Sign in with QR code
           </button>
         </fieldset>
@@ -241,7 +290,9 @@ import { IconComponent } from '../icon/icon.component'
                   {{ challenge.channel === 'Sms' ? 'SMS' : 'email' }}.
                 </p>
                 @if (challenge.retry) {
-                  <p role="alert" class="text-error">Incorrect code. Please try again.</p>
+                  <p role="alert" class="text-error">
+                    Incorrect code. Please try again.
+                  </p>
                 }
               }
               <input
@@ -270,7 +321,13 @@ import { IconComponent } from '../icon/icon.component'
   `,
   host: { class: 'flex min-h-full flex-col items-center justify-center p-3' },
   changeDetection: ChangeDetectionStrategy.Eager,
-  imports: [IconComponent, ReactiveFormsModule, DialogDirective, RouterLink],
+  imports: [
+    HelpTipComponent,
+    IconComponent,
+    ReactiveFormsModule,
+    DialogDirective,
+    RouterLink,
+  ],
 })
 export class LoginPageComponent implements OnDestroy {
   auth = inject(AuthService)
@@ -281,19 +338,48 @@ export class LoginPageComponent implements OnDestroy {
     remember: false,
   })
 
+  setupLan = linkedSignal({
+    source: () => this.auth.session()?.id,
+    computation: () => false,
+  })
+
+  chooseQr() {
+    if (
+      this.auth.loading() ||
+      this.auth.forgetting() ||
+      this.form.controls.country.invalid
+    )
+      return
+    if (!this.auth.supportsSavedAccounts) return void this.loginQr()
+    this.form.controls.password.reset()
+    // Desktop commits Remember me when requesting the code. Choose it first,
+    // then lock it for that ticket, even if phone approval races cancellation.
+    this.auth.qr.set({ kind: 'Ready' })
+  }
+
   loginQr() {
     const { country, remember, password } = this.form.controls
     if (country.invalid || this.auth.forgetting()) return
     if (this.auth.loading() && this.auth.qr()?.kind !== 'Scan') return
     password.reset()
-    return this.auth.loginQr(country.value, remember.value)
+    return this.auth.loginQr(
+      country.value,
+      this.auth.supportsSavedAccounts && remember.value,
+      this.setupLan
+    )
   }
 
   login() {
-    if (this.form.invalid || this.auth.loading() || this.auth.forgetting()) return
+    if (
+      this.auth.qr() ||
+      this.form.invalid ||
+      this.auth.loading() ||
+      this.auth.forgetting()
+    )
+      return
     const credentials = this.form.getRawValue()
     this.form.controls.password.reset()
-    return this.auth.login(credentials)
+    return this.auth.login(credentials, this.setupLan)
   }
 
   ngOnDestroy() {

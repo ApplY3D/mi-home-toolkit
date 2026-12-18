@@ -2,8 +2,11 @@ import {
   ChangeDetectionStrategy,
   Component,
   computed,
+  ElementRef,
   inject,
   signal,
+  untracked,
+  viewChild,
   viewChildren,
 } from '@angular/core'
 import { RouterLink } from '@angular/router'
@@ -16,6 +19,8 @@ import { SetCountryDialogComponent } from '../dialogs/set-country-dialog/set-cou
 import { injectQuery } from '@tanstack/angular-query-experimental'
 import { ExecuteCommandDialogComponent } from '../dialogs/execute-command-dialog/execute-command-dialog.component'
 import { Device } from '../types'
+import { LanSetupDialogComponent } from '../dialogs/lan-setup/lan-setup-dialog.component'
+import { supportsLan } from '../card/device-view'
 
 @Component({
   selector: 'app-device-list',
@@ -71,21 +76,46 @@ import { Device } from '../types'
             </span>
           }
         </div>
-        <button
-          type="button"
-          class="btn btn-sm h-9 bg-base-100 aria-disabled:text-base-content/60"
-          aria-label="Refresh devices"
-          [attr.aria-disabled]="devicesQuery.isFetching()"
-          [attr.aria-busy]="devicesQuery.isFetching()"
-          (click)="!devicesQuery.isFetching() && devicesQuery.refetch()"
-        >
-          @if (devicesQuery.isFetching()) {
-            <span class="loading loading-spinner size-5"></span>
-          } @else {
-            <app-icon class="size-5" icon="refresh" />
+        <div class="flex flex-wrap gap-2">
+          @if (hasLan()) {
+            <button
+              #lanButton
+              type="button"
+              class="btn btn-sm h-9 bg-base-100"
+              aria-haspopup="dialog"
+              [disabled]="lanBlocked() || !!commands.pendingDevices().length"
+              (click)="!lanBlocked() && lanRequested.set(true)"
+            >
+              <svg
+                aria-hidden="true"
+                class="size-4"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+              >
+                <path d="M3 10.5 12 4l9 6.5M8 15.5a5.5 5.5 0 0 1 8 0M10.4 18.3a2 2 0 0 1 3.2 0" />
+              </svg>
+              LAN control
+            </button>
           }
-          Refresh
-        </button>
+          <button
+            type="button"
+            class="btn btn-sm h-9 bg-base-100 aria-disabled:text-base-content/60"
+            aria-label="Refresh devices"
+            [attr.aria-disabled]="devicesQuery.isFetching()"
+            [attr.aria-busy]="devicesQuery.isFetching()"
+            (click)="!devicesQuery.isFetching() && devicesQuery.refetch()"
+          >
+            @if (devicesQuery.isFetching()) {
+              <span class="loading loading-spinner size-5"></span>
+            } @else {
+              <app-icon class="size-5" icon="refresh" />
+            }
+            Refresh
+          </button>
+        </div>
       </div>
       @if (authService.notice(); as notice) {
         <div role="alert" class="alert alert-warning wrap-anywhere">
@@ -104,9 +134,9 @@ import { Device } from '../types'
         @for (device of devicesQuery.data(); track device.did) {
           <app-device
             class="min-w-0"
-            [inert]="devicesQuery.isFetching()"
+            [inert]="devicesQuery.isFetching() || lanOpen()"
             [device]="device"
-            [manual]="commands.pendingDevices().includes(device.did)"
+            [manual]="lanOpen() || commands.pendingDevices().includes(device.did)"
             (executeCommand)="executeCommandForDevice.set($event)"
           />
         } @empty {
@@ -121,6 +151,9 @@ import { Device } from '../types'
       </div>
     </main>
 
+    @if (lanOpen()) {
+      <app-lan-setup [inventory]="lanDevices" (closed)="closeLan($event)" />
+    }
     <app-set-country-dialog [(visible)]="changeCountryDialogVisible" />
 
     <app-execute-command-dialog
@@ -142,6 +175,7 @@ import { Device } from '../types'
     IconComponent,
     ChevronComponent,
     SetCountryDialogComponent,
+    LanSetupDialogComponent,
     ExecuteCommandDialogComponent,
   ],
 })
@@ -154,6 +188,40 @@ class DeviceListComponent {
 
   deviceComponents = viewChildren(DeviceComponent)
 
+  lanRequested = signal(this.authService.takeLanSetup(this.miService.sessionId))
+  private lanButton = viewChild<ElementRef<HTMLButtonElement>>('lanButton')
+  hasLan = computed(() =>
+    this.deviceComponents().some((card) => {
+      const device = card.currentDevice()
+      return device && supportsLan(device)
+    })
+  )
+  lanDevices = computed(() => {
+    if (!this.lanRequested()) return []
+    return this.deviceComponents().flatMap((card) => {
+      const device = card.currentDevice()
+      if (!device) return []
+      // Respect known offline status on entry. A later session renewal
+      // discards card readings, but doesn't replace the inventory.
+      const offline = untracked(() => card.controls()?.readings()?.kind === 'Offline')
+      return offline ? { ...device, isOnline: false } : device
+    })
+  })
+
+  closeLan(changeServer: boolean) {
+    if (!this.lanRequested()) return
+    // A LAN read replaces that light's grant. Resume visible cards with
+    // fresh views and leave offscreen cards to their normal visibility hook.
+    for (const card of this.deviceComponents()) {
+      const controls = card.controls()
+      if (controls && supportsLan(controls.device) && controls.device.isOnline)
+        controls.invalidate()
+    }
+    this.lanRequested.set(false)
+    if (changeServer) this.changeCountryDialogVisible.set(true)
+    else this.lanButton()?.nativeElement.focus()
+  }
+
   onlineCount = computed(
     () => this.deviceComponents().filter((card) => card.currentDevice()?.isOnline).length
   )
@@ -161,11 +229,37 @@ class DeviceListComponent {
   devicesQuery = injectQuery(() => ({
     queryKey: ['devices', this.miService.sessionId],
     retry: false,
+    refetchOnWindowFocus: !this.lanRequested(),
+    refetchOnReconnect: !this.lanRequested(),
     networkMode: 'always',
     queryFn: () => this.miService.getDevices(),
     staleTime: 1000 * 60 * 10,
     structuralSharing: false,
   }))
+
+  // Only inventory refreshes replace the devices held by setup. Status
+  // reads share its queue and can finish without changing the selection.
+  private refreshingDevice = computed(() =>
+    this.deviceComponents().some((card) => card.controls()?.refreshingDevice())
+  )
+
+  lanBlocked = computed(
+    () =>
+      !this.devicesQuery.isSuccess() ||
+      this.devicesQuery.isFetching() ||
+      this.changeCountryDialogVisible() ||
+      !!this.executeCommandForDevice() ||
+      this.refreshingDevice() ||
+      this.deviceComponents().some((card) => card.panel())
+  )
+
+  lanOpen = computed(
+    () =>
+      this.lanRequested() &&
+      this.devicesQuery.isSuccess() &&
+      !this.changeCountryDialogVisible() &&
+      !this.refreshingDevice()
+  )
 
   country = computed(() => {
     const country = this.authService.session()?.country

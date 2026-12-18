@@ -1249,6 +1249,309 @@ describe('desktop sign-in and devices', () => {
     )!
   }
 
+  const light = { ...lamp, model: 'yeelink.light.color4', lanControl: true }
+
+  it('opens once after the selected login and inventory, and hands LAN grants back to the cards on close', async () => {
+    const list = pending<unknown[]>()
+    const read = vi.mocked(MiService.prototype.getReadings)
+    vi.stubGlobal('IntersectionObserver', undefined)
+    try {
+      ipc.mockImplementation((cmd) => {
+        if (cmd === 'login') return first
+        if (cmd === 'get_devices') return list.promise
+        if (cmd === 'read_lan_control')
+          return { kind: 'Available', enabled: true, ticket: 'private' }
+        throw new Error('Unexpected command')
+      })
+      const login = TestBed.createComponent(LoginPageComponent)
+      await login.whenStable()
+      login.componentInstance.form.setValue(credentials)
+      login.nativeElement.querySelector('[aria-describedby=setup-tip]').click()
+      await login.componentInstance.login()
+      login.destroy()
+      const fixture = TestBed.createComponent(DevicesPageComponent)
+      const page: HTMLElement = fixture.nativeElement
+      await fixture.whenStable()
+      expect(page.querySelector('app-lan-setup')).toBeNull()
+      list.resolve([light])
+      const dialog = () => page.querySelector<HTMLDialogElement>('app-lan-setup dialog[open]')
+      await expect.poll(() => dialog()?.textContent).toContain('All set')
+      expect(dialog()!.textContent).not.toMatch(/private|dummy-device-token/)
+      expect(read).not.toHaveBeenCalled()
+      expect(dialog()!.querySelector('details')!.open).toBe(false)
+      dialog()!.querySelector('details')!.open = true
+      button(dialog()!, 'Done').click()
+      await expect.poll(() => !!page.querySelector('article [role=switch]')).toBe(true)
+      const open = button(page, 'LAN control')
+      expect(document.activeElement === open).toBe(true)
+      open.click()
+      await expect.poll(() => dialog()?.textContent).toContain('All set')
+      expect(dialog()!.querySelector('details')!.open).toBe(false)
+      expect(ipc.mock.calls.map(([cmd]) => cmd)).toEqual([
+        'login',
+        'get_devices',
+        'read_lan_control',
+        'read_lan_control',
+        'read_lan_control',
+      ])
+      // A sibling request can renew the session while setup owns the LAN grants.
+      const original = dialog()
+      auth.session.update((session) => ({ ...session!, revision: 1 }))
+      await expect
+        .poll(() => ipc.mock.calls.filter(([cmd]) => cmd === 'read_lan_control').length)
+        .toBe(4)
+      await expect.poll(() => dialog()?.textContent).toContain('All set')
+      expect(dialog() === original).toBe(true)
+      expect(read).toHaveBeenCalledTimes(1)
+      dialog()!.dispatchEvent(new Event('cancel', { cancelable: true }))
+      await fixture.whenStable()
+      fixture.destroy()
+      const next = TestBed.createComponent(DevicesPageComponent)
+      await next.whenStable()
+      expect(next.nativeElement.querySelector('app-lan-setup')).toBeNull()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('waits for every card inventory refresh and opens setup only on a new request', async () => {
+    const update = pending<unknown[]>()
+    const failure = pending<unknown[]>()
+    const { page, fixture } = await renderLampList()
+    const open = button(page, 'LAN control')
+    const refresh = page.querySelectorAll<HTMLButtonElement>(
+      'article [aria-label="Refresh device"]'
+    )
+    ipc.mockReturnValueOnce(update.promise).mockReturnValueOnce(failure.promise)
+    refresh[0].click()
+    refresh[1].click()
+    // The button may still look enabled until Angular renders the pending state.
+    open.click()
+    await fixture.whenStable()
+    expect(open.disabled).toBe(true)
+    expect(page.querySelector('app-lan-setup')).toBeNull()
+    failure.reject({ kind: 'RequestFailed' })
+    await expect.poll(() => page.textContent).toContain('Device request failed')
+    expect(open.disabled).toBe(true)
+    update.resolve([{ ...light, name: 'Renamed' }])
+    await expect.poll(() => open.disabled).toBe(false)
+    expect(page.querySelector('app-lan-setup')).toBeNull()
+    open.click()
+    await expect.poll(() => !!button(page, 'Turn on for 2 lights')).toBe(true)
+    expect(page.querySelector('app-lan-setup')!.textContent).toContain('Renamed')
+    expect(ipc.mock.calls.filter(([cmd]) => cmd === 'get_device')).toHaveLength(2)
+    expect(ipc.mock.calls.some(([cmd]) => cmd === 'set_light')).toBe(false)
+  })
+
+  async function renderLampList() {
+    ipc.mockImplementation((cmd) => {
+      if (cmd === 'login') return first
+      if (cmd === 'get_devices') return [light, { ...light, did: '2', name: 'Hall' }]
+      if (cmd === 'read_lan_control') return { kind: 'Available', enabled: false, ticket: 'test' }
+      throw new Error('Unexpected command')
+    })
+    await auth.login(credentials)
+    const fixture = TestBed.createComponent(DevicesPageComponent)
+    const page: HTMLElement = fixture.nativeElement
+    await expect.poll(() => !!button(page, 'LAN control')).toBe(true)
+    return { page, fixture }
+  }
+
+  it('keeps setup blocked after closing a command until its refresh finishes', async () => {
+    const update = pending<unknown[]>()
+    const { page, fixture } = await renderLampList()
+    await openCommand(page)
+    const dialog = page.querySelector<HTMLDialogElement>('app-execute-command-dialog dialog')!
+    const method = dialog.querySelector('input')!
+    ipc.mockReturnValueOnce([]).mockReturnValueOnce(update.promise)
+    method.value = 'get_status'
+    method.dispatchEvent(new Event('input'))
+    method.form!.requestSubmit()
+    await expect.poll(() => ipc.mock.calls.at(-1)?.[0]).toBe('get_device')
+    button(dialog, 'Close').click()
+    await fixture.whenStable()
+    const open = button(page, 'LAN control')
+    expect(open.disabled).toBe(true)
+    open.click()
+    expect(page.querySelector('app-lan-setup')).toBeNull()
+    update.resolve([])
+    await expect.poll(() => open.disabled).toBe(false)
+    open.click()
+    await expect.poll(() => !!button(page, 'Turn on for 1 light')).toBe(true)
+    expect(page.querySelector('app-lan-setup')!.textContent).not.toContain(light.name)
+    expect(ipc.mock.calls.filter(([cmd]) => cmd === 'call_device')).toHaveLength(1)
+  })
+
+  it('ignores a superseded refresh during a batch but still stops for a real replacement', async () => {
+    const late = pending<unknown[]>()
+    const sent = pending<unknown>()
+    const { page, fixture } = await renderLampList()
+    ipc.mockReturnValueOnce(late.promise)
+    page.querySelector<HTMLButtonElement>('article [aria-label="Refresh device"]')!.click()
+    await fixture.whenStable()
+    queries.setQueryData(
+      ['devices', first.id],
+      [
+        { ...light, name: 'Current' },
+        { ...light, did: '2' },
+        { ...light, did: '3' },
+      ]
+    )
+    await expect.poll(() => page.textContent).toContain('Current')
+    button(page, 'LAN control').click()
+    await expect.poll(() => !!button(page, 'Turn on for 3 lights')).toBe(true)
+    const setup = page.querySelector<HTMLDialogElement>('app-lan-setup dialog')!
+    ipc.mockReturnValueOnce(sent.promise).mockReturnValueOnce(sent.promise)
+    button(setup, 'Turn on for 3 lights').click()
+    await expect.poll(() => !!button(setup, 'Stop')).toBe(true)
+    late.resolve([{ ...light, name: 'Superseded' }])
+    await fixture.whenStable()
+    expect(setup.open).toBe(true)
+    expect(page.textContent).not.toContain('Superseded')
+    queries.setQueryData(['devices', first.id], [light])
+    await expect.poll(() => page.querySelector('app-lan-setup')).toBeNull()
+    sent.resolve({ kind: 'Unknown' })
+    await fixture.whenStable()
+    expect(ipc.mock.calls.filter(([cmd]) => cmd === 'set_light')).toHaveLength(2)
+  })
+
+  it('keeps setup out of an open device panel and dismisses it if inventory is replaced', async () => {
+    ipc.mockImplementation((cmd) => {
+      if (cmd === 'login') return first
+      if (cmd === 'get_devices') return [light]
+      if (cmd === 'read_lan_control') return { kind: 'Available', enabled: false, ticket: 'test' }
+      throw new Error('Unexpected command')
+    })
+    await auth.login(credentials)
+    const fixture = TestBed.createComponent(DevicesPageComponent)
+    const page: HTMLElement = fixture.nativeElement
+    const open = () => button(page, 'LAN control')
+    await expect.poll(() => !!open()).toBe(true)
+    page.querySelector<HTMLButtonElement>('article [aria-haspopup]')!.click()
+    await fixture.whenStable()
+    expect(open().disabled).toBe(true)
+    open().click()
+    expect(page.querySelector('app-lan-setup')).toBeNull()
+    page.querySelector<HTMLDialogElement>('app-device dialog[open]')!.close()
+    await expect.poll(() => open().disabled).toBe(false)
+    open().click()
+    await expect.poll(() => !!button(page, 'Turn on for 1 light')).toBe(true)
+    queries.setQueryData(['devices', first.id], [light, { ...light, did: 'new' }])
+    await expect.poll(() => page.querySelectorAll('article').length).toBe(2)
+    await fixture.whenStable()
+    expect(!!page.querySelector('app-lan-setup')).toBe(false)
+    expect(ipc.mock.calls.some(([cmd]) => cmd === 'set_light')).toBe(false)
+    open().click()
+    await expect.poll(() => !!button(page, 'Turn on for 2 lights')).toBe(true)
+  })
+
+  it('blocks Escape and duplicate confirmation, but a native close drops every unsent light', async () => {
+    const pendingWrite = pending<unknown>()
+    ipc.mockImplementation((cmd) => {
+      if (cmd === 'login') return first
+      if (cmd === 'get_devices') return ['1', '2', '3'].map((did) => ({ ...light, did }))
+      if (cmd === 'read_lan_control') return { kind: 'Available', enabled: false, ticket: 'test' }
+      if (cmd === 'set_light') return pendingWrite.promise
+      throw new Error('Unexpected command')
+    })
+    await auth.login(credentials)
+    const fixture = TestBed.createComponent(DevicesPageComponent)
+    const page: HTMLElement = fixture.nativeElement
+    await expect.poll(() => !!button(page, 'LAN control')).toBe(true)
+    expect(page.querySelector('app-lan-setup')).toBeNull()
+    button(page, 'LAN control').click()
+    await expect.poll(() => !!button(page, 'Turn on for 3 lights')).toBe(true)
+    const dialog = page.querySelector<HTMLDialogElement>('app-lan-setup dialog')!
+    const enable = button(dialog, 'Turn on for 3 lights')
+    enable.click()
+    enable.click()
+    dialog.dispatchEvent(new Event('cancel', { cancelable: true }))
+    expect(dialog.open).toBe(true)
+    dialog.close()
+    pendingWrite.resolve({ kind: 'Unknown' })
+    await fixture.whenStable()
+    await expect.poll(() => page.querySelector('app-lan-setup') === null).toBe(true)
+    expect(ipc.mock.calls.filter(([cmd]) => cmd === 'set_light')).toHaveLength(2)
+    expect(page.textContent).not.toContain('Not confirmed')
+  })
+
+  it('offers the existing server picker without carrying setup across a region change', async () => {
+    ipc
+      .mockReturnValueOnce(first)
+      .mockReturnValueOnce([])
+      .mockReturnValueOnce(second)
+      .mockReturnValueOnce([light])
+    await auth.login(credentials, () => true)
+    const page: HTMLElement = TestBed.createComponent(DevicesPageComponent).nativeElement
+    await expect.poll(() => page.textContent).toContain('No supported lights on China')
+    button(page.querySelector('app-lan-setup')!, 'Change server').click()
+    await expect.poll(() => !!page.querySelector('app-set-country-dialog dialog[open]')).toBe(true)
+    const select = page.querySelector<HTMLSelectElement>('dialog[open] select')!
+    select.value = 'us'
+    select.form!.requestSubmit()
+    await expect.poll(() => page.textContent).toContain(light.name)
+    expect(page.querySelector('app-lan-setup')).toBeNull()
+    expect(ipc.mock.calls.filter(([cmd]) => cmd === 'set_light')).toHaveLength(0)
+  })
+
+  it('drops an unsubmitted setup choice on sign-out while already on the login page', async () => {
+    auth.session.set({ ...first, account: null, warning: false })
+    const fixture = TestBed.createComponent(LoginPageComponent)
+    await fixture.whenStable()
+    const checkbox = fixture.nativeElement.querySelector('[aria-describedby=setup-tip]')
+    checkbox.click()
+    await fixture.whenStable()
+    expect(fixture.componentInstance.setupLan()).toBe(true)
+    button(fixture.nativeElement, 'Sign out').click()
+    await fixture.whenStable()
+    expect(fixture.componentInstance.setupLan()).toBe(false)
+    expect(checkbox.checked).toBe(false)
+  })
+
+  async function showCode(page: HTMLElement, fixture: { whenStable(): Promise<unknown> }) {
+    button(page, 'Sign in with QR code').click()
+    await fixture.whenStable()
+    button(page, 'Show QR code').click()
+  }
+
+  for (const remember of [false, true]) {
+    it('binds the final desktop preferences to a QR ticket, remember ' + remember, async () => {
+      const result = pending<Session>()
+      ipc.mockImplementation((cmd) => (cmd === 'saved_accounts' ? [saved] : result.promise))
+      const fixture = TestBed.createComponent(LoginPageComponent)
+      const page: HTMLElement = fixture.nativeElement
+      await fixture.whenStable()
+      const [save, setup] = page.querySelectorAll<HTMLInputElement>('[type=checkbox]')
+      expect(setup.checked).toBe(false)
+      if (!remember) save.click()
+      setup.click()
+      button(page, 'Sign in with QR code').click()
+      await fixture.whenStable()
+      expect(ipc).not.toHaveBeenCalled()
+      expect(save.checked).toBe(!remember)
+      expect(setup.checked).toBe(true)
+      save.click()
+      button(page, 'Use password').click()
+      await fixture.whenStable()
+      expect(save.checked).toBe(remember)
+      expect(setup.checked).toBe(true)
+      await showCode(page, fixture)
+      await fixture.whenStable()
+      expect(ipc).toHaveBeenCalledExactlyOnceWith('login_qr', {
+        attempt: { frontend: 7, sequence: 1 },
+        country: 'cn',
+        remember,
+        prompts: expect.anything(),
+      })
+      expect(save.closest('fieldset')!.disabled).toBe(true)
+      if (!remember) setup.click()
+      result.resolve(remember ? verified : first)
+      await expect.poll(() => navigate.mock.calls.length).toBe(1)
+      expect(auth.takeLanSetup(auth.session()!.id)).toBe(remember)
+      expect(auth.takeLanSetup(auth.session()!.id)).toBe(false)
+    })
+  }
+
   it('starts QR only on selection, clears the password and forwards just the region and opt-in', async () => {
     const result = pending<Session>()
     ipc.mockImplementation(() => result.promise)
@@ -1257,7 +1560,7 @@ describe('desktop sign-in and devices', () => {
     await fixture.whenStable()
     expect(ipc).not.toHaveBeenCalled()
     fixture.componentInstance.form.setValue({ ...credentials, country: 'us', remember: true })
-    button(page, 'Sign in with QR code').click()
+    await showCode(page, fixture)
     await fixture.whenStable()
     const { prompts } = ipc.mock.calls[0][1] as { prompts: Channel<QrProgress> }
     expect(ipc).toHaveBeenCalledWith('login_qr', {
@@ -1267,7 +1570,8 @@ describe('desktop sign-in and devices', () => {
       prompts,
     })
     expect(fixture.componentInstance.form.controls.password.value).toBe('')
-    expect(page.querySelector('input')).toBeNull()
+    expect(page.querySelector('[type=password]')).toBeNull()
+    expect(page.querySelectorAll('[type=checkbox]')).toHaveLength(2)
     expect(page.textContent).toContain('Getting a code')
     const image = 'data:image/svg+xml;base64,PHN2Zy8+'
     prompts.onmessage({ kind: 'Scan', image })
@@ -1294,7 +1598,8 @@ describe('desktop sign-in and devices', () => {
     const fixture = TestBed.createComponent(LoginPageComponent)
     const page: HTMLElement = fixture.nativeElement
     await fixture.whenStable()
-    button(page, 'Sign in with QR code').click()
+    fixture.componentInstance.setupLan.set(true)
+    await showCode(page, fixture)
     const { prompts } = ipc.mock.calls[0][1] as { prompts: Channel<QrProgress> }
     prompts.onmessage({ kind: 'Scan', image: 'data:image/svg+xml;base64,AA==' })
     await fixture.whenStable()
@@ -1315,6 +1620,7 @@ describe('desktop sign-in and devices', () => {
     await fixture.whenStable()
     expect(page.querySelector('[type=password]')).toBeTruthy()
     expect(page.querySelector('img')).toBeNull()
+    expect(auth.takeLanSetup(second.id)).toBe(false)
     expect(auth.qr()).toBeNull()
     expect(auth.session()).toBeNull()
     expect(navigate).not.toHaveBeenCalled()
@@ -1332,7 +1638,7 @@ describe('desktop sign-in and devices', () => {
       const fixture = TestBed.createComponent(LoginPageComponent)
       const page: HTMLElement = fixture.nativeElement
       await fixture.whenStable()
-      button(page, 'Sign in with QR code').click()
+      await showCode(page, fixture)
       const { prompts } = ipc.mock.calls[0][1] as { prompts: Channel<QrProgress> }
       prompts.onmessage({ kind: 'Scan', image: 'data:image/svg+xml;base64,AA==' })
       result.reject({ kind, message: 'SENTINEL' })
