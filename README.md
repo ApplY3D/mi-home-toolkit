@@ -24,7 +24,9 @@ Leave **Remember me** unchecked to use the session only until the app closes.
 On a trusted computer, check it to keep the session in macOS Keychain, Windows
 Credential Manager, or a persistent Linux Secret Service. This protected session
 may include an account renewal token. The app keeps a local list of masked
-account IDs and regions. It never saves your password.
+account IDs and regions, plus the card shortcuts you choose for each saved
+account. It never saves your password. Without a saved account, and in the
+browser build, card shortcuts last only until you sign out.
 
 At startup, the app checks the last selected saved session by requesting its
 device list. If Xiaomi reports an expired session, the app tries to renew it

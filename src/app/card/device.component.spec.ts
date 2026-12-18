@@ -9,6 +9,7 @@ import { specUrl } from '../platform/spec-url'
 import { accessKey, DeviceDetailsComponent } from './device-details.component'
 import { platform } from '../platform/platform'
 import { ReadQueue } from './read-queue'
+import { Layouts } from './layouts'
 
 // Small synthetic examples of the granted and read-only rows for these models.
 // Tests never load device images, published specifications or account data.
@@ -80,7 +81,8 @@ function pending() {
 
 describe('device cards', () => {
   const visible = new Map<Element, (on: boolean) => void>()
-  const session = signal({ id: 1, revision: 0 })
+  type Session = { id: number; revision: number; country?: string; profile?: string | null }
+  const session = signal<Session>({ id: 1, revision: 0 })
   const mi = {
     sessionId: 1,
     auth: { session },
@@ -111,6 +113,7 @@ describe('device cards', () => {
     vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response('<svg></svg>'))
     TestBed.configureTestingModule({ providers: [ReadQueue, { provide: MiService, useValue: mi }] })
     session.set({ id: 1, revision: 0 })
+    localStorage.clear()
     mi.getReadings.mockImplementation(async () => structuredClone(snapshot))
     mi.readLanControl.mockResolvedValue(lan)
     mi.setProperty.mockResolvedValue(matched(true))
@@ -1829,6 +1832,383 @@ describe('device cards', () => {
     expect(first()).toBe('range')
     await replace({ ...bulb, did: 'another' })
     expect(first()).toBe('color')
+  })
+
+  it('keeps a saved account layout per server and spec, through renewals and failed readings', async () => {
+    const lamp = { ...bulb, did: 'did-sample-42', spec_type: 'urn:sample:1' }
+    const layouts = TestBed.inject(Layouts)
+    layouts.keep(['profile-a'])
+    session.set({ id: 1, revision: 0, country: 'de', profile: 'profile-a' })
+    const writes = vi.spyOn(Storage.prototype, 'setItem')
+    const { host, open, button, settle, replace, find, fixture } = await render(lamp)
+    const first = () =>
+      host.querySelector('article app-device-readings input')?.getAttribute('type')
+    const edit = async () => {
+      const panel = await open()
+      button('Edit card').click()
+      await settle()
+      return panel
+    }
+    expect((await edit()).textContent).toContain('Saved for this account on this computer')
+    find('[data-key="2-2"]').click()
+    await settle()
+    button('Full width').click()
+    await settle()
+    find('[data-key="2-2"]').dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft' }))
+    await settle()
+    button('Cancel').click()
+    await settle()
+    expect(writes).not.toHaveBeenCalled()
+    button('Edit card').click()
+    await settle()
+    find('[data-key="2-2"]').click()
+    await settle()
+    find('[data-key="2-2"]').dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft' }))
+    await settle()
+    button('Done').click()
+    await settle()
+    expect(first()).toBe('range')
+    expect(writes).toHaveBeenCalledTimes(1)
+    const raw = localStorage.getItem('card-layouts-v1:profile-a')!
+    expect(localStorage.length).toBe(1)
+    expect(raw).not.toMatch(/did-sample-42|yeelink|urn:sample|Desk lamp|dummy-secret|"de"/)
+
+    // A renewal, a failed read and a new sign-in to the same account keep it.
+    session.set({ id: 1, revision: 1, country: 'de', profile: 'profile-a' })
+    mi.getReadings.mockResolvedValueOnce({ kind: 'SpecUnavailable' })
+    fixture.componentInstance.controls()!.refresh('manual')
+    await settle()
+    expect(fixture.componentInstance.order()).toEqual([{ key: '2-2' }, { key: 'Rgb' }])
+    layouts.begin('profile-a')
+    await replace({ ...lamp })
+    fixture.componentInstance.controls()!.refresh('manual')
+    await settle()
+    expect(first()).toBe('range')
+
+    // Other servers, specs and accounts start from defaults.
+    const order = () => fixture.componentInstance.order()
+    const saved = order()
+    const sign = async (revision: number, country: string, profile: string | null) => {
+      session.set({ id: 1, revision, country, profile })
+      fixture.componentInstance.controls()!.refresh('manual')
+      await settle()
+    }
+    await sign(2, 'us', 'profile-a')
+    expect(order()).toBeNull()
+    await sign(3, 'de', 'profile-a')
+    expect(order()).toEqual(saved)
+    const changed = { ...lamp, spec_type: 'urn:sample:2' }
+    await replace(changed)
+    expect(order()).toBeNull()
+    await replace({ ...lamp })
+    expect(order()).toEqual(saved)
+    // Another sign-in starts without this account's choices.
+    for (const profile of ['profile-b', null]) {
+      layouts.begin(profile)
+      await sign(4, 'de', profile)
+      expect(order()).toBeNull()
+    }
+
+    // Reset clears the override. Unsaved and unknown accounts never write.
+    layouts.begin('profile-a')
+    await sign(5, 'de', 'profile-a')
+    expect(first()).toBe('range')
+    await edit()
+    button('Reset to default').click()
+    await settle()
+    button('Done').click()
+    await settle()
+    expect(first()).toBe('color')
+    expect(localStorage.length).toBe(0)
+    writes.mockClear()
+    layouts.begin(null)
+    await sign(6, 'de', null)
+    expect((await edit()).textContent).toContain('Kept until you sign out')
+    find('[data-key="2-2"]').click()
+    await settle()
+    button('Remove').click()
+    await settle()
+    button('Done').click()
+    await settle()
+    expect(host.querySelector('article app-device-readings input[type=range]')).toBeNull()
+    expect(writes).not.toHaveBeenCalled()
+    expect(localStorage.length).toBe(0)
+    expect(mi.setProperty).not.toHaveBeenCalled()
+    expect(mi.setLight).not.toHaveBeenCalled()
+  })
+
+  it('stores nothing for a no-op or a round trip back to the defaults', async () => {
+    TestBed.inject(Layouts).keep(['profile-a'])
+    session.set({ id: 1, revision: 0, country: 'de', profile: 'profile-a' })
+    const { open, button, settle, find, fixture } = await render()
+    for (const steps of [['Auto'], ['Full width', 'Auto']]) {
+      await open()
+      button('Edit card').click()
+      await settle()
+      find('[data-key="2-2"]').click()
+      await settle()
+      for (const step of steps) {
+        button(step).click()
+        await settle()
+      }
+      button('Done').click()
+      await settle()
+      expect(fixture.componentInstance.order()).toBeNull()
+      expect(localStorage.length).toBe(0)
+    }
+  })
+
+  // The editor rules for this case are covered above. This checks what is stored.
+  it('keeps a stored choice while missing grants make it match the defaults', async () => {
+    const layouts = TestBed.inject(Layouts)
+    layouts.keep(['profile-a'])
+    session.set({ id: 1, revision: 0, country: 'de', profile: 'profile-a' })
+    const { host, open, button, settle, find, fixture, replace } = await render()
+    const card = () => fixture.componentInstance.controls()!
+    const stored = () => localStorage.getItem('card-layouts-v1:profile-a')
+    const level = () => host.querySelector('article app-device-readings input[type=range]')
+    const edit = async () => {
+      await open()
+      button('Edit card').click()
+      await settle()
+    }
+    const missing = {
+      ...snapshot,
+      services: [
+        {
+          ...light,
+          properties: [light.properties[0], { ...brightness, control: undefined }, color],
+        },
+      ],
+    }
+    await edit()
+    find('[data-key="2-2"]').click()
+    await settle()
+    button('Remove').click()
+    await settle()
+    button('Done').click()
+    await settle()
+    const choice = stored()
+    expect(choice).not.toBeNull()
+
+    // Brightness is temporarily read-only, so the defaults now equal the choice.
+    mi.getReadings.mockResolvedValue(structuredClone(missing))
+    card().refresh('manual')
+    await settle()
+    await edit()
+    button('Done').click()
+    await settle()
+    expect(stored()).toBe(choice)
+
+    // It survives a restart and still applies when brightness returns.
+    layouts.begin('profile-a')
+    mi.getReadings.mockImplementation(async () => structuredClone(snapshot))
+    await replace({ ...bulb })
+    card().refresh('manual')
+    await settle()
+    expect(fixture.componentInstance.order()).toEqual([{ key: 'Rgb' }])
+    expect(level()).toBeNull()
+
+    // Reset then Done removes it from storage in the same state.
+    mi.getReadings.mockResolvedValue(structuredClone(missing))
+    card().refresh('manual')
+    await settle()
+    await edit()
+    button('Reset to default').click()
+    await settle()
+    button('Done').click()
+    await settle()
+    expect(stored()).toBeNull()
+    expect(fixture.componentInstance.order()).toBeNull()
+  })
+
+  it('keeps a choice only for the session when a renewal loses the saved account', async () => {
+    TestBed.inject(Layouts).keep(['profile-a'])
+    session.set({ id: 1, revision: 0, country: 'de', profile: 'profile-a' })
+    const { open, button, settle, find, fixture } = await render()
+    await open()
+    button('Edit card').click()
+    await settle()
+    find('[data-key="2-2"]').click()
+    await settle()
+    button('Remove').click()
+    await settle()
+    session.set({ id: 1, revision: 1, country: 'de', profile: null })
+    await settle()
+    button('Done').click()
+    await settle()
+    expect(fixture.componentInstance.order()).toEqual([{ key: 'Rgb' }])
+    expect(localStorage.length).toBe(0)
+  })
+
+  it('keeps layouts through a renewal that cannot keep the account saved', async () => {
+    const layouts = TestBed.inject(Layouts)
+    const name = 'card-layouts-v1:profile-a'
+    layouts.keep(['profile-a'])
+    layouts.begin('profile-a')
+    session.set({ id: 1, revision: 0, country: 'de', profile: 'profile-a' })
+    const { open, button, settle, find, fixture } = await render()
+    const order = () => fixture.componentInstance.order()
+    const edit = async () => {
+      const panel = await open()
+      button('Edit card').click()
+      await settle()
+      return panel
+    }
+    await edit()
+    find('[data-key="2-2"]').click()
+    await settle()
+    button('Remove').click()
+    await settle()
+    button('Done').click()
+    await settle()
+    const stored = localStorage.getItem(name)
+    expect(stored).not.toBeNull()
+
+    // Same session, but the renewed account could not be saved again.
+    session.set({ id: 1, revision: 1, country: 'de', profile: null })
+    await settle()
+    expect(order()).toEqual([{ key: 'Rgb' }])
+    expect((await edit()).textContent).toContain('Kept until you sign out')
+    button('Reset to default').click()
+    await settle()
+    button('Done').click()
+    await settle()
+    expect(order()).toBeNull()
+    session.set({ id: 1, revision: 2, country: 'de', profile: null })
+    await settle()
+    expect(order()).toBeNull()
+    expect(localStorage.getItem(name)).toBe(stored)
+  })
+
+  it('applies a stored layout once the account list arrives and an unchanged Done writes nothing', async () => {
+    const name = 'card-layouts-v1:profile-a'
+    TestBed.inject(Layouts).keep(['profile-a'])
+    session.set({ id: 1, revision: 0, country: 'de', profile: 'profile-a' })
+    const before = await render()
+    await before.open()
+    before.button('Edit card').click()
+    await before.settle()
+    before.find('[data-key="2-2"]').click()
+    await before.settle()
+    before.button('Remove').click()
+    await before.settle()
+    before.button('Done').click()
+    await before.settle()
+    const stored = localStorage.getItem(name)
+    before.fixture.destroy()
+
+    // A restart renders the card before the saved account list is read.
+    const layouts = new Layouts()
+    layouts.begin('profile-a')
+    TestBed.resetTestingModule()
+    TestBed.configureTestingModule({
+      providers: [
+        ReadQueue,
+        { provide: MiService, useValue: mi },
+        { provide: Layouts, useValue: layouts },
+      ],
+    })
+    const writes = vi.spyOn(Storage.prototype, 'setItem')
+    const removals = vi.spyOn(Storage.prototype, 'removeItem')
+    const { open, button, settle, fixture } = await render()
+    expect(fixture.componentInstance.order()).toBeNull()
+    await open()
+    button('Edit card').click()
+    await settle()
+    button('Done').click()
+    await settle()
+    layouts.keep(['profile-a'])
+    await settle()
+    expect(fixture.componentInstance.order()).toEqual([{ key: 'Rgb' }])
+    await open()
+    button('Edit card').click()
+    await settle()
+    button('Done').click()
+    await settle()
+    expect(writes).not.toHaveBeenCalled()
+    expect(removals).not.toHaveBeenCalled()
+    expect(localStorage.getItem(name)).toBe(stored)
+  })
+
+  it('writes nothing for an unchanged Done on a default or saved card, even if storage refuses', async () => {
+    const layouts = TestBed.inject(Layouts)
+    const name = 'card-layouts-v1:profile-a'
+    layouts.keep(['profile-a'])
+    layouts.begin('profile-a')
+    session.set({ id: 1, revision: 0, country: 'de', profile: 'profile-a' })
+    // Another card on this account already has a saved choice.
+    layouts.set({ profile: 'profile-a', country: 'de', did: 'other', model: 'm', group: false }, [])
+    const real = localStorage
+    const refused = {
+      get length() {
+        return real.length
+      },
+      key: (i: number) => real.key(i),
+      getItem: (key: string) => real.getItem(key),
+      setItem: vi.fn(() => {
+        throw new DOMException('Full', 'QuotaExceededError')
+      }),
+      removeItem: vi.fn(),
+    }
+    const { host, open, button, settle, find, fixture } = await render()
+    const noop = async () => {
+      const panel = await open()
+      button('Edit card').click()
+      await settle()
+      expect(panel.textContent).toContain('Saved for this account on this computer')
+      button('Done').click()
+      await settle()
+      expect(host.querySelector('dialog[open]')).toBeNull()
+    }
+    const stored = real.getItem(name)
+    vi.stubGlobal('localStorage', refused)
+    await noop()
+    vi.unstubAllGlobals()
+
+    // A saved card.
+    await open()
+    button('Edit card').click()
+    await settle()
+    find('[data-key="2-2"]').click()
+    await settle()
+    button('Remove').click()
+    await settle()
+    button('Done').click()
+    await settle()
+    const saved = real.getItem(name)
+    expect(saved).not.toBe(stored)
+    vi.stubGlobal('localStorage', refused)
+    await noop()
+    expect(fixture.componentInstance.order()).toEqual([{ key: 'Rgb' }])
+    expect(refused.setItem).not.toHaveBeenCalled()
+    expect(refused.removeItem).not.toHaveBeenCalled()
+    vi.unstubAllGlobals()
+    expect(real.getItem(name)).toBe(saved)
+  })
+
+  it('keeps a choice for the session and says so when saving fails', async () => {
+    TestBed.inject(Layouts).keep(['profile-a'])
+    session.set({ id: 1, revision: 0, country: 'de', profile: 'profile-a' })
+    const full = () => {
+      throw new DOMException('Full', 'QuotaExceededError')
+    }
+    vi.stubGlobal('localStorage', { length: 0, getItem: () => null, setItem: full })
+    const { host, open, button, settle, find } = await render()
+    await open()
+    button('Edit card').click()
+    await settle()
+    find('[data-key="2-2"]').click()
+    await settle()
+    button('Remove').click()
+    await settle()
+    button('Done').click()
+    await settle()
+    expect(host.querySelector('article app-device-readings input[type=range]')).toBeNull()
+    const panel = await open()
+    button('Edit card').click()
+    await settle()
+    expect(panel.textContent).toContain('Could not save on this computer. Kept until you sign out')
   })
 
   it('adds all distinct shortcuts, removes without replacement, and keeps the checklist stable', async () => {

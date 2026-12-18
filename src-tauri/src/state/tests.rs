@@ -745,6 +745,7 @@ async fn switching_region_and_accounts_preserves_only_the_selected_automatic_log
     assert_eq!(app.store.records.lock().unwrap().len(), 1);
     let second = app.remember(2, 98765678).await;
     assert_eq!(app.state.saved_accounts().len(), 2);
+    assert_eq!(app.state.account_list(), Ok(app.state.saved_accounts()));
     let list = app.list(second.id);
     let (_, stale) = app.next().await;
     let task = app.restore(3, first);
@@ -771,6 +772,43 @@ async fn switching_region_and_accounts_preserves_only_the_selected_automatic_log
     let (_, startup) = TestApp::start(app.store.clone()).await;
     assert_eq!(startup.restore, None);
     assert_eq!(startup.accounts.len(), 2);
+}
+
+#[tokio::test]
+async fn preferences_follow_one_verified_identity_but_not_a_mask_or_a_forgotten_account() {
+    let mut app = TestApp::new().await;
+    let first = app.remember(1, 12345678).await;
+    let profile = first.profile.unwrap();
+    assert_ne!(Some(profile), first.account);
+    let us = app.state.set_country(first.id, "us".into()).await.unwrap();
+    let de = app.state.set_country(us.id, "de".into()).await.unwrap();
+    assert_ne!(first.account, de.account);
+    assert_eq!((us.profile, de.profile), (Some(profile), Some(profile)));
+    app.state.logout(attempt(2)).await.unwrap();
+    let again = app.remember(3, 12345678).await;
+    assert_ne!(again.account, de.account);
+    assert_eq!(again.profile, Some(profile));
+    let other = app.remember(4, 99995678).await;
+    assert!(other.profile.is_some_and(|p| p != profile));
+    assert_eq!(app.authenticate(attempt(5)).await.profile, None);
+
+    let (mut restarted, startup) = TestApp::start(app.store.clone()).await;
+    let profiles: Vec<_> = startup.accounts.iter().map(|a| a.profile).collect();
+    assert_eq!(profiles, [profile, other.profile.unwrap()]);
+    let restore = restarted.restore(1, again.account.unwrap());
+    restarted.respond(response(EMPTY)).await;
+    let restored = bounded(restore).await.unwrap().unwrap();
+    assert_eq!(restored.profile, Some(profile));
+
+    restarted
+        .state
+        .forget(attempt(2), again.account.unwrap())
+        .await
+        .unwrap();
+    let readded = restarted.remember(3, 12345678).await;
+    assert!(readded.profile.is_some_and(|p| p != profile));
+    let reloaded = restarted.state.frontend_ready().await.unwrap();
+    assert_eq!(reloaded.session.unwrap().profile, readded.profile);
 }
 
 #[tokio::test]
@@ -924,9 +962,14 @@ async fn invalid_public_metadata_is_not_displayed_or_trusted() {
     assert!(!serde_json::to_string(&startup)
         .unwrap()
         .contains("SENTINEL"));
+    // The empty list is unknown, not a list without accounts.
+    assert_eq!(app.state.account_list(), Err(StorageUnavailable));
     let session = app.remember(1, 987654321).await;
     assert!(session.warning && session.account.is_none());
     assert_eq!(app.store.records.lock().unwrap().len(), 1);
+    assert_eq!(app.state.account_list(), Err(StorageUnavailable));
+    assert_eq!(app.state.logout(attempt(3)).await, Err(StorageUnavailable));
+    assert_eq!(app.state.account_list(), Err(StorageUnavailable));
 }
 
 #[tokio::test]

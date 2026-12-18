@@ -222,7 +222,19 @@
   @if (choice() !== null) {
     <button type="button" class="btn btn-ghost" (click)="reset()">Reset to default</button>
   }
-  <span class="secondary">Kept until you leave Devices</span>
+  <span class="secondary">
+    @switch (lifetime()) {
+      @case ('saved') {
+        Saved for this account on this computer
+      }
+      @case ('failed') {
+        Could not save on this computer. Kept until you sign out
+      }
+      @default {
+        Kept until you sign out
+      }
+    }
+  </span>
 </div>
 <p class="sr-only">Select a shortcut, then use the arrow keys to move it or Delete to remove it.</p>
 <p role="status" class="sr-only">{{ announcement }}</p>

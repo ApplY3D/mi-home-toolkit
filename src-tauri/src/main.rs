@@ -51,8 +51,8 @@ async fn login_qr(
 }
 
 #[tauri::command]
-fn saved_accounts(state: State<'_, AppState>) -> Vec<Account> {
-    state.saved_accounts()
+fn saved_accounts(state: State<'_, AppState>) -> Result<Vec<Account>, CommandError> {
+    state.account_list()
 }
 
 #[tauri::command]

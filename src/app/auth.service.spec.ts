@@ -6,6 +6,7 @@ import { clearMocks, mockIPC } from '@tauri-apps/api/mocks'
 import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from 'vitest'
 import { loggedInGuardWithRedirect } from './app.routes'
 import { AuthService, Prompt } from './auth.service'
+import { Layouts } from './card/layouts'
 import type { QrProgress } from './platform/types'
 import { MiService } from './mi.service'
 import { DevicesPageComponent } from './pages/devices-page.component'
@@ -24,8 +25,8 @@ function pending<T>() {
 type Session = { id: number; country: string }
 type Login = { attempt: Prompt['attempt']; prompts: Channel<Prompt> }
 const credentials = { email: 'sample@example.invalid', password: 'dummy', country: 'cn', remember: false }
-const first = { id: 1, country: 'cn', revision: 0 }
-const second = { id: 2, country: 'us', revision: 0 }
+const first = { id: 1, country: 'cn', revision: 0, profile: null as string | null }
+const second = { id: 2, country: 'us', revision: 0, profile: null as string | null }
 
 describe('desktop sign-in and devices', () => {
   let auth: AuthService
@@ -1099,8 +1100,9 @@ describe('desktop sign-in and devices', () => {
     suffix: '1234',
     country: 'us',
     status: 'Ready',
+    profile: 'opaque-profile',
   } as const
-  const verified = { ...second, account: saved.id, warning: false }
+  const verified = { ...second, account: saved.id, profile: saved.profile, warning: false }
   const replacement = { ...saved, id: 'new-key' }
 
   for (const warningFirst of [false, true]) {
@@ -1956,6 +1958,120 @@ describe('desktop sign-in and devices', () => {
       }
     )
   }
+
+  it('prunes saved layouts only from a complete list and keeps session ones until sign-out', async () => {
+    const layouts = TestBed.inject(Layouts)
+    const other = { ...saved, id: 'other', profile: 'other-profile' }
+    const key = (profile: string) => 'card-layouts-v1:' + profile
+    const stored = () => Object.keys(localStorage).filter((k) => k.startsWith('card-layouts'))
+    let listed: unknown = [saved, other]
+    let forgotten: unknown = [saved]
+    let frontend = 8
+    const start = (accounts: unknown[], warning: boolean) => {
+      mockIPC((cmd) => {
+        if (cmd === 'frontend_ready')
+          return { frontend: frontend++, session: verified, accounts, warning }
+        if (cmd === 'get_countries') return [['us', 'USA']]
+        if (cmd === 'saved_accounts')
+          return listed instanceof Error ? Promise.reject(listed) : listed
+        if (cmd === 'forget_account')
+          return forgotten instanceof Error ? Promise.reject(forgotten) : forgotten
+        if (cmd === 'set_country') return { ...verified, id: 3, country: 'cn' }
+        if (cmd === 'logout') return
+        throw new Error('Unexpected command')
+      })
+      return auth.init()
+    }
+    localStorage.clear()
+    for (const profile of [saved.profile, other.profile, 'forgotten'])
+      localStorage.setItem(key(profile), '{}')
+    await start([], true)
+    expect(stored()).toHaveLength(3)
+    await start([saved, other], false)
+    expect(stored().sort()).toEqual([key(saved.profile), key(other.profile)])
+
+    listed = new Error('offline')
+    forgotten = new Error('denied')
+    await auth.forget(other.id)
+    expect(stored()).toHaveLength(2)
+    forgotten = [saved]
+    await auth.forget(other.id)
+    expect(stored()).toEqual([key(saved.profile)])
+
+    const scope = { profile: null, country: 'us', did: '1', model: 'm', group: false }
+    layouts.set(scope, [])
+    listed = [saved]
+    await auth.setCountry(verified.id, 'cn')
+    expect(layouts.get(scope)).toEqual([])
+    expect(stored()).toEqual([key(saved.profile)])
+    await auth.logout()
+    expect(layouts.get(scope)).toBeNull()
+    localStorage.clear()
+  })
+
+  it('keeps every stored layout while the account index cannot be read', async () => {
+    const other = { ...saved, id: 'other', profile: 'other-profile' }
+    const stored = () =>
+      Object.fromEntries(Object.entries(localStorage).filter(([k]) => k.startsWith('card-layouts')))
+    const unavailable = { kind: 'StorageUnavailable', message: 'Saved accounts are unavailable.' }
+    const calls: string[] = []
+    let readable = false
+    let forgotten: unknown = unavailable
+    localStorage.clear()
+    for (const profile of [saved.profile, other.profile, 'orphan-profile'])
+      localStorage.setItem(
+        'card-layouts-v1:' + profile,
+        JSON.stringify({ abc: { spec: 'def', layout: [{ key: profile.slice(0, 5) }] } })
+      )
+    const before = stored()
+    const unsaved = { ...first, account: null, profile: null, warning: true }
+    mockIPC((cmd) => {
+      calls.push(cmd)
+      if (cmd === 'frontend_ready')
+        return readable
+          ? { frontend: 21, session: null, accounts: [saved, other], warning: false }
+          : { frontend: 20, session: null, accounts: [], warning: true }
+      if (cmd === 'get_countries') return [['us', 'USA']]
+      // Even an empty answer for an unreadable index must not count as a list.
+      if (cmd === 'saved_accounts') return readable ? [saved, other] : []
+      if (cmd === 'login') return unsaved
+      if (cmd === 'login_qr') return { ...unsaved, id: 4, warning: false }
+      if (cmd === 'set_country') return { ...unsaved, id: 4, country: 'cn', warning: false }
+      if (cmd === 'logout') return readable ? undefined : Promise.reject(unavailable)
+      if (cmd === 'forget_account')
+        return forgotten === unavailable ? Promise.reject(unavailable) : forgotten
+      throw new Error('Unexpected command')
+    })
+    await auth.init()
+    await auth.login({ ...credentials, remember: true })
+    await auth.logout()
+    await auth.loginQr('us', false)
+    await auth.setCountry(4, 'cn')
+    await auth.logout()
+    await auth.forget(other.id)
+    expect(stored()).toEqual(before)
+    // The unknown list is never requested, so no refresh error appears.
+    expect(calls).not.toContain('saved_accounts')
+    expect(auth.notice()).not.toContain('refresh')
+
+    // The next start reads the index again. Only a complete list or a real removal deletes.
+    readable = true
+    await auth.init()
+    expect(Object.keys(stored()).sort()).toEqual(
+      [saved.profile, other.profile].map((p) => 'card-layouts-v1:' + p).sort()
+    )
+    expect(stored()['card-layouts-v1:' + other.profile]).toBe(
+      before['card-layouts-v1:' + other.profile]
+    )
+    await auth.forget(other.id)
+    expect(stored()['card-layouts-v1:' + other.profile]).toBeDefined()
+    forgotten = [saved]
+    await auth.forget(other.id)
+    expect(Object.keys(stored())).toEqual(['card-layouts-v1:' + saved.profile])
+    expect(stored()['card-layouts-v1:' + saved.profile]).toBe(
+      before['card-layouts-v1:' + saved.profile]
+    )
+  })
 
   it('keeps the storage warning if cancel races with a completed sign-in', async () => {
     const login = pending<Session>()

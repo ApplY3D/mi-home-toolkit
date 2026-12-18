@@ -172,7 +172,14 @@ test('direct login, scoped cookies, signed inventory, individual refresh and RPC
   )
   assert.ok((await invoke('get_countries')).some(([id]) => id === 'us'))
   const session = await login(1, { remember: true }).result
-  assert.deepEqual(session, { id: 1, revision: 0, country: 'us', account: null, warning: false })
+  assert.deepEqual(session, {
+    id: 1,
+    revision: 0,
+    country: 'us',
+    account: null,
+    profile: null,
+    warning: false,
+  })
   const [first, auth, exchange] = calls
   assert.equal(
     first.url,
@@ -549,7 +556,14 @@ test('one renewal handles concurrent expiry and a late write without sending it 
     assert.equal(call.target, 'https://us.api.io.mi.com')
     assert.match(call.overrides.Cookie, /serviceToken=fresh;/)
   }
-  assert.deepEqual(session, { id: 1, revision: 0, country: 'us', account: null, warning: false })
+  assert.deepEqual(session, {
+    id: 1,
+    revision: 0,
+    country: 'us',
+    account: null,
+    profile: null,
+    warning: false,
+  })
 })
 
 test('RPC expiry can lead renewal but never reports success or sends a second RPC', async (t) => {
@@ -777,7 +791,14 @@ test('QR uses a local image, scoped proxy exchanges and one verified inventory b
   )
   const events = []
   const session = await qrLogin(invoke, 1, (event) => events.push(event))
-  assert.deepEqual(session, { id: 1, revision: 0, country: 'us', account: null, warning: false })
+  assert.deepEqual(session, {
+    id: 1,
+    revision: 0,
+    country: 'us',
+    account: null,
+    profile: null,
+    warning: false,
+  })
   assert.deepEqual(events, [{ kind: 'Scan', image: events[0].image }, { kind: 'Verifying' }])
   assert.match(events[0].image, /^data:image\/svg\+xml;base64,/)
   const svg = Buffer.from(events[0].image.split(',')[1], 'base64').toString()

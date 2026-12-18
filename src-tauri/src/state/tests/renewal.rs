@@ -109,6 +109,7 @@ async fn restore_rotates_the_protected_pair_only_after_verification_and_reuses_i
     let session = bounded(restore).await.unwrap().unwrap();
     let new = session.account.unwrap();
     assert_ne!(new, original);
+    assert_eq!(session.profile, Some(startup.accounts[0].profile));
     assert!(!session.warning);
     app.check_records(&[new]).await;
     let after = app.record(new);
@@ -534,6 +535,7 @@ async fn cleanup_failure_follows_the_intermediate_key_change_in_metadata_order()
     bounded(started).await.unwrap();
     let interim = app.state.session_info(old.id).await.unwrap();
     assert_ne!(interim.account, old.account);
+    assert!(old.profile.is_some() && interim.profile == old.profile);
     assert!(!interim.warning);
     app.store.fail_delete.store(true, Ordering::Relaxed);
     release.send(()).unwrap();
