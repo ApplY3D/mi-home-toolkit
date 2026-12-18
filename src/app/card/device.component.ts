@@ -20,7 +20,8 @@ import { DeviceControls } from './device-controls'
 import { DeviceDetailsComponent } from './device-details.component'
 import { DeviceReadingsComponent } from './device-readings.component'
 import { DeviceThumbnailComponent } from './device-thumbnail.component'
-import { type Layout, isGroup } from './device-view'
+import { arrangement, type Layout, isGroup } from './device-view'
+import { Layouts, type Scope } from './layouts'
 import { PropertyControlComponent } from './property-control.component'
 import { ShortcutOrderComponent } from './shortcut-order.component'
 import { ReadQueue } from './read-queue'
@@ -48,6 +49,7 @@ import { ReadQueue } from './read-queue'
 })
 export class DeviceComponent {
   private mi = inject(MiService)
+  private layouts = inject(Layouts)
   private queue = inject(ReadQueue)
   private destroy = inject(DestroyRef)
   private host = inject<ElementRef<HTMLElement>>(ElementRef)
@@ -71,13 +73,38 @@ export class DeviceComponent {
   private infoLink = viewChild<ElementRef<HTMLButtonElement>>('infoLink')
   private editLink = viewChild<ElementRef<HTMLButtonElement>>('editLink')
   private returning?: 'edit' | 'info'
-  // A layout choice may survive a refresh of the same device. Drafts and
-  // grants never do. This preference lives only in the session's card.
-  private identity = computed(() => {
-    const device = this.currentDevice()
-    return device && JSON.stringify([device.did, device.model, device.spec_type, isGroup(device)])
+  // A layout choice follows the account, server and device spec. Drafts
+  // and grants never do. A renewal or temporary failure keeps the scope.
+  private scope = computed(
+    (): Scope | null => {
+      const device = this.currentDevice()
+      const session = this.mi.auth.session()
+      if (!device?.did || !session) return null
+      return {
+        profile: session.profile ?? null,
+        country: session.country,
+        did: device.did,
+        model: device.model,
+        spec: device.spec_type,
+        group: isGroup(device),
+      }
+    },
+    { equal: (a, b) => JSON.stringify(a) === JSON.stringify(b) }
+  )
+  // The account list can arrive after the card. Then a stored choice applies.
+  private stored = computed(() => {
+    const scope = this.scope()
+    return !!scope && this.layouts.stored(scope)
   })
-  order = linkedSignal({ source: this.identity, computation: (): Layout | null => null })
+  order = linkedSignal({
+    source: () => (this.stored(), this.scope()),
+    computation: (scope): Layout | null =>
+      scope ? untracked(() => this.layouts.get(scope)) : null,
+  })
+  lifetime = computed(() => {
+    const scope = this.scope()
+    return scope ? this.layouts.lifetime(scope) : 'session'
+  })
   controls = computed(() => {
     const device = this.currentDevice()
     if (!device) return null
@@ -190,6 +217,17 @@ export class DeviceComponent {
       if (source === 'esc' && !this.editor()?.escape()) this.back()
     } else if (source === 'esc' && this.details()) this.back()
     else this.close()
+  }
+
+  // A device change closes the editor. If a renewal could not keep the account
+  // saved, the choice applies to this session only. An unchanged Done writes nothing.
+  save(layout: Layout | null) {
+    const scope = this.scope()
+    if (scope && arrangement(layout) !== arrangement(this.order())) {
+      this.layouts.set(scope, layout)
+      this.order.set(layout)
+    }
+    this.close()
   }
 
   back() {

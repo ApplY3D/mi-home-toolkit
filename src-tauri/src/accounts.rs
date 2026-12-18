@@ -181,16 +181,17 @@ impl Storage {
 
     pub async fn prepare(&self, session: SavedSession, accounts: Vec<Account>) -> Option<Prepared> {
         // A masked suffix is a display hint, never proof of identity.
+        // Preferences follow the same verified identity, never a matching mask.
         let mut previous = None;
         for candidate in accounts {
             if candidate.status != Status::Removing && candidate.suffix == session.suffix() {
-                let id = candidate.id;
+                let found = (candidate.id, candidate.profile);
                 if self
                     .load(candidate)
                     .await
                     .is_ok_and(|saved| saved.same_user(&session))
                 {
-                    previous = Some(id);
+                    previous = Some(found);
                     break;
                 }
             }
@@ -200,15 +201,20 @@ impl Storage {
 
     // Renewals already know which record issued the credential. Never scan
     // other accounts or write over the last usable key in place.
-    pub async fn replace(&self, session: SavedSession, previous: Option<Uuid>) -> Option<Prepared> {
+    pub async fn replace(
+        &self,
+        session: SavedSession,
+        previous: Option<(Uuid, Uuid)>,
+    ) -> Option<Prepared> {
         let mut pending = Prepared {
             account: Account {
                 id: Uuid::new_v4(),
                 suffix: session.suffix().into(),
                 country: session.country().into(),
                 status: Status::Ready,
+                profile: previous.map_or_else(Uuid::new_v4, |(_, profile)| profile),
             },
-            previous,
+            previous: previous.map(|(id, _)| id),
             secrets: Some(self.secrets.clone()),
         };
         if self.save(pending.account.id, session).await.is_err() {
@@ -297,6 +303,10 @@ impl Prepared {
         self.previous
     }
 
+    pub fn profile(&self) -> Uuid {
+        self.account.profile
+    }
+
     pub fn stage(&self, index: &mut Index) {
         if let Some(old) = index
             .accounts
@@ -328,6 +338,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_legacy_account_keeps_its_key_as_a_stable_profile() {
+        let id = Uuid::new_v4();
+        let legacy =
+            serde_json::json!({"id": id, "suffix": "", "country": "de", "status": "Ready"});
+        let account: Account = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(account.profile, id);
+        let saved = serde_json::to_value(&account).unwrap();
+        assert_eq!(saved["profile"], serde_json::json!(id));
+        assert_eq!(serde_json::from_value::<Account>(saved).unwrap(), account);
+        let mut extra = legacy;
+        extra["token"] = "x".into();
+        assert!(serde_json::from_value::<Account>(extra).is_err());
+        let index = |profile| Index {
+            accounts: vec![Account {
+                profile,
+                ..account.clone()
+            }],
+            selected: None,
+        };
+        assert!(index(Uuid::new_v4()).is_valid());
+        assert!(!index(Uuid::nil()).is_valid());
+    }
+
+    #[test]
     fn desktop_index_replaces_metadata_and_consumes_only_valid_startup_choices() {
         // Exercise only the two metadata methods, under a fresh disposable path.
         let root = std::env::temp_dir().join(format!("mi-home-index-{}", Uuid::new_v4()));
@@ -338,6 +372,7 @@ mod tests {
             suffix: "1234".into(),
             country: "cn".into(),
             status: Status::Ready,
+            profile: Uuid::new_v4(),
         };
         for country in ["cn", "de"] {
             account.country = country.into();

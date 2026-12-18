@@ -172,6 +172,7 @@ impl Session {
             "revision": self.revision,
             "country": self.country,
             "account": null,
+            "profile": null,
             "warning": false
         })
     }

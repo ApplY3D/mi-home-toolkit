@@ -127,6 +127,10 @@ export function shortcutLabel(field: Field) {
 
 export type Layout = { key: string; full?: boolean }[]
 
+// Order and widths only. Equal arrangements are the same choice.
+export const arrangement = (layout: Layout | null) =>
+  layout && JSON.stringify(layout.map(({ key, full }) => [key, !!full]))
+
 export function resolveLayout(layout: Layout, candidates: Field[]) {
   const choices = new Map(candidates.map((field) => [field.key, field]))
   return layout.flatMap(({ key, full }) => {

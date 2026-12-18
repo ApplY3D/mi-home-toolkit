@@ -1,6 +1,7 @@
 import { computed, inject, Injectable, signal } from '@angular/core'
 import { Router } from '@angular/router'
 import { QueryClient } from '@tanstack/angular-query-experimental'
+import { Layouts } from './card/layouts'
 import { command, CommandError } from './command'
 import { platform } from './platform/platform'
 import type { Answer, Attempt, Prompt, QrProgress } from './platform/types'
@@ -15,6 +16,7 @@ export type Session = {
   revision: number
   country: string
   account: string | null
+  profile: string | null
   warning: boolean
 }
 type Account = {
@@ -22,6 +24,7 @@ type Account = {
   suffix: string
   country: string
   status: 'Ready' | 'Expired' | 'Removing'
+  profile: string
 }
 type Startup = {
   frontend: number
@@ -35,10 +38,13 @@ type Startup = {
 export class AuthService {
   router = inject(Router)
   queries = inject(QueryClient)
+  layouts = inject(Layouts)
 
   private frontend = 0
   private sequence = 0
   private accountRead = 0
+  // False after startup could not read the saved account index.
+  private listed = true
   private lastPrompt = 0
   private setupSession?: number
   private active = signal<Attempt | null>(null)
@@ -64,7 +70,11 @@ export class AuthService {
     if (sequence !== this.sequence || startup.frontend < this.frontend) return
     this.resetAttempt()
     this.frontend = startup.frontend
-    this.accounts.set(startup.accounts)
+    // An unreadable index stays unreadable until the app restarts. Its empty
+    // list is unknown, so it never replaces the picker or limits saved layouts.
+    this.listed = !startup.warning
+    if (startup.warning) this.accounts.set(startup.accounts)
+    else this.setAccounts(startup.accounts)
     this.replaceSession(startup.session)
     if (startup.warning) {
       this.notice.set(
@@ -94,8 +104,15 @@ export class AuthService {
     return true
   }
 
-  private replaceSession(session: Session | null) {
+  // Only a complete, current list can limit saved layouts.
+  private setAccounts(accounts: Account[]) {
+    this.accounts.set(accounts)
+    if (this.supportsSavedAccounts) this.layouts.keep(accounts.map((a) => a.profile))
+  }
+
+  private replaceSession(session: Session | null, sameSignIn = false) {
     this.setupSession = undefined
+    if (!sameSignIn) this.layouts.begin(session?.profile ?? null)
     this.session.set(session)
     this.queries.clear()
     if (session?.warning) {
@@ -103,9 +120,13 @@ export class AuthService {
     }
   }
 
-  private async switchSession(session: Session | null, setupLan = false) {
+  private async switchSession(
+    session: Session | null,
+    setupLan = false,
+    sameSignIn = false
+  ) {
     const previous = this.session()
-    this.replaceSession(session)
+    this.replaceSession(session, sameSignIn)
     if (setupLan) this.setupSession = session?.id
     // An outgoing saved session may have rotated before its last reply arrived.
     if (previous?.account || previous?.warning || session?.account || session?.warning)
@@ -113,7 +134,7 @@ export class AuthService {
   }
 
   private async refreshAccounts() {
-    if (!this.supportsSavedAccounts) return
+    if (!this.supportsSavedAccounts || !this.listed) return
     // The picker outlives sign-out. Only a newer read or frontend supersedes it.
     const frontend = this.frontend
     const read = ++this.accountRead
@@ -121,7 +142,7 @@ export class AuthService {
     try {
       const accounts = await command<Account[]>('saved_accounts')
       if (this.frontend === frontend && this.accountRead === read)
-        this.accounts.set(accounts)
+        this.setAccounts(accounts)
     } catch {
       if (
         this.frontend === frontend &&
@@ -262,7 +283,7 @@ export class AuthService {
       if (this.frontend !== attempt.frontend) return
       if (this.sequence === attempt.sequence) {
         this.accountRead++
-        this.accounts.set(accounts)
+        this.setAccounts(accounts)
       } else {
         await this.refreshAccounts()
       }
@@ -382,7 +403,7 @@ export class AuthService {
     if (this.qr() && this.session()?.id === sessionId) void this.cancel()
     const session = await command<Session>('set_country', { sessionId, country })
     if (this.session()?.id !== sessionId) return
-    await this.switchSession(session)
+    await this.switchSession(session, false, true)
   }
 
   async syncAccount(sessionId: number, current: Session) {

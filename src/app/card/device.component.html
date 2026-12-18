@@ -76,8 +76,9 @@
         @if (editing()) {
           <app-shortcut-order
             [card]="card"
+            [lifetime]="lifetime()"
             (cancelled)="back()"
-            (saved)="order.set($event); close()"
+            (saved)="save($event)"
           />
         } @else {
           @if (details()) {

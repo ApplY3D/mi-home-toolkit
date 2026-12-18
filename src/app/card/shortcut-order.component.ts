@@ -13,11 +13,16 @@ import {
 import { ChevronComponent, IconComponent } from '../icon/icon.component'
 import type { DeviceControls } from './device-controls'
 import { DeviceThumbnailComponent } from './device-thumbnail.component'
-import { type Field, fixedWidth, type Layout, resolveLayout, shortcutLabel } from './device-view'
+import {
+  arrangement,
+  type Field,
+  fixedWidth,
+  type Layout,
+  resolveLayout,
+  shortcutLabel,
+} from './device-view'
+import type { Lifetime } from './layouts'
 import { TileFaceComponent } from './tile-face.component'
-
-const arrangement = (layout: Layout | null) =>
-  layout && JSON.stringify(layout.map(({ key, full }) => [key, !!full]))
 
 type Drag = {
   id: number
@@ -44,6 +49,7 @@ type Drag = {
 })
 export class ShortcutOrderComponent {
   card = input.required<DeviceControls>()
+  lifetime = input<Lifetime>('session')
   saved = output<Layout | null>()
   cancelled = output()
   label = shortcutLabel

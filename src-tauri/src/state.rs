@@ -89,6 +89,8 @@ pub struct SessionInfo {
     revision: u64,
     country: String,
     account: Option<Uuid>,
+    // Only a preferences namespace for the saved account. Never an auth handle.
+    profile: Option<Uuid>,
     warning: bool,
 }
 
@@ -156,6 +158,7 @@ impl<T: HttpTransport> Inner<T> {
         client: Arc<MiCloudProtocol<T>>,
         country: String,
         warning: bool,
+        profile: Option<Uuid>,
     ) -> SessionInfo {
         self.verified_devices = None;
         self.last_session_id += 1;
@@ -164,6 +167,7 @@ impl<T: HttpTransport> Inner<T> {
             revision: 0,
             country,
             account: self.index.selected,
+            profile: self.index.selected.and(profile),
             warning,
         };
         self.session = Some(Session {
@@ -242,13 +246,29 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
         if let Some(session) = state.session.take() {
             session.client.cancel_renewal();
             session.client.clear_inventory();
-            state.publish(session.client, session.info.country, session.info.warning);
+            let profile = session.info.profile;
+            state.publish(
+                session.client,
+                session.info.country,
+                session.info.warning,
+                profile,
+            );
         }
         state.frontend
     }
 
     pub fn saved_accounts(&self) -> Vec<Account> {
         self.inner.lock().unwrap().index.accounts.clone()
+    }
+
+    /// The list the picker may trust. After an unreadable index the empty
+    /// list is unknown, so callers must not treat it as every account removed.
+    pub fn account_list(&self) -> Result<Vec<Account>> {
+        let state = self.inner.lock().unwrap();
+        if !state.writable {
+            return Err(CommandError::StorageUnavailable);
+        }
+        Ok(state.index.accounts.clone())
     }
 
     pub async fn logout(&self, id: AttemptId) -> Result<()> {
@@ -457,6 +477,7 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
             Status::Ready => {}
         }
         let country = account.country.clone();
+        let profile = account.profile;
         let mut devices = None;
         let mut renewed = false;
         let verify = async {
@@ -472,7 +493,8 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
                     renewed = rotated;
                     devices = Some(list);
                     let prepared = if rotated {
-                        self.replace_saved(&client, &country, account_id).await
+                        self.replace_saved(&client, &country, (account_id, profile))
+                            .await
                     } else {
                         None
                     };
@@ -503,7 +525,7 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
         &self,
         client: &MiCloudProtocol<T>,
         country: &str,
-        previous: Uuid,
+        previous: (Uuid, Uuid),
     ) -> Option<Prepared> {
         self.storage
             .replace(client.saved_session(country)?, Some(previous))
@@ -531,6 +553,7 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
                 if let Some(session) = &mut state.session {
                     session.info.revision += 1;
                     session.info.account = None;
+                    session.info.profile = None;
                 }
             }
             self.commit(None)
@@ -589,7 +612,8 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
             }
             snapshot
         };
-        let prepared = if let Some(previous) = snapshot.info.account {
+        let saved = snapshot.info.account.zip(snapshot.info.profile);
+        let prepared = if let Some(previous) = saved {
             self.replace_saved(&snapshot.client, &country, previous)
                 .await
         } else {
@@ -634,8 +658,12 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
         restored: Option<Uuid>,
         warning: bool,
     ) -> Change {
+        let profile = prepared.as_ref().map(Prepared::profile).or_else(|| {
+            let restored = state.index.find(restored?)?;
+            Some(restored.profile)
+        });
         let (write, obsolete) = self.select_account(state, prepared, restored);
-        let info = state.publish(client, country, warning || !state.writable);
+        let info = state.publish(client, country, warning || !state.writable, profile);
         Change {
             info,
             write,
@@ -683,6 +711,7 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
                     if let Some(session) = &mut state.session {
                         session.info.revision += 1;
                         session.info.account = None;
+                        session.info.profile = None;
                         session.info.warning = true;
                     }
                 }
@@ -914,8 +943,11 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
         fresh: MiCloudProtocol<T>,
     ) -> bool {
         let previous = snapshot.info.account;
-        let prepared = match previous {
-            Some(id) => self.replace_saved(&fresh, &snapshot.info.country, id).await,
+        let prepared = match previous.zip(snapshot.info.profile) {
+            Some(saved) => {
+                self.replace_saved(&fresh, &snapshot.info.country, saved)
+                    .await
+            }
             None => None,
         };
         let change = {
@@ -932,6 +964,7 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
             }
             let mut info = current.info.clone();
             info.warning |= previous.is_some() && prepared.is_none();
+            info.profile = prepared.as_ref().map(Prepared::profile);
             let (write, obsolete) = self.select_account(&mut state, prepared, None);
             info.account = state.index.selected;
             // Even memory-only renewals replace the client that issued the grants.
