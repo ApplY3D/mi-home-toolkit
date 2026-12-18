@@ -1,0 +1,282 @@
+/* Keep daisyUI's action and field roles on both routes. Device gestures
+   (power, ranges, swatches and segmented controls) keep their own shapes. */
+:root {
+  --radius-box: 14px;
+  --radius-field: 10px;
+  --radius-selector: 6px;
+  --sheet-padding: 16px;
+  --line: color-mix(in srgb, var(--color-base-content) 15%, transparent);
+  --muted: color-mix(in srgb, var(--color-base-content) 74%, var(--color-base-100));
+  --danger: #b72234;
+  --depth: 0;
+}
+[data-theme='dark'] {
+  --color-primary: #9994ff;
+  --color-primary-content: #120f33;
+  --danger: #ff8997;
+}
+app-root {
+  font-size: 0.875rem;
+  line-height: 1.45;
+}
+button:enabled {
+  cursor: pointer;
+}
+button[aria-disabled='true'] {
+  cursor: wait;
+}
+.btn:not(.rounded-full, .btn-circle) {
+  height: auto;
+  min-height: 44px;
+  max-width: 100%;
+  padding: 6px 12px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  font-size: 0.875rem;
+  line-height: 1.35;
+  box-shadow: none;
+}
+.btn-sm:not(.rounded-full) {
+  min-height: 36px;
+  padding: 4px 8px;
+  font-size: 0.8125rem;
+}
+.btn.btn-square {
+  width: 44px;
+  padding: 0;
+}
+.btn:where(:not(.btn-primary, .btn-ghost, .btn-link, .rounded-full)) {
+  background: var(--color-base-100);
+  border-color: color-mix(in srgb, var(--color-base-content) 22%, transparent);
+}
+.btn:where(
+    :not(.btn-primary, .btn-link, .rounded-full, .btn-circle, [aria-disabled='true'])
+  ):enabled:hover,
+.icon-button:hover {
+  background: var(--color-base-200);
+}
+.icon-button {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  font-size: 1rem;
+  flex: none;
+  border-radius: var(--radius-field);
+  color: var(--muted);
+}
+.icon-button:hover {
+  color: var(--color-base-content);
+}
+:is(.btn, .input, .textarea, .select):is(:disabled, [aria-disabled='true']),
+.input:has(input:disabled) {
+  color: var(--muted);
+  background: var(--color-base-200);
+  border-color: var(--line);
+  cursor: not-allowed;
+  opacity: 1;
+}
+.btn-ghost:is(:disabled, [aria-disabled='true']) {
+  background: transparent;
+  border-color: transparent;
+}
+[aria-busy='true']:is(button, .btn) {
+  cursor: wait;
+}
+:is(.input, .select, .textarea) {
+  height: auto;
+  min-height: 44px;
+  min-width: 0;
+  font-size: 0.875rem;
+  line-height: 1.45;
+  font-weight: 400;
+  border-color: color-mix(in srgb, var(--color-base-content) 52%, transparent);
+  box-shadow: none;
+}
+:is(.input, .textarea, .select):not(.w-auto) {
+  width: 100%;
+}
+.textarea {
+  min-height: 76px;
+}
+.input input {
+  min-width: 0;
+}
+.input::placeholder,
+.input input::placeholder {
+  color: var(--muted);
+  opacity: 1;
+}
+.field:not([hidden]) {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-weight: 600;
+}
+
+.secondary,
+small {
+  color: var(--muted);
+  font-size: 0.8125rem;
+  line-height: 1.35;
+  font-weight: 400;
+}
+.checkbox {
+  --size: 20px;
+  padding: 4px;
+  border-color: var(--muted);
+  box-shadow: none;
+}
+.checkbox:is(:checked, :indeterminate, [aria-checked='true']) {
+  background: var(--color-primary);
+  border-color: var(--color-primary);
+  color: var(--color-primary-content);
+}
+.checkbox:disabled {
+  opacity: 0.7;
+}
+
+/* Only composite fields put the ring on their visible surface. */
+:is(button, a, summary, .checkbox):focus-visible,
+:is(.input, .select, .textarea):focus-within,
+label:has(> :is([type='range'], [type='color']):focus-visible) {
+  outline: 2px solid var(--color-primary);
+  outline-offset: 2px;
+}
+:where(.input, .select, .textarea):focus-within {
+  border-color: transparent;
+}
+:is(button, a, summary, input, textarea, select) {
+  scroll-margin: 6px;
+}
+.text-error,
+[role='alert']:not(.alert) {
+  color: var(--danger);
+}
+.textarea-error,
+[aria-invalid='true'] {
+  border-color: var(--danger);
+}
+.textarea-success {
+  border-color: var(--color-success);
+}
+.alert {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.notice,
+.alert {
+  border: none;
+  padding: 10px 12px;
+  border-radius: var(--radius-field);
+  background: var(--color-base-200);
+  color: var(--color-base-content);
+  font: inherit;
+  text-align: start;
+  overflow-wrap: anywhere;
+  box-shadow: none;
+}
+.alert-warning {
+  background: color-mix(in srgb, var(--color-warning) 18%, var(--color-base-100));
+}
+.alert-error {
+  background: color-mix(in srgb, var(--danger) 10%, var(--color-base-100));
+}
+
+/* One native dialog surface. A long list can scroll between its heading
+   and actions. The sheet itself still scrolls in short viewports. */
+.modal-box {
+  container: sheet / inline-size;
+  display: flex;
+  flex-direction: column;
+  width: min(460px, calc(100% - 16px));
+  min-width: 0;
+  max-width: none;
+  max-height: calc(100dvh - 24px);
+  gap: 12px;
+  padding: var(--sheet-padding);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-box);
+  background: var(--color-base-100);
+  box-shadow: 0 12px 36px rgb(0 0 0 / 20%);
+  overflow-wrap: anywhere;
+  overscroll-behavior: contain;
+}
+.modal-box > * {
+  flex-shrink: 0;
+}
+.modal-box > .sheet-body {
+  flex-shrink: 1;
+  min-height: 5rem;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  margin: -4px;
+  padding: 4px;
+}
+.sheet-head,
+.sheet-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+}
+.sheet-head {
+  position: relative;
+}
+.sheet-head h2 {
+  flex: 1;
+  min-width: 0;
+  font-size: 1rem;
+  line-height: 1.25;
+  font-weight: 650;
+  text-align: start;
+}
+.sheet-head h2:focus {
+  outline: none;
+}
+.sheet-head small {
+  display: block;
+}
+.sheet-icon {
+  display: block;
+  width: 36px;
+  height: 36px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--color-base-200);
+  color: var(--muted);
+  padding: 8px;
+}
+.sheet-head > .icon-button:first-child {
+  margin-inline: -4px;
+}
+.icon-button :is(svg, app-icon) {
+  width: 20px;
+  height: 20px;
+}
+.sheet-actions {
+  gap: 8px;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+}
+@media (max-width: 30rem) {
+  .modal-box {
+    --sheet-padding: 12px;
+  }
+}
+@container sheet (max-width: 21rem) {
+  .sheet-actions > .btn {
+    width: 100%;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  app-root *,
+  app-root *::before,
+  app-root *::after {
+    animation: none !important;
+    transition: none !important;
+  }
+}

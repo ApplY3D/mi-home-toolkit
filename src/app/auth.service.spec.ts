@@ -154,6 +154,81 @@ describe('desktop sign-in and devices', () => {
     expect(navigate).not.toHaveBeenCalled()
   })
 
+  it('dismisses an unfocused pinned tip so Escape cancels the incoming challenge', async () => {
+    const login = pending<Session>()
+    ipc.mockImplementation((command) => (command === 'login' ? login.promise : undefined))
+    const fixture = TestBed.createComponent(LoginPageComponent)
+    const page: HTMLElement = fixture.nativeElement
+    await fixture.whenStable()
+    fixture.componentInstance.form.setValue(credentials)
+    page.querySelector('form')!.requestSubmit()
+    const { attempt, prompts } = ipc.mock.calls[0][1] as Login
+    await fixture.whenStable()
+
+    // Clicking a button in macOS WebKit does not necessarily focus it.
+    const tip = page.querySelector<HTMLButtonElement>('button[aria-describedby=setup-tip]')!
+    tip.click()
+    await fixture.whenStable()
+    expect(document.activeElement).not.toBe(tip)
+    expect(page.querySelector('#setup-tip:not(.invisible)')).not.toBeNull()
+
+    prompts.onmessage({
+      attempt,
+      id: 1,
+      challenge: { kind: 'ChooseDelivery', options: ['Email', 'Sms'], default: 'Email' },
+    })
+    await fixture.whenStable()
+    const dialog = page.querySelector('dialog[open]')!
+    expect(page.querySelector('#setup-tip.invisible')).not.toBeNull()
+    const escape = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+    expect(dialog.dispatchEvent(escape)).toBe(true)
+    dialog.dispatchEvent(new Event('cancel', { cancelable: true }))
+    expect(ipc).toHaveBeenCalledWith('cancel_login', { attempt, promptId: 1 })
+    login.resolve(first)
+    await fixture.whenStable()
+    expect(page.querySelector('dialog')).toBeNull()
+  })
+
+  it('keeps sign-in actions in tab order and only submits the chosen delivery method', async () => {
+    const login = pending<Session>()
+    ipc.mockImplementation((command) => (command === 'login' ? login.promise : undefined))
+    const fixture = TestBed.createComponent(LoginPageComponent)
+    await fixture.whenStable()
+    const page: HTMLElement = fixture.nativeElement
+    fixture.componentInstance.form.setValue(credentials)
+    page.querySelector('form')!.requestSubmit()
+    const { attempt, prompts } = ipc.mock.calls[0][1] as Login
+    const challenge: Prompt['challenge'] = {
+      kind: 'ChooseDelivery',
+      options: ['Email', 'Sms'],
+      default: 'Email',
+    }
+    prompts.onmessage({ attempt, id: 1, challenge })
+    await fixture.whenStable()
+    const dialog = page.querySelector('dialog[open]')!
+    expect(
+      dialog.querySelector('#' + dialog.getAttribute('aria-labelledby'))?.textContent
+    ).toContain('Send a verification code')
+    const actions = Array.from(dialog.querySelectorAll('button'))
+    expect(actions.map((button) => button.textContent.trim())).toEqual([
+      'Cancel sign-in',
+      'SMS',
+      'Email (default)',
+    ])
+    expect(challenge.options).toEqual(['Email', 'Sms'])
+    expect(ipc).toHaveBeenCalledTimes(1)
+    actions[1].click()
+    await fixture.whenStable()
+    expect(ipc).toHaveBeenCalledWith('answer_challenge', {
+      attempt,
+      promptId: 1,
+      answer: { kind: 'Select', channel: 'Sms' },
+    })
+    expect(page.querySelector('dialog')).toBeNull()
+    login.resolve(first)
+    await fixture.whenStable()
+  })
+
   it('reconciles a native success that committed before cancellation without navigating', async () => {
     const delayed = pending<Session>()
     ipc.mockReturnValueOnce(delayed.promise).mockReturnValueOnce(first)
@@ -1445,7 +1520,43 @@ describe('desktop sign-in and devices', () => {
     await expect.poll(() => !!button(page, 'Turn on for 2 lights')).toBe(true)
   })
 
-  it('blocks Escape and duplicate confirmation, but a native close drops every unsent light', async () => {
+  it('keeps one sign-in tip open across hover, pointer and keyboard input', async () => {
+    auth.accounts.set([saved])
+    const fixture = TestBed.createComponent(LoginPageComponent)
+    await fixture.whenStable()
+    const page: HTMLElement = fixture.nativeElement
+    const [accounts, setup] = page.querySelectorAll<HTMLButtonElement>('app-help-tip button')
+    const visible = async () => {
+      await fixture.whenStable()
+      return Array.from(page.querySelectorAll('[role=tooltip]:not(.invisible)'), (tip) => tip.id)
+    }
+    accounts.click()
+    expect(await visible()).toEqual(['accounts-tip'])
+    setup.closest('app-help-tip')!.dispatchEvent(new MouseEvent('mouseenter'))
+    expect(await visible()).toEqual(['setup-tip'])
+    setup.click()
+    setup.querySelector('svg')!.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }))
+    expect(await visible()).toEqual(['setup-tip'])
+    accounts.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }))
+    expect(await visible()).toEqual([])
+    accounts.focus()
+    expect(await visible()).toEqual(['accounts-tip'])
+    const escape = () =>
+      accounts.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+      )
+    expect(escape()).toBe(false)
+    expect(await visible()).toEqual([])
+    expect(document.activeElement).toBe(accounts)
+    expect(escape()).toBe(true)
+    setup.focus()
+    expect(await visible()).toEqual(['setup-tip'])
+    setup.blur()
+    expect(await visible()).toEqual([])
+    expect(ipc).not.toHaveBeenCalled()
+  })
+
+  async function openThreeLightSetup() {
     const pendingWrite = pending<unknown>()
     ipc.mockImplementation((cmd) => {
       if (cmd === 'login') return first
@@ -1462,6 +1573,38 @@ describe('desktop sign-in and devices', () => {
     button(page, 'LAN control').click()
     await expect.poll(() => !!button(page, 'Turn on for 3 lights')).toBe(true)
     const dialog = page.querySelector<HTMLDialogElement>('app-lan-setup dialog')!
+    return { fixture, page, dialog, pendingWrite }
+  }
+
+  it('keeps focus in LAN setup after Stop while pending requests finish', async () => {
+    const { fixture, dialog, pendingWrite } = await openThreeLightSetup()
+    const tip = dialog.querySelector<HTMLButtonElement>('app-help-tip button')!
+    tip.focus()
+    await fixture.whenStable()
+    const escape = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+    expect(tip.dispatchEvent(escape)).toBe(false)
+    await fixture.whenStable()
+    expect(dialog.open).toBe(true)
+    expect(document.activeElement).toBe(tip)
+    button(dialog, 'Turn on for 3 lights').click()
+    await fixture.whenStable()
+    const status = dialog.querySelector('[role=status]')
+    const stop = button(dialog, 'Stop')
+    stop.focus()
+    stop.click()
+    stop.click()
+    await fixture.whenStable()
+    expect(stop.disabled).toBe(true)
+    expect(status?.textContent).toContain('Stopping')
+    expect(document.activeElement).toBe(status)
+    pendingWrite.resolve({ kind: 'Unknown' })
+    await expect.poll(() => !!button(dialog, 'Done')).toBe(true)
+    expect(document.activeElement).toBe(status)
+    expect(ipc.mock.calls.filter(([cmd]) => cmd === 'set_light')).toHaveLength(2)
+  })
+
+  it('blocks Escape and duplicate confirmation, but a native close drops every unsent light', async () => {
+    const { fixture, page, dialog, pendingWrite } = await openThreeLightSetup()
     const enable = button(dialog, 'Turn on for 3 lights')
     enable.click()
     enable.click()

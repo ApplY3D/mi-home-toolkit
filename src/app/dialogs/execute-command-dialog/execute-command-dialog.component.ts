@@ -15,6 +15,7 @@ import { CommandError } from '../../command'
 import { isGroup } from '../../card/device-view'
 import type { Device, ReadingService } from '../../types'
 import { MiService } from '../../mi.service'
+import { IconComponent } from '../../icon/icon.component'
 import { DialogDirective } from '../dialog.directive'
 
 @Component({
@@ -32,19 +33,21 @@ import { DialogDirective } from '../dialog.directive'
       @let busy = reply()?.status === 'pending';
       @let waiting = pendingDevices().includes(device()?.did ?? '');
       <form
-        class="modal-box device-sheet"
+        class="modal-box"
         [formGroup]="form"
         (submit)="$event.preventDefault(); executeCommand()"
         (keydown)="(!$event.repeat || $event.key !== 'Enter')"
       >
-        <h3 id="command-title" class="text-base font-semibold">
-          Raw command · {{ device()?.name }}
-        </h3>
-        <p class="device-warning">
-          Raw commands can change settings or make the device stop responding. Check the method and
-          parameters before sending.
+        <div class="sheet-head">
+          <app-icon icon="terminal" class="sheet-icon" />
+          <h2 id="command-title">
+            Raw command<small>{{ device()?.name }}</small>
+          </h2>
+        </div>
+        <p class="alert alert-warning">
+          Raw commands can change settings or make the device stop responding.
         </p>
-        <label class="block text-sm font-semibold">
+        <label class="field">
           Method
           <input
             type="text"
@@ -52,15 +55,15 @@ import { DialogDirective } from '../dialog.directive'
             required
             spellcheck="false"
             formControlName="method"
-            class="input mt-1 w-full font-mono font-normal"
+            class="input font-mono"
             autocomplete="off"
             [readonly]="busy"
           />
         </label>
-        <label class="block text-sm font-semibold">
+        <label class="field">
           Parameters (JSON)
           <textarea
-            class="textarea mt-1 block w-full resize-y font-mono font-normal"
+            class="textarea resize-y font-mono"
             formControlName="params"
             [attr.aria-invalid]="invalidJson()"
             (input)="invalidJson.set(false)"
@@ -87,11 +90,11 @@ import { DialogDirective } from '../dialog.directive'
             </button>
           </div>
         }
-        <label class="block text-sm" [hidden]="!reply()">
+        <label class="field" [hidden]="!reply()">
           Result
           <textarea
             readonly
-            class="textarea mt-1 block w-full resize-y font-mono font-normal"
+            class="textarea resize-y font-mono"
             [class.textarea-error]="reply()?.status === 'error'"
             [class.textarea-success]="reply()?.status === 'success'"
             spellcheck="false"
@@ -104,22 +107,18 @@ import { DialogDirective } from '../dialog.directive'
         @if (device() && blocked() && !waiting) {
           <p role="status">Device updating or changed. Reopen to send another command.</p>
         }
-        <div class="modal-action mt-0 flex-wrap">
+        <div class="sheet-actions">
+          <button type="button" class="btn" [disabled]="busy" (click)="close()">Close</button>
           <button
-            type="button"
-            class="btn btn-ghost disabled:text-base-content/60"
-            [disabled]="busy"
-            (click)="close()"
-          >
-            Close
-          </button>
-          <button
-            class="btn btn-primary disabled:text-base-content/60 aria-disabled:text-base-content/60"
+            class="btn btn-primary"
             type="submit"
             [disabled]="form.invalid"
             [attr.aria-disabled]="waiting || blocked()"
             [attr.aria-busy]="busy"
           >
+            @if (busy) {
+              <span class="loading loading-spinner size-4"></span>
+            }
             Send
           </button>
         </div>
@@ -127,7 +126,7 @@ import { DialogDirective } from '../dialog.directive'
     </dialog>
   `,
   changeDetection: ChangeDetectionStrategy.Eager,
-  imports: [DialogDirective, ReactiveFormsModule],
+  imports: [IconComponent, DialogDirective, ReactiveFormsModule],
 })
 export class ExecuteCommandDialogComponent {
   device = model<Device | null>(null)

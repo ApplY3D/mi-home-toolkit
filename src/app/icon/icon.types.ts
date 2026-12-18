@@ -7,3 +7,5 @@ export type Icon =
   | 'refresh'
   | 'login'
   | 'terminal'
+  | 'lan'
+  | 'server'

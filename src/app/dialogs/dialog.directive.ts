@@ -13,6 +13,7 @@ import {
   takeUntilDestroyed,
 } from '@angular/core/rxjs-interop'
 import { fromEvent, map, merge } from 'rxjs'
+import { HelpTipComponent } from './help-tip.component'
 
 @Directive({
   standalone: true,
@@ -36,7 +37,11 @@ export class DialogDirective {
     effect(() => {
       const isVisible = this.visible()
       const dialog = this.elementRef.nativeElement
-      isVisible ? dialog.showModal() : dialog.close()
+      if (isVisible) {
+        // A pinned tip may never get a focusout event in WebKit.
+        HelpTipComponent.dismissActive()
+        dialog.showModal()
+      } else dialog.close()
     })
 
     fromEvent(this.elementRef.nativeElement, 'click')

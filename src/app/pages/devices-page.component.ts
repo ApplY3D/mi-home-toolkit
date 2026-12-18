@@ -30,38 +30,22 @@ import { supportsLan } from '../card/device-view'
       <div class="mx-auto flex max-w-7xl flex-wrap items-center gap-1 px-3 py-2 sm:px-5">
         <button
           type="button"
-          class="btn btn-sm btn-ghost h-auto min-h-9 max-w-full px-2 whitespace-normal wrap-anywhere"
+          class="btn btn-ghost"
           aria-haspopup="dialog"
           (click)="changeCountryDialogVisible.set(true)"
         >
-          <svg
-            aria-hidden="true"
-            class="size-4 shrink-0"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="1.8"
-          >
-            <circle cx="12" cy="12" r="9" />
-            <ellipse cx="12" cy="12" rx="4" ry="9" />
-            <path d="M3 12h18" />
-          </svg>
+          <app-icon icon="server" class="size-4 shrink-0" />
           Server · {{ country() }}
           <app-chevron />
         </button>
         <nav aria-label="Account" class="flex max-w-full flex-wrap items-center gap-1 sm:ml-auto">
-          <a
-            routerLink="/login"
-            class="btn btn-sm btn-ghost h-auto min-h-9 max-w-full flex-wrap px-2 whitespace-normal"
-          >
+          <a routerLink="/login" class="btn btn-ghost flex-wrap">
             @if (authService.currentAccount(); as account) {
               <span class="font-normal tabular-nums">••••{{ account.suffix }}</span>
             }
             Switch account
           </a>
-          <button type="button" class="btn btn-sm h-9" (click)="authService.logout()">
-            Sign out
-          </button>
+          <button type="button" class="btn" (click)="authService.logout()">Sign out</button>
         </nav>
       </div>
     </header>
@@ -76,52 +60,47 @@ import { supportsLan } from '../card/device-view'
             </span>
           }
         </div>
-        <div class="flex flex-wrap gap-2">
+        <div class="flex min-w-0 flex-wrap gap-2">
           @if (hasLan()) {
             <button
               #lanButton
               type="button"
-              class="btn btn-sm h-9 bg-base-100"
+              class="btn"
               aria-haspopup="dialog"
               [disabled]="lanBlocked() || !!commands.pendingDevices().length"
               (click)="!lanBlocked() && lanRequested.set(true)"
             >
-              <svg
-                aria-hidden="true"
-                class="size-4"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="2"
-                stroke-linecap="round"
-              >
-                <path d="M3 10.5 12 4l9 6.5M8 15.5a5.5 5.5 0 0 1 8 0M10.4 18.3a2 2 0 0 1 3.2 0" />
-              </svg>
+              <app-icon icon="lan" class="size-4 shrink-0" />
               LAN control
             </button>
           }
           <button
             type="button"
-            class="btn btn-sm h-9 bg-base-100 aria-disabled:text-base-content/60"
+            class="btn"
             aria-label="Refresh devices"
             [attr.aria-disabled]="devicesQuery.isFetching()"
             [attr.aria-busy]="devicesQuery.isFetching()"
             (click)="!devicesQuery.isFetching() && devicesQuery.refetch()"
           >
             @if (devicesQuery.isFetching()) {
-              <span class="loading loading-spinner size-5"></span>
+              <span class="loading loading-spinner size-4"></span>
             } @else {
-              <app-icon class="size-5" icon="refresh" />
+              <app-icon class="size-4" icon="refresh" />
             }
             Refresh
           </button>
         </div>
       </div>
       @if (authService.notice(); as notice) {
-        <div role="alert" class="alert alert-warning wrap-anywhere">
+        <div role="alert" class="alert alert-warning">
           {{ notice }}
-          <button type="button" class="btn btn-sm" (click)="authService.notice.set('')">
-            Dismiss
+          <button
+            type="button"
+            class="icon-button"
+            aria-label="Dismiss"
+            (click)="authService.notice.set('')"
+          >
+            <span aria-hidden="true">✕</span>
           </button>
         </div>
       }

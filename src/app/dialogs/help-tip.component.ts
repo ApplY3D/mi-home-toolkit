@@ -1,4 +1,4 @@
-import { Component, input, signal } from '@angular/core'
+import { Component, ElementRef, inject, input, signal } from '@angular/core'
 
 @Component({
   selector: 'app-help-tip',
@@ -13,7 +13,7 @@ import { Component, input, signal } from '@angular/core'
   template: `
     <button
       type="button"
-      class="btn btn-circle btn-ghost btn-sm text-base-content/75"
+      class="icon-button"
       [attr.aria-label]="label()"
       [attr.aria-describedby]="tipId()"
       (focus)="show()"
@@ -45,9 +45,18 @@ export class HelpTipComponent {
   tipId = input.required<string>()
   label = input.required<string>()
   visible = signal(false)
+  private static active?: HelpTipComponent
+  private host = inject<ElementRef<HTMLElement>>(ElementRef).nativeElement
   private pinned = false
 
+  static dismissActive() {
+    HelpTipComponent.active?.dismiss()
+  }
+
   show() {
+    if (this.visible()) return
+    HelpTipComponent.dismissActive()
+    HelpTipComponent.active = this
     this.visible.set(true)
   }
 
@@ -64,6 +73,8 @@ export class HelpTipComponent {
   }
 
   dismiss() {
+    if (HelpTipComponent.active !== this) return
+    HelpTipComponent.active = undefined
     this.pinned = false
     this.visible.set(false)
   }
@@ -75,7 +86,10 @@ export class HelpTipComponent {
   }
 
   outside(event: Event) {
-    if (this.visible() && event.target instanceof Element && !event.target.closest('app-help-tip'))
-      this.dismiss()
+    if (event.target instanceof Node && !this.host.contains(event.target)) this.dismiss()
+  }
+
+  ngOnDestroy() {
+    this.dismiss()
   }
 }

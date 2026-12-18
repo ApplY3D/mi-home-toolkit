@@ -19,9 +19,7 @@ import { PropertyControlComponent } from './property-control.component'
           @let first = section.fields[0];
           @let heading = first.hint === 'Power' && granted(first);
           @if (section.fields.length > 1 || first !== view.power || view.sections.length > 1) {
-            <section
-              class="flex flex-col gap-1.5 not-first:border-t not-first:border-base-content/10 not-first:pt-3"
-            >
+            <section class="flex flex-col gap-1">
               @if (section.name && !heading) {
                 <h3 class="font-semibold">{{ section.name }}</h3>
               }
@@ -40,9 +38,7 @@ import { PropertyControlComponent } from './property-control.component'
           }
         }
         @if (view.snapshot.lights?.length) {
-          <p class="secondary">
-            Switch the light on to adjust it. Color and warmth can change the lighting mode.
-          </p>
+          <p class="secondary">Color and warmth can change the lighting mode.</p>
         }
       } @else {
         @if (card.onCard().length) {
@@ -110,7 +106,7 @@ import { PropertyControlComponent } from './property-control.component'
     @if (card.retry()) {
       <button
         type="button"
-        class="btn btn-sm min-h-10"
+        class="btn"
         [attr.aria-disabled]="card.busy()"
         (click)="card.refresh('manual')"
       >

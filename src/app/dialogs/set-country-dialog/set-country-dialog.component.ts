@@ -1,5 +1,6 @@
 import { ChangeDetectionStrategy, Component, computed, inject, model, signal } from '@angular/core'
 import { AuthService } from '../../auth.service'
+import { IconComponent } from '../../icon/icon.component'
 import { DialogDirective } from '../dialog.directive'
 import { MiService } from '../../mi.service'
 
@@ -15,44 +16,42 @@ import { MiService } from '../../mi.service'
       (onClose)="close(select)"
       (close)="!dialog.open && reset(select)"
     >
-      <form
-        class="modal-box min-w-0 max-w-sm p-4 sm:p-6"
-        (submit)="$event.preventDefault(); setCountry(select.value)"
-      >
-        <h3 id="country-title" class="mb-4 text-lg font-semibold">Server location</h3>
-        <select
-          #select
-          class="select w-full disabled:text-base-content/60"
-          aria-labelledby="country-title"
-          [disabled]="saving()"
-        >
+      <form class="modal-box" (submit)="$event.preventDefault(); setCountry(select.value)">
+        <div class="sheet-head">
+          <app-icon icon="server" class="sheet-icon" />
+          <h2 id="country-title">Server location</h2>
+        </div>
+        <select #select class="select" aria-labelledby="country-title" [disabled]="saving()">
           @for (country of countries(); track country[0]) {
             <option [value]="country[0]" [selected]="country[0] === authService.session()?.country">
               {{ country[1] }}
             </option>
           }
-          <option disabled>If not listed, try matching from above</option>
         </select>
         @if (status() === 'error') {
-          <p role="alert" class="mt-2 text-sm">Could not change server location.</p>
+          <p role="alert">Could not change server location.</p>
         }
         @if (status() === 'detached') {
-          <p role="status" class="mt-2 text-sm">A server change is still pending.</p>
+          <p role="status">A server change is still pending.</p>
         }
-        <div class="modal-action flex-wrap">
+        <div class="sheet-actions">
           <button
             type="button"
             (click)="close(select)"
             [disabled]="status() === 'pending'"
-            class="btn btn-ghost disabled:text-base-content/60"
+            class="btn"
           >
             Cancel
           </button>
           <button
-            class="btn btn-primary h-auto min-h-10 max-w-full whitespace-normal disabled:text-base-content/60"
+            class="btn btn-primary"
             type="submit"
+            [attr.aria-busy]="saving()"
             [disabled]="saving()"
           >
+            @if (saving()) {
+              <span class="loading loading-spinner size-4"></span>
+            }
             Change server
           </button>
         </div>
@@ -60,7 +59,7 @@ import { MiService } from '../../mi.service'
     </dialog>
   `,
   changeDetection: ChangeDetectionStrategy.Eager,
-  imports: [DialogDirective],
+  imports: [IconComponent, DialogDirective],
 })
 export class SetCountryDialogComponent {
   visible = model(false)
