@@ -1,4 +1,13 @@
-import { Component, computed, inject, input, output, resource, signal } from '@angular/core'
+import {
+  Component,
+  computed,
+  DestroyRef,
+  inject,
+  input,
+  output,
+  resource,
+  signal,
+} from '@angular/core'
 import { ChevronComponent, IconComponent } from '../icon/icon.component'
 import { MiService } from '../mi.service'
 import { platform } from '../platform/platform'
@@ -30,7 +39,9 @@ export class DeviceDetailsComponent {
   device = computed(() => this.card().device)
   url = computed(() => specUrl(this.device().model))
   openSpec = platform.openSpec
-  specLink = signal<'idle' | 'opening' | 'failed'>('idle')
+  specLink = signal<'idle' | 'opening' | 'slow' | 'failed'>('idle')
+  private slow?: ReturnType<typeof setTimeout>
+  private destroy = inject(DestroyRef)
   report = computed(() => {
     const view = this.card().view()
     return {
@@ -58,14 +69,24 @@ export class DeviceDetailsComponent {
   })
 
   async showSpec(event: MouseEvent) {
-    if (!this.openSpec || this.specLink() === 'opening' || event.detail > 1) return
+    const state = this.specLink()
+    if (!this.openSpec || state === 'opening' || state === 'slow' || event.detail > 1) return
     this.specLink.set('opening')
+    // Show progress only when the system is slow to hand the link over.
+    this.slow = setTimeout(() => this.specLink.set('slow'), 600)
+    let result: 'idle' | 'failed' = 'idle'
     try {
       await this.openSpec(this.device().model)
-      this.specLink.set('idle')
     } catch {
-      this.specLink.set('failed')
+      result = 'failed'
     }
+    clearTimeout(this.slow)
+    // A closed panel ignores the late outcome.
+    if (!this.destroy.destroyed) this.specLink.set(result)
+  }
+
+  ngOnDestroy() {
+    clearTimeout(this.slow)
   }
 
   async copyIp() {

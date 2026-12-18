@@ -193,14 +193,14 @@ import { IconComponent } from '../icon/icon.component'
         </button>
       } @else {
         <fieldset
-          class="flex min-w-0 flex-col gap-2"
+          class="flex min-w-0 flex-wrap gap-2"
           [disabled]="auth.loading() || !!auth.forgetting()"
         >
           <button
             [disabled]="form.invalid || auth.loading()"
             [attr.aria-busy]="auth.loading() && !auth.restoring()"
             type="submit"
-            class="btn btn-primary w-full"
+            class="btn btn-primary grow"
           >
             @if (auth.loading() && !auth.restoring()) {
               <span class="loading loading-spinner loading-xs"></span>
@@ -209,7 +209,7 @@ import { IconComponent } from '../icon/icon.component'
             }
             Sign in
           </button>
-          <button type="button" class="btn" (click)="chooseQr()">
+          <button type="button" class="btn grow" (click)="chooseQr()">
             Sign in with QR code
           </button>
         </fieldset>
@@ -221,8 +221,12 @@ import { IconComponent } from '../icon/icon.component'
             Cancel sign-in
           </button>
         } @else if (auth.session() && !auth.loading()) {
-          <a routerLink="/devices" class="btn btn-link">Return to devices</a>
-          <button type="button" class="btn" (click)="auth.logout()">Sign out</button>
+          <div class="flex flex-wrap gap-2">
+            <a routerLink="/devices" class="btn btn-link grow">Return to devices</a>
+            <button type="button" class="btn grow" (click)="auth.logout()">
+              Sign out
+            </button>
+          </div>
         }
       }
 

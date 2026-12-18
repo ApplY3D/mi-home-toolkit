@@ -157,6 +157,8 @@ struct Selection {
     entry: Arc<SpecEntry>,
     record: Arc<Record<Published>>,
     stale: bool,
+    // Only a side that actually failed to refresh can explain a fallback.
+    registry_stale: bool,
 }
 
 pub struct Catalog<S = ()> {
@@ -336,7 +338,7 @@ impl<S: Store> Catalog<S> {
             let index: Index = serde_json::from_slice(&body).map_err(|_| Failure::Transient)?;
             index.validate()
         });
-        let (index, stale) = registry
+        let (index, registry_stale) = registry
             .get(
                 mode,
                 || self.now(),
@@ -358,7 +360,7 @@ impl<S: Store> Catalog<S> {
             )
             .await?;
         let Some(release) = index.data.resolve(model, hint)? else {
-            return if stale || index.retry {
+            return if registry_stale || index.retry {
                 Err(Unavailable)
             } else {
                 Ok(None)
@@ -392,7 +394,7 @@ impl<S: Store> Catalog<S> {
             .await;
 
         // Never initiate a request based on stale release membership.
-        let (record, stale) = if stale {
+        let (record, stale) = if registry_stale {
             (entry.current().ok_or(Unavailable)?, true)
         } else {
             let load = self.refresh(slot, entry, async {
@@ -434,6 +436,7 @@ impl<S: Store> Catalog<S> {
             entry: shared,
             record,
             stale,
+            registry_stale,
         }))
     }
 }

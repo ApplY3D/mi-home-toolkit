@@ -1296,3 +1296,103 @@ async fn retry_rechecks_a_previously_verified_registry_before_reusing_a_restored
         assert!(calls[6..].iter().all(|r| r.method == HttpMethod::Get));
     }
 }
+
+// An hourly miss for another model can fail for its own reasons. A sibling
+// that reused the verified registry may still fall back when its own spec
+// refresh hits an outage, but it never receives a grant.
+#[tokio::test]
+async fn unrelated_registry_failure_leaves_a_sibling_spec_outage_read_only() {
+    use crate::miot::{ReadTarget, Readings};
+    let target = |did: &str, pin: Option<&str>| ReadTarget {
+        did: did.into(),
+        model: MODEL.into(),
+        spec_type: pin.map(Into::into),
+    };
+    for failure in ["not-found", "interrupted", "outage"] {
+        let store = FakeStore::default();
+        let mut pinned = device("d2", "Pinned", MODEL, true);
+        pinned["spec_type"] = json!(OLD);
+        let mi = authenticated(vec![
+            inventory(vec![device("d1", "Lamp", MODEL, true), pinned]),
+            response(200, INDEX),
+            response(200, SPEC),
+            response(200, &SPEC.replace(URN, OLD)),
+        ]);
+        mi.get_devices(None, Some("ru")).await.unwrap();
+        let boot = store.open(0);
+        boot.lookup(&mi.transport, MODEL, None).await.unwrap();
+        boot.lookup(&mi.transport, MODEL, Some(OLD)).await.unwrap();
+        mi.transport.finish();
+
+        // This process verifies the registry and the default release only.
+        let mut catalog = store.open(1);
+        for body in [INDEX, SPEC, ON] {
+            mi.transport.append_response(response(200, body));
+        }
+        let lamp = mi
+            .read_properties(&catalog, "ru", &target("d1", None), false, || true)
+            .await
+            .unwrap();
+        assert!(matches!(
+            lamp,
+            Readings::Available {
+                verify_spec: false,
+                ..
+            }
+        ));
+
+        catalog.clock = Some(START + 2 + 3600);
+        match failure {
+            "not-found" => mi.transport.append_response(response(404, "missing")),
+            "interrupted" => mi.transport.append_failure(TransportError::Response),
+            _ => mi.transport.append_response(response(503, "offline")),
+        }
+        assert!(catalog
+            .lookup(&mi.transport, "dummy.light.other", None)
+            .await
+            .is_err());
+
+        // The pinned spec was restored, so it needs its own GET.
+        mi.transport.append_response(response(503, "offline"));
+        mi.transport
+            .append_response(response(200, &ON.replace("d1", "d2")));
+        let view = mi
+            .read_properties(&catalog, "ru", &target("d2", Some(OLD)), false, || true)
+            .await
+            .unwrap();
+        assert_read_only(view);
+        mi.transport.append_response(response(200, ON));
+        let lamp = mi
+            .read_properties(&catalog, "ru", &target("d1", None), false, || true)
+            .await
+            .unwrap();
+        assert!(matches!(
+            lamp,
+            Readings::Available {
+                verify_spec: false,
+                ..
+            }
+        ));
+        let calls = mi.transport.finish();
+        assert_eq!(calls.len(), 7, "{failure}");
+        assert!(calls.iter().all(|call| !call.url.contains("/prop/set")));
+
+        // An explicit inspection refresh still invalidates the fallback.
+        catalog.clock = Some(START + 3 + 3600);
+        mi.transport.append_response(response(503, "offline"));
+        assert!(
+            catalog
+                .inspect(&mi.transport, MODEL, Some(OLD), true)
+                .await
+                .unwrap()
+                .unwrap()
+                .stale
+        );
+        let view = mi
+            .read_properties(&catalog, "ru", &target("d2", Some(OLD)), false, || true)
+            .await
+            .unwrap();
+        assert!(matches!(view, Readings::Stale), "{failure}");
+        mi.transport.finish();
+    }
+}

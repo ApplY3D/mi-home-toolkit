@@ -1,11 +1,13 @@
 import { signal } from '@angular/core'
+import { By } from '@angular/platform-browser'
 import { TestBed } from '@angular/core/testing'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { MiService } from '../mi.service'
 import { DeviceComponent } from './device.component'
 import { format } from './device-view'
 import { specUrl } from '../platform/spec-url'
-import { accessKey } from './device-details.component'
+import { accessKey, DeviceDetailsComponent } from './device-details.component'
+import { platform } from '../platform/platform'
 import { ReadQueue } from './read-queue'
 
 // Small synthetic examples of the granted and read-only rows for these models.
@@ -752,6 +754,46 @@ describe('device cards', () => {
     expect(mi.setProperty).toHaveBeenCalledTimes(1)
   })
 
+  it('rechecks a busy LAN once per conflict on renewal, never a failed one', async () => {
+    mi.readLanControl
+      .mockResolvedValueOnce({ kind: 'Busy' })
+      .mockResolvedValueOnce(lan)
+      .mockResolvedValueOnce({ kind: 'Busy' })
+      .mockResolvedValueOnce({ kind: 'Busy' })
+      .mockResolvedValue({ kind: 'Unavailable' })
+    const { host, advance } = await clockCard(true)
+    const lanState = () => host.querySelector('article app-lan-control')!.textContent
+    expect(lanState()).toContain('Busy')
+    await advance(271000)
+    expect(mi.readLanControl).toHaveBeenCalledTimes(2)
+    expect(host.querySelector('article [role=switch]')).not.toBeNull()
+    await advance(271000)
+    expect(lanState()).toContain('Busy')
+    await advance(271000)
+    await advance(810000)
+    expect(mi.getReadings).toHaveBeenCalledTimes(7)
+    expect(mi.readLanControl).toHaveBeenCalledTimes(4)
+    expect(lanState()).toContain('Busy')
+    expect(host.textContent).toContain('Retry status')
+    expect(mi.setLight).not.toHaveBeenCalled()
+    expect(mi.setProperty).not.toHaveBeenCalled()
+  })
+
+  it('gives a busy LAN-only card one renewal and no failed LAN check', async () => {
+    mi.getReadings.mockResolvedValue({ ...available, services: [] })
+    for (const kind of ['Busy', 'Unavailable']) {
+      mi.getReadings.mockClear()
+      mi.readLanControl.mockReset().mockResolvedValue({ kind })
+      const { advance, fixture } = await clockCard(true)
+      await advance(1200000)
+      const reads = kind === 'Busy' ? 2 : 1
+      expect(mi.getReadings).toHaveBeenCalledTimes(reads)
+      expect(mi.readLanControl).toHaveBeenCalledTimes(reads)
+      fixture.destroy()
+      vi.useRealTimers()
+    }
+  })
+
   it('reports a busy device without dropping a queued renewal or replaying the tap', async () => {
     const { host, find, advance } = await clockCard()
     const wait = pending()
@@ -819,7 +861,7 @@ describe('device cards', () => {
     await settle()
     expect(panel.querySelector('[data-key]')).toBe(first)
     expect(panel.querySelector('input,select,[role=switch]')).toBeNull()
-    button('Cancel').click()
+    button('Back').click()
     await settle()
     button('Retry status').click()
     await settle()
@@ -1419,6 +1461,302 @@ describe('device cards', () => {
     await escape()
     expect(document.activeElement).toBe(button('Device info'))
   })
+
+  it('offers Cancel only while the layout differs and discards it, keeping focus', async () => {
+    const { open, button, settle, find, fixture } = await render()
+    const panel = await open()
+    button('Edit card').click()
+    await settle()
+    const head = panel.querySelector<HTMLButtonElement>('app-shortcut-order .sheet-head button')!
+    expect(head.textContent?.trim()).toBe('Back')
+    expect(head.classList.contains('icon-button')).toBe(true)
+    const level = find('[data-key="2-2"]')
+    level.click()
+    await settle()
+    button('Full width').click()
+    await settle()
+    expect(head.textContent?.trim()).toBe('Cancel')
+    expect(head.classList.contains('btn')).toBe(true)
+    button('Auto').click()
+    await settle()
+    expect(panel.querySelector('app-shortcut-order .sheet-head button')).toBe(head)
+    expect(head.textContent?.trim()).toBe('Back')
+    find('[aria-label="Move earlier"]').click()
+    await settle()
+    head.focus()
+    expect(head.textContent?.trim()).toBe('Cancel')
+    head.click()
+    await settle()
+    expect(fixture.componentInstance.order()).toBeNull()
+    expect(document.activeElement).toBe(button('Edit card'))
+    button('Edit card').click()
+    await settle()
+    find('[data-key="2-2"]').click()
+    await settle()
+    find('[aria-label="Move earlier"]').click()
+    await settle()
+    button('Done').click()
+    await settle()
+    expect(fixture.componentInstance.order()?.[0]).toEqual({ key: '2-2' })
+    expect(mi.setProperty).not.toHaveBeenCalled()
+    expect(mi.setLight).not.toHaveBeenCalled()
+  })
+
+  it('treats a layout equal to the defaults as no choice', async () => {
+    const { open, button, settle, find, fixture } = await render()
+    const panel = await open()
+    button('Edit card').click()
+    await settle()
+    const resetShown = () =>
+      Array.from(panel.querySelectorAll('button')).some((b) => b.textContent.includes('Reset'))
+    find('[data-key="2-2"]').click()
+    await settle()
+    button('Auto').click()
+    await settle()
+    expect(resetShown()).toBe(false)
+    button('Full width').click()
+    await settle()
+    expect(resetShown()).toBe(true)
+    button('Auto').click()
+    await settle()
+    expect(resetShown()).toBe(false)
+    button('Done').click()
+    await settle()
+    expect(fixture.componentInstance.order()).toBeNull()
+  })
+
+  for (const removed of [['2-2'], ['Rgb', '2-2']]) {
+    it(
+      'keeps a choice of ' + (2 - removed.length) + ' while removed grants are missing',
+      async () => {
+        const { host, open, button, settle, find, fixture } = await render()
+        const order = () => fixture.componentInstance.order()
+        const head = () =>
+          host.querySelector('app-shortcut-order .sheet-head button')!.textContent!.trim()
+        const reset = () =>
+          Array.from(host.querySelectorAll('button')).some((b) => b.textContent.includes('Reset'))
+        const edit = async () => {
+          await open()
+          button('Edit card').click()
+          await settle()
+        }
+        const read = async (granted: boolean) => {
+          mi.getReadings.mockResolvedValue({
+            ...snapshot,
+            services: [
+              {
+                ...light,
+                properties: [
+                  light.properties[0],
+                  { ...brightness, control: granted || removed.length > 1 ? range : undefined },
+                  color,
+                ],
+              },
+            ],
+            lights: [
+              {
+                ...snapshot.lights[0],
+                control: granted || !removed.includes('Rgb') ? rgb : undefined,
+              },
+            ],
+          })
+          fixture.componentInstance.controls()!.refresh('manual')
+          await settle()
+        }
+        await edit()
+        for (const key of removed) {
+          find('[data-key="' + key + '"]').click()
+          await settle()
+          button('Remove').click()
+          await settle()
+        }
+        button('Done').click()
+        await settle()
+        const choice = order()
+        expect(choice).not.toBeNull()
+
+        // The defaults shrink to the choice. An unchanged Done keeps it.
+        await read(false)
+        await edit()
+        expect([head(), reset()]).toEqual(['Back', true])
+        button('Done').click()
+        await settle()
+        expect(order()).toEqual(choice)
+        await read(true)
+        expect(host.querySelector('article input[type=range]')).toBeNull()
+
+        // Reset is a real change even when it looks the same. Cancel keeps the choice.
+        await read(false)
+        await edit()
+        button('Reset to default').click()
+        await settle()
+        expect([head(), reset()]).toEqual(['Cancel', false])
+        button('Cancel').click()
+        await settle()
+        expect(order()).toEqual(choice)
+        button('Edit card').click()
+        await settle()
+        button('Reset to default').click()
+        await settle()
+        button('Done').click()
+        await settle()
+        expect(order()).toBeNull()
+        await read(true)
+        expect(host.querySelector('article input[type=range]')).not.toBeNull()
+      }
+    )
+  }
+
+  it('mirrors the card header in an inert preview', async () => {
+    const { open, button, settle, host } = await render()
+    const panel = await open()
+    button('Edit card').click()
+    await settle()
+    const preview = panel.querySelector('app-shortcut-order .device-card')!
+    const header = preview.firstElementChild!
+    expect(header.getAttribute('aria-hidden')).toBe('true')
+    expect(header.querySelector('.device-name app-chevron')).not.toBeNull()
+    expect(header.querySelector('.icon-button app-icon')).not.toBeNull()
+    expect(header.querySelector('button, a, input, [tabindex]')).toBeNull()
+    const calls = mi.getReadings.mock.calls.length
+    ;(header.querySelector('.icon-button') as HTMLElement).click()
+    await settle()
+    expect(mi.getReadings).toHaveBeenCalledTimes(calls)
+    expect(host.querySelector('article .device-name')!.textContent).toContain(
+      preview.querySelector('.device-name')!.textContent!.trim()
+    )
+  })
+
+  it('shows delayed, stable progress only for a slow desktop spec open', async () => {
+    const opening = pending()
+    const shell = vi
+      .spyOn(platform, 'openSpec')
+      .mockReturnValueOnce(opening.promise as Promise<void>)
+      .mockResolvedValueOnce(undefined)
+    const { open, button, settle, fixture } = await render()
+    const panel = await open()
+    button('Device info').click()
+    await settle()
+    const link = panel.querySelector<HTMLButtonElement>('.device-data button.link')!
+    const status = () => panel.querySelector('.device-data [role=status]')!.textContent!.trim()
+    const spinner = () => link.querySelector('.loading')
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    link.click()
+    fixture.detectChanges()
+    expect(link.getAttribute('aria-disabled')).toBe('true')
+    await vi.advanceTimersByTimeAsync(599)
+    fixture.detectChanges()
+    expect([link.getAttribute('aria-busy'), status(), spinner()]).toEqual(['false', '', null])
+    await vi.advanceTimersByTimeAsync(1)
+    fixture.detectChanges()
+    expect([link.getAttribute('aria-busy'), status()]).toEqual(['true', 'Opening the spec…'])
+    expect(spinner()).not.toBeNull()
+    expect(link.textContent).toContain('↗')
+    link.click()
+    expect(shell).toHaveBeenCalledTimes(1)
+    opening.resolve(undefined)
+    await vi.advanceTimersByTimeAsync(0)
+    fixture.detectChanges()
+    expect([link.getAttribute('aria-busy'), link.getAttribute('aria-disabled'), status()]).toEqual([
+      'false',
+      'false',
+      '',
+    ])
+    link.click()
+    await vi.advanceTimersByTimeAsync(1000)
+    fixture.detectChanges()
+    expect(shell).toHaveBeenCalledTimes(2)
+    expect([link.getAttribute('aria-busy'), status(), spinner()]).toEqual(['false', '', null])
+  })
+
+  for (const late of [false, true]) {
+    it(
+      'clears progress and retries after a ' + (late ? 'slow' : 'quick') + ' spec failure',
+      async () => {
+        let fail!: (error: unknown) => void
+        const failing = new Promise<void>((_, no) => (fail = no))
+        const shell = vi
+          .spyOn(platform, 'openSpec')
+          .mockReturnValueOnce(failing)
+          .mockResolvedValueOnce(undefined)
+        const { open, button, settle, fixture } = await render()
+        const panel = await open()
+        button('Device info').click()
+        await settle()
+        const link = panel.querySelector<HTMLButtonElement>('.device-data button.link')!
+        const state = () => {
+          fixture.detectChanges()
+          return {
+            busy: link.getAttribute('aria-busy'),
+            disabled: link.getAttribute('aria-disabled'),
+            status: panel.querySelector('.device-data [role=status]')!.textContent!.trim(),
+            alert: panel.querySelector('.device-data [role=alert]')?.textContent?.trim() ?? null,
+            spinner: !!link.querySelector('.loading'),
+          }
+        }
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+        const timers = vi.getTimerCount()
+        link.click()
+        await vi.advanceTimersByTimeAsync(late ? 700 : 100)
+        expect(state().busy).toBe(late ? 'true' : 'false')
+        fail(new Error('denied'))
+        await vi.advanceTimersByTimeAsync(0)
+        expect(state()).toEqual({
+          busy: 'false',
+          disabled: 'false',
+          status: '',
+          alert: 'Could not open the spec. Try again.',
+          spinner: false,
+        })
+        expect(vi.getTimerCount()).toBe(timers)
+        link.click()
+        await vi.advanceTimersByTimeAsync(0)
+        expect(shell).toHaveBeenCalledTimes(2)
+        expect(state()).toEqual({
+          busy: 'false',
+          disabled: 'false',
+          status: '',
+          alert: null,
+          spinner: false,
+        })
+        expect(vi.getTimerCount()).toBe(timers)
+      }
+    )
+  }
+
+  for (const end of ['Back', 'teardown']) {
+    for (const outcome of ['resolve', 'reject']) {
+      it('drops a pending spec open on ' + end + ' and ignores its late ' + outcome, async () => {
+        let finish!: (ok: boolean) => void
+        const opening = new Promise<void>((yes, no) => (finish = (ok) => (ok ? yes() : no())))
+        const shell = vi.spyOn(platform, 'openSpec').mockReturnValue(opening)
+        const { open, button, settle, fixture } = await render()
+        await open()
+        button('Device info').click()
+        await settle()
+        const details = fixture.debugElement.query(By.directive(DeviceDetailsComponent))
+          .componentInstance as DeviceDetailsComponent
+        const link = fixture.nativeElement.querySelector('.device-data button.link')
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+        const set = vi.spyOn(globalThis, 'setTimeout')
+        const clear = vi.spyOn(globalThis, 'clearTimeout')
+        link.click()
+        const slow = set.mock.results[set.mock.calls.findIndex(([, ms]) => ms === 600)].value
+        expect(clear).not.toHaveBeenCalledWith(slow)
+        if (end === 'Back') {
+          button('Back').click()
+          fixture.detectChanges()
+          expect(fixture.nativeElement.querySelector('app-device-details')).toBeNull()
+        } else fixture.destroy()
+        expect(clear).toHaveBeenCalledWith(slow)
+        await vi.advanceTimersByTimeAsync(1000)
+        finish(outcome === 'resolve')
+        await vi.advanceTimersByTimeAsync(0)
+        expect(details.specLink()).toBe('opening')
+        expect(shell).toHaveBeenCalledTimes(1)
+      })
+    }
+  }
 
   it('lifts only the current shortcut after a stationary touch, before any movement', async () => {
     const { open, button, settle, find } = await render()

@@ -1,23 +1,40 @@
 @let device = card().device;
 @let list = tiles();
+@let edited = changed();
 <div class="sheet-head">
-  <button class="icon-button" type="button" title="Cancel" (click)="cancelled.emit()">
-    <app-chevron class="rotate-90" /><span class="sr-only">Cancel</span>
+  <!-- One element keeps focus when the label changes. -->
+  <button
+    type="button"
+    [class]="edited ? 'btn btn-ghost' : 'icon-button'"
+    [attr.title]="edited ? null : 'Back'"
+    (click)="cancelled.emit()"
+  >
+    @if (edited) {
+      Cancel
+    } @else {
+      <app-chevron class="rotate-90" /><span class="sr-only">Back</span>
+    }
   </button>
   <h2 tabindex="-1">
     Edit card<small>{{ device.name }}</small>
   </h2>
-  <button type="button" class="btn btn-primary" (click)="saved.emit(draft())">Done</button>
+  <button type="button" class="btn btn-primary" (click)="saved.emit(choice())">Done</button>
 </div>
 <div class="shortcut-preview">
   <p class="secondary mb-1.5">Preview</p>
   <div class="device-card">
-    <div class="device-opener" aria-hidden="true">
-      <app-device-thumbnail [iconOnly]="true" [device]="device" [powered]="view.lit" />
-      <span class="min-w-0 grow">
-        <span class="device-name">{{ device.name }}</span>
-        <span class="secondary">{{ view.summary || 'Online' }}</span>
-      </span>
+    <!-- The saved card's header geometry, without its buttons. -->
+    <div class="pointer-events-none flex items-center gap-1" aria-hidden="true">
+      <div class="device-opener min-w-0 grow">
+        <app-device-thumbnail [iconOnly]="true" [device]="device" [powered]="view.lit" />
+        <span class="min-w-0">
+          <span class="device-name">
+            {{ device.name }} <app-chevron class="shrink-0 -rotate-90" />
+          </span>
+          <span class="secondary">{{ view.summary || 'Online' }}</span>
+        </span>
+      </div>
+      <span class="icon-button"><app-icon class="size-[18px]" icon="refresh" /></span>
       @if (view.power) {
         <app-tile-face class="power-button" [disc]="true" [field]="view.power" />
       }
@@ -55,11 +72,10 @@
         >
           <app-tile-face [field]="field" [wide]="!!item.full" aria-hidden="true" />
           @if (selected === field) {
-            <span
-              class="checkbox absolute -top-[8px] end-0 rounded-full"
-              aria-hidden="true"
-              aria-checked="true"
-            ></span>
+            <svg class="pick-mark" viewBox="0 0 14 14" aria-hidden="true">
+              <circle cx="7" cy="7" r="6.1" />
+              <path d="M4 7.2 6.1 9.3 10 5.2" />
+            </svg>
           }
         </button>
       }
@@ -203,7 +219,7 @@
   }
 </div>
 <div class="flex flex-wrap items-center gap-2">
-  @if (draft() !== null) {
+  @if (choice() !== null) {
     <button type="button" class="btn btn-ghost" (click)="reset()">Reset to default</button>
   }
   <span class="secondary">Kept until you leave Devices</span>
