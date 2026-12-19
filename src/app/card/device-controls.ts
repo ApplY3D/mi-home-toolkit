@@ -80,6 +80,64 @@ function rows(device: Device, snapshot: Snapshot) {
   ]
 }
 
+// A fresh cloud ticket alone cannot confirm that the local adjustment still
+// makes sense. Like the local check, include settings from every service.
+const settings = new Set<Reading['hint']>([
+  'Power',
+  'Mode',
+  'Speed',
+  'Brightness',
+  'Temperature',
+  'Rgb',
+])
+
+const speedDependencies = new Set<Reading['hint']>(['Power', 'Mode'])
+
+function sameSettings(
+  before: Snapshot,
+  after: Snapshot,
+  hints = settings,
+  choices?: ReadonlyMap<string, Choice>
+) {
+  const controls = (data: Snapshot) =>
+    new Map(
+      data.services.flatMap(({ siid, properties }) =>
+        properties
+          .filter((row) => hints.has(row.hint))
+          .map((row) => [`${siid}-${row.piid}`, row] as const)
+      )
+    )
+  const old = controls(before)
+  const current = controls(after)
+  if (!old.size || old.size !== current.size) return false
+  for (const [key, { hint, state }] of old) {
+    const next = current.get(key)
+    if (state.kind !== 'Value' || next?.state.kind !== 'Value' || hint !== next.hint) return false
+    // A readback of our own mode change can accompany a newer speed choice.
+    if (state.value !== next.state.value && choices?.get(key)?.sent !== next.state.value)
+      return false
+  }
+  return true
+}
+
+// Classic bulbs switch from named local fields to a mix of MIoT and named
+// cloud fields. Only carry an adjustment if that same setting is unchanged.
+function sameLightSetting(before: Snapshot, field: Field, power?: Field) {
+  if (field.key === 'Power') return true
+  const on = power?.reported.state
+  const old = before.lights?.find((row) => row.field === field.key)?.state
+  const now = field.reported.state
+  return (
+    on?.kind === 'Value' &&
+    on.value === true &&
+    power?.reported.control?.domain.kind === 'Toggle' &&
+    (!field.published || !power.published || field.service === power.service) &&
+    old?.kind === 'Value' &&
+    now.kind === 'Value' &&
+    old.value === now.value
+  )
+}
+
 // Paint the chosen values over the report. Grants still follow the report.
 function showing(device: Device, data: Snapshot, choices: ReadonlyMap<string, Choice>) {
   const reported = new Map(choices.size ? rows(device, data) : [])
@@ -219,6 +277,7 @@ export class DeviceControls {
   private unread = false
   // The bulb reported a change that no read has shown yet.
   private changed = false
+  private localVerified = false
   private gathering?: ReturnType<typeof setTimeout>
   private info = false
   // A finished read waits here for the end of a gesture.
@@ -274,6 +333,7 @@ export class DeviceControls {
   }
 
   invalidate() {
+    this.localVerified = false
     this.stop()
     this.stale.set(false)
     this.queue.forget(this.device.did)
@@ -365,8 +425,11 @@ export class DeviceControls {
 
   // Only poll MIoT devices after they prove local support. Otherwise each
   // timer tick could also cause a cloud read for an unsupported device.
+  // After a failure, allow a slower retry while the card stays visible.
   bulbChanged() {
-    if (!localBulb(this.device) && this.local() !== 'Active') return
+    if (!localBulb(this.device) && this.local() !== 'Active') {
+      if (!this.localVerified || (this.stamp?.age() ?? 0) < 90_000) return
+    }
     this.changed = true
     this.gathering ??= setTimeout(() => {
       this.gathering = undefined
@@ -532,9 +595,11 @@ export class DeviceControls {
           this.grants.set(key, { ticket: control.ticket, value: state.value, stored })
       }
     if (offline || this.lanStamp?.revision !== stamp.revision) this.forgetLan()
+    if (data?.kind === 'Available' && data.local === 'Active') this.localVerified = true
+    const previous = this.readings()
     this.readings.set(data)
     this.queue.remember(this.device, this.scope(), data)
-    this.reconcile()
+    this.reconcile(previous)
   }
 
   // Once enabled, only Device info needs a fresh ticket to turn it off.
@@ -552,6 +617,7 @@ export class DeviceControls {
 
   // Two renewals: nothing from either side survives.
   private expired() {
+    this.localVerified = false
     this.retire()
     this.unread = false
     this.queue.forget(this.device.did)
@@ -626,10 +692,23 @@ export class DeviceControls {
   }
 
   // Compare every choice with the actual reported rows. Nothing is resent.
-  private reconcile() {
+  private reconcile(previous: Readings | null | undefined) {
     const view = this.reported()
     if (!view) return this.giveUp()
     const fields = new Map(view.sections.flatMap((s) => s.fields).map((f) => [f.key, f]))
+    const stillApplies = (field: Field) => {
+      if (previous?.kind !== 'Available' || previous.local !== 'Active') return true
+      if (view.snapshot.local !== 'Active')
+        return localBulb(this.device)
+          ? sameLightSetting(previous, field, fields.get('Power'))
+          : sameSettings(previous, view.snapshot)
+      // Reads are held during a gesture. The previous report is still the
+      // one the user chose against, even when the poll finished mid-drag.
+      return (
+        field.hint !== 'Speed' ||
+        sameSettings(previous, view.snapshot, speedDependencies, this.choices())
+      )
+    }
     const next = new Map(this.choices())
     const dropped: Choice[] = []
     for (const [key, choice] of next) {
@@ -645,7 +724,10 @@ export class DeviceControls {
       const shown = state.value === choice.sent && !stored
       const sent = shown ? undefined : choice.sent
       if (sent === undefined && state.value === choice.value && !stored) next.delete(key)
-      else if (sent !== choice.value && (field.passive || !this.grants.has(key))) {
+      else if (
+        sent !== choice.value &&
+        (field.passive || !this.grants.has(key) || !stillApplies(field))
+      ) {
         // The new report no longer permits the queued change. Do not loop
         // looking for a grant or apply an adjustment to a light now off.
         next.delete(key)
@@ -653,6 +735,8 @@ export class DeviceControls {
       } else if (sent !== choice.sent) next.set(key, { ...choice, sent })
     }
     this.choices.set(next)
+    if (!Array.from(next.values()).some((choice) => choice.sent !== undefined))
+      clearTimeout(this.limit)
     if (dropped.length) this.message.set(this.outcome(dropped))
   }
 

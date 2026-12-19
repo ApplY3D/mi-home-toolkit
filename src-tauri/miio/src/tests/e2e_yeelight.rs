@@ -656,6 +656,33 @@ fn color5_spec(mi: &Client, rows: Value) {
 }
 
 #[tokio::test]
+async fn color5_supplementary_off_vetoes_adjustments_but_keeps_the_switch() {
+    let (mi, catalog) = setup(BULB).await;
+    color5_spec(
+        &mi,
+        json!([
+            {"did":"100000001","siid":2,"piid":1,"code":0,"value":true},
+            {"did":"100000001","siid":2,"piid":2,"code":0,"value":64},
+            {"did":"100000001","siid":2,"piid":3,"code":0,"value":4000}
+        ]),
+    );
+    mi.transport
+        .append_response(response(200, r#"{"code":0,"result":["65280","off"]}"#));
+    let view = mi
+        .read_properties(&catalog, "ru", &target(BULB), false, || true)
+        .await
+        .unwrap();
+    let view = serde_json::to_value(view).unwrap();
+    let props = &view["services"][0]["properties"];
+    assert!(props[0]["control"]["ticket"].is_string());
+    assert_eq!(props[1]["state"]["value"], 64);
+    assert!(props[1].get("control").is_none());
+    assert!(props[2].get("control").is_none());
+    assert!(view["lights"][0].get("control").is_none());
+    assert_eq!(mi.transport.finish().len(), 5);
+}
+
+#[tokio::test]
 async fn standard_controls_stay_with_miot_and_switching_power_retires_legacy_adjustments() {
     let (mi, catalog) = setup(BULB).await;
     color5_spec(

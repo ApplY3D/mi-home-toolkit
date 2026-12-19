@@ -504,6 +504,42 @@ describe('a bulb that answers at home', () => {
     expect(card().pending()).toBe(false)
   })
 
+  it.each([
+    { power: null, brightness: 64, sends: 0 },
+    { power: false, brightness: 64, sends: 0 },
+    { power: true, brightness: 89, sends: 0 },
+    { power: true, brightness: 50, sends: 0 },
+    { power: true, brightness: 64, sends: 1 },
+  ])(
+    'checks classic fallback at power $power and brightness $brightness',
+    async ({ power, brightness, sends }) => {
+      const { write, advance, card } = await render()
+      house.home = false
+      house.set({ Brightness: brightness, Temperature: 3500, Power: power ?? true })
+      const read = house.getReadings.getMockImplementation()!
+      house.getReadings.mockImplementationOnce(async () => {
+        const view = await read()
+        if (power === null && view.kind === 'Available')
+          view.services[0].properties[0].state = { kind: 'Unavailable' }
+        return view
+      })
+      write('Brightness', 50)
+      await advance(20_000)
+      expect(house.setProperty).toHaveBeenCalledTimes(sends)
+      expect(card().pending()).toBe(false)
+      if (!sends && brightness !== 50) expect(card().message()).toContain('not sent')
+    }
+  )
+
+  it('keeps a deliberate power-on through fallback from an off report', async () => {
+    house.set({ Power: false })
+    const { write, advance } = await render()
+    house.home = false
+    write('Power', true)
+    await advance(20_000)
+    expect(house.sent).toEqual(['cloud Power true'])
+  })
+
   for (const during of ['send', 'read'] as const) {
     it('sends only the newer choice if it arrives during the fallback ' + during, async () => {
       const { write, advance } = await render()
@@ -917,6 +953,202 @@ describe('a bulb that answers at home', () => {
     expect(field('Power').reported.state).toMatchObject({ value: true })
     expect(card().pending()).toBe(false)
   })
+
+  const fanDevice = { ...bulb, model: 'example.fan.wifi', lanControl: false }
+  const fanReport = (
+    local: 'Active' | 'Standby',
+    on: boolean | null,
+    mode: number,
+    speed: number
+  ): Extract<Readings, { kind: 'Available' }> => ({
+    kind: 'Available',
+    local,
+    truncated: false,
+    verifySpec: false,
+    services: [
+      {
+        siid: 7,
+        label: 'Fan',
+        properties: [
+          {
+            piid: 4,
+            label: 'Power',
+            hint: 'Power',
+            format: 'bool',
+            unit: null,
+            state:
+              on === null ? { kind: 'Unavailable' } : { kind: 'Value', value: on, choice: null },
+          },
+          {
+            piid: 9,
+            label: 'Speed',
+            hint: 'Speed',
+            format: 'uint8',
+            unit: null,
+            state: { kind: 'Value', value: speed, choice: null },
+            control: { ticket: local, domain: { kind: 'Range', min: 1, max: 4, step: 1 } },
+          },
+          {
+            piid: 10,
+            label: 'Mode',
+            hint: 'Mode',
+            format: 'uint8',
+            unit: null,
+            state: { kind: 'Value', value: mode, choice: null },
+          },
+        ],
+      },
+    ],
+  })
+
+  it.each([
+    { power: true, mode: 2, speed: 1, held: false, sends: 0 },
+    { power: true, mode: 2, speed: 1, held: true, sends: 0 },
+    { power: false, mode: 1, speed: 1, held: true, sends: 0 },
+    { power: true, mode: 1, speed: 2, held: true, sends: 1 },
+    { power: true, mode: 1, speed: 1, held: false, sends: 1 },
+  ])(
+    'checks fan speed across a local poll (power $power, mode $mode, speed $speed, held $held)',
+    async ({ power, mode, speed, held, sends }) => {
+      const home = fanReport('Active', true, 1, 1)
+      const next = fanReport('Active', power, mode, speed)
+      next.services[0].properties[1].control!.ticket = 'fresh'
+      let resolve!: (view: Readings) => void
+      const poll = new Promise<Readings>((yes) => (resolve = yes))
+      house.getReadings
+        .mockResolvedValueOnce(home)
+        .mockReturnValueOnce(poll)
+        .mockResolvedValue(next)
+      house.setProperty.mockResolvedValue({ kind: 'Rejected' } as WriteResult)
+      const { host, open, advance, card } = await render(fanDevice)
+      await open()
+      changed()
+      await advance(250)
+      expect(house.getReadings).toHaveBeenCalledTimes(2)
+      const input = host.querySelector<HTMLInputElement>('dialog input[type=range]')!
+      const pointer = { pointerId: 4, isPrimary: true, button: 0, bubbles: true }
+      input.dispatchEvent(new PointerEvent('pointerdown', pointer))
+      input.value = '3'
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+      if (held) {
+        resolve(next)
+        await advance()
+      }
+      input.dispatchEvent(new PointerEvent('pointerup', pointer))
+      input.dispatchEvent(new Event('change', { bubbles: true }))
+      if (!held) resolve(next)
+      await advance()
+      expect(house.setProperty).toHaveBeenCalledTimes(sends)
+      if (sends) expect(house.setProperty).toHaveBeenCalledWith(fanDevice, 7, 9, 'fresh', 3)
+      else expect(card().message()).toContain('not sent')
+    }
+  )
+
+  it('keeps the newest speed after the fan confirms our mode change', async () => {
+    const home = fanReport('Active', true, 1, 1)
+    home.services[0].properties[2].control = {
+      ticket: 'mode',
+      domain: {
+        kind: 'Choice',
+        options: [
+          { value: 1, label: 'Normal' },
+          { value: 2, label: 'Sleep' },
+        ],
+      },
+    }
+    const next = fanReport('Active', true, 2, 1)
+    next.services[0].properties[1].control!.ticket = 'fresh'
+    house.getReadings.mockResolvedValueOnce(home).mockResolvedValue(next)
+    house.setProperty
+      .mockResolvedValueOnce({
+        kind: 'Acknowledged',
+        pending: false,
+        check: { kind: 'Matched', state: { kind: 'Value', value: 2, choice: 'Sleep' } },
+        view: next,
+      } as WriteResult)
+      .mockResolvedValue({ kind: 'Rejected' } as WriteResult)
+    const { write, advance } = await render(fanDevice)
+    write('Mode', 2)
+    write('Speed', 3)
+    write('Speed', 4)
+    await advance()
+    expect(house.setProperty.mock.calls).toEqual([
+      [fanDevice, 7, 10, 'mode', 2],
+      [fanDevice, 7, 9, 'fresh', 4],
+    ])
+  })
+
+  it.each([
+    { power: true, mode: 1, speed: 1, split: false, sends: 2 },
+    { power: false, mode: 1, speed: 1, split: false, sends: 1 },
+    { power: null, mode: 1, speed: 1, split: false, sends: 1 },
+    { power: true, mode: 2, speed: 1, split: false, sends: 1 },
+    { power: true, mode: 1, speed: 2, split: false, sends: 1 },
+    { power: true, mode: 1, speed: 1, split: true, sends: 2 },
+    { power: true, mode: 2, speed: 1, split: true, sends: 1 },
+  ])(
+    'checks the fan before fallback (power $power, mode $mode, speed $speed, split $split)',
+    async ({ power, mode, speed, sends, split }) => {
+      const home = fanReport('Active', true, 1, 1)
+      const cloud = fanReport('Standby', power, mode, speed)
+      // A second fan service can hold the device's only mode setting.
+      if (split) {
+        for (const view of [home, cloud]) {
+          const mode = view.services[0].properties.pop()!
+          view.services.push({ siid: 8, label: 'Fan settings', properties: [mode] })
+        }
+      }
+      house.getReadings.mockResolvedValueOnce(home).mockResolvedValue(cloud)
+      house.setProperty
+        .mockResolvedValueOnce({ kind: 'Unsent' } as WriteResult)
+        .mockResolvedValue({ kind: 'Rejected' } as WriteResult)
+      const { write, advance, card } = await render(fanDevice)
+      write('Speed', 3)
+      await advance(20_000)
+      expect(house.setProperty).toHaveBeenCalledTimes(sends)
+      expect(house.setProperty).toHaveBeenNthCalledWith(1, fanDevice, 7, 9, 'Active', 3)
+      if (sends === 2)
+        expect(house.setProperty).toHaveBeenNthCalledWith(2, fanDevice, 7, 9, 'Standby', 3)
+      else expect(card().message()).toContain('not sent')
+    }
+  )
+
+  it.each([true, false])(
+    'rechecks a proven device after a failed local read (LAN only: %s)',
+    async (only) => {
+      house.lanOnly.set(only)
+      const device = { ...bulb, model: 'example.fan.wifi', lanControl: false }
+      const active: Readings = {
+        kind: 'Available',
+        local: 'Active',
+        truncated: false,
+        verifySpec: false,
+        services: [],
+      }
+      house.getReadings.mockResolvedValueOnce(active)
+      if (only) house.getReadings.mockResolvedValueOnce({ kind: 'LanOnly', local: 'Standby' })
+      else house.getReadings.mockRejectedValueOnce(Error('read error'))
+      house.getReadings.mockResolvedValue(active)
+      const { card, advance, show } = await render(device)
+      expect(card().local()).toBe('Active')
+      changed()
+      await advance(300)
+      expect(card().local()).not.toBe('Active')
+      await advance(60_000)
+      changed()
+      await advance(300)
+      expect(house.getReadings).toHaveBeenCalledTimes(2)
+      await advance(30_000)
+      changed()
+      await advance(300)
+      expect(house.getReadings).toHaveBeenCalledTimes(3)
+      expect(card().local()).toBe('Active')
+      show(false)
+      changed()
+      await advance(90_000)
+      expect(house.getReadings).toHaveBeenCalledTimes(3)
+    }
+  )
 
   describe('with LAN only', () => {
     const start = async (device: Partial<Device> = {}) => {

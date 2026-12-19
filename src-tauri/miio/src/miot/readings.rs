@@ -527,7 +527,7 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
             };
             if !fields.is_empty() {
                 let reply = self
-                    .read_lights(country, target, &fields, &mut snapshot)
+                    .read_lights(country, target, &fields, &mut snapshot, &mut services)
                     .await;
                 if !device_current() || !snapshot.eligible(catalog, target) {
                     return Ok(Readings::Stale);

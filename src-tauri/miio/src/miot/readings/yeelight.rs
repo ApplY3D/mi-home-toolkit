@@ -365,6 +365,7 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
         target: &ReadTarget,
         fields: &[LightField],
         snapshot: &mut Snapshot,
+        services: &mut [super::ReadingService],
     ) -> anyhow::Result<Vec<LightReading>> {
         // A setting can only be changed on a known-on channel. Read its
         // power even when the switch belongs to MIoT.
@@ -386,6 +387,18 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
             let index = plan.iter().position(|p| *p == field)?;
             field.parse(&target.model, raw.get(index)?)
         };
+        // These single-channel bulbs can report MIoT power and named power
+        // in separate replies. A later off vetoes adjustments on both paths.
+        if color_bulb(&target.model) && read(Power) == Some(Value::Bool(false)) {
+            for service in services {
+                for row in &mut service.properties {
+                    if matches!(row.hint, Some("Brightness" | "Temperature" | "Rgb")) {
+                        snapshot.grants.remove(&(service.siid, row.piid));
+                        row.control = None;
+                    }
+                }
+            }
+        }
         Ok(fields
             .iter()
             .map(|&field| {
