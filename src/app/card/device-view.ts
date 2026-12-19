@@ -33,6 +33,13 @@ const names = {
   Rgb: 'Color',
   Mode: 'Mode',
   Speed: 'Speed',
+  TemperatureUnit: 'Temperature unit',
+  TargetHumidity: 'Target humidity',
+  Light: 'Light',
+  Indicator: 'Indicator light',
+  IndicatorBrightness: 'Indicator brightness',
+  Display: 'Display',
+  DisplayBrightness: 'Display brightness',
   AirTemperature: 'Temperature',
   Humidity: 'Humidity',
   Battery: 'Battery',
@@ -64,6 +71,9 @@ const units = new Map([
   ['minute', ' min'],
   ['minutes', ' min'],
   ['hour', ' h'],
+  ['hours', ' h'],
+  ['pascal', ' Pa'],
+  ['μg/m3', ' μg/m³'],
 ])
 
 function suffix(unit: string | null) {
@@ -130,6 +140,7 @@ export const localBulb = (device: Device) => answersAtHome(device) && classic.ha
 const named = new Set(['Power', 'Brightness', 'Temperature', 'Rgb'])
 export function rowKey(device: Device, snapshot: Snapshot, siid: number, { piid, hint }: Reading) {
   return (localBulb(device) || device.model === 'yeelink.light.color5') &&
+    !snapshot.truncated &&
     hint &&
     named.has(hint) &&
     !snapshot.lights?.some((light) => light.field === hint) &&
@@ -181,6 +192,7 @@ export function shortcutLabel(field: Field) {
     return field.channel === 'Ambient' || field.channel === 'Main'
       ? field.channel + ' light'
       : field.channel + ' power'
+  if (field.hint === 'Measurement') return field.channel + ' · ' + field.label
   return field.channel + ' ' + field.label.toLowerCase()
 }
 
@@ -224,23 +236,45 @@ function groupReport(data: Snapshot): Snapshot {
   }
 }
 
-const order: Reading['hint'][] = ['Power', 'Brightness', 'Temperature', 'Rgb', 'Speed', 'Mode']
+// These rows remain settings even when the current report is read-only.
+export const settings: Reading['hint'][] = [
+  'Power',
+  'Brightness',
+  'Temperature',
+  'Rgb',
+  'Speed',
+  'Mode',
+  'Relay',
+  'TemperatureUnit',
+  'TargetHumidity',
+  'Light',
+  'Indicator',
+  'IndicatorBrightness',
+  'Display',
+  'DisplayBrightness',
+]
 function rank(field: Field) {
-  const i = order.indexOf(field.hint)
-  return i < 0 ? order.length : i
+  const i = settings.indexOf(field.hint)
+  return i < 0 ? settings.length : i
 }
 
 function channelName(snapshot: Snapshot, service: Snapshot['services'][number]) {
+  const normalize = (text = '') => text.trim().replace(/\s+/g, ' ').toLowerCase()
   const label = service.label?.trim()
-  if (label && !snapshot.services.some((s) => s !== service && s.label?.trim() === label))
-    return label
-  return (label || 'Service') + ' ' + service.siid
+  const used = (name: string) =>
+    snapshot.services.some((s) => s !== service && normalize(s.label) === normalize(name))
+  if (label && !used(label)) return label
+  let name = (label || 'Service') + ' ' + service.siid
+  // A published name can itself be “Switch 3”.
+  while (used(name)) name += ' · ' + service.siid
+  return name
 }
 
 function switchSummary(switches: Field[]) {
   return switches
     .map((field) => {
-      const label = field.channel || (switches.length > 1 ? field.label : '')
+      const label =
+        field.channel || (switches.length > 1 || field.hint === 'Relay' ? field.label : '')
       const value = switchValue(field)
       const text = value === undefined ? 'State unavailable' : value ? 'On' : 'Off'
       return label ? label + ' ' + text.toLowerCase() : text
@@ -255,9 +289,11 @@ function sectionsFor(device: Device, snapshot: Snapshot, painted: Painted) {
   const active = snapshot.services
     .filter((s) => s.properties.some((p) => p.hint || p.control))
     .sort((a, b) => a.siid - b.siid)
-  const multiple =
-    active.filter((s) => s.properties.some((p) => order.includes(p.hint) || p.control)).length > 1
-  const labeled = active.length > 1
+  // An indicator or screen service isn't a second lighting channel.
+  const channels = active.filter((s) => s.properties.some((p) => p.hint && named.has(p.hint)))
+  const multiple = channels.length > 1
+  // A truncated report can omit the other channel entirely.
+  const labeled = active.length > 1 || snapshot.truncated
   for (const service of active) {
     const fields: Field[] = []
     const label = channelName(snapshot, service)
@@ -277,20 +313,24 @@ function sectionsFor(device: Device, snapshot: Snapshot, painted: Painted) {
         continue
       const published = service.siid + '-' + row.piid
       const key = rowKey(device, snapshot, service.siid, row)
+      const sameRole = (p: Reading) =>
+        p.hint === hint && (hint !== 'Measurement' || p.label === row.label)
+      const duplicateRole = service.properties.some((p) => p !== row && sameRole(p))
+      let caption = row.label
+      if (hint === 'Relay') caption = label
+      else if (hint === 'Measurement') {
+        if (duplicateRole) caption += ' ' + row.piid
+      } else if (hint && !duplicateRole) caption = names[hint]
+      const qualified =
+        hint !== 'Relay' &&
+        ((hint && named.has(hint) && (snapshot.truncated || (multiple && hint !== 'Power'))) ||
+          active.some((s) => s !== service && s.properties.some(sameRole)))
       fields.push({
         key,
         ...(key !== published && { published }),
-        label:
-          hint && !service.properties.some((p) => p !== row && p.hint === hint)
-            ? names[hint]
-            : row.label,
+        label: caption,
         service: service.siid,
-        channel:
-          multiple || active.some((s) => s !== service && s.properties.some((p) => p.hint === hint))
-            ? label
-            : ambient
-              ? 'Main'
-              : undefined,
+        channel: qualified ? label : ambient && channels.includes(service) ? 'Main' : undefined,
         unit: suffix(row.unit),
         hint,
         row: painted.get(row) ?? row,
@@ -300,12 +340,13 @@ function sectionsFor(device: Device, snapshot: Snapshot, painted: Painted) {
     if (fields.length)
       sections.push({
         id: service.siid,
-        name: labeled ? label : ambient ? 'Main light' : '',
+        name:
+          ambient && channels.includes(service) && !multiple ? 'Main light' : labeled ? label : '',
         fields,
       })
   }
   // Merge main light values only with a single service, regardless of its label.
-  const main = active.length === 1 ? active[0].siid : 'main'
+  const main = channels.length === 1 ? channels[0].siid : 'main'
   for (const row of snapshot.lights ?? []) {
     const hint = lights[row.field]
     const id = row.field.startsWith('Background') ? 'ambient' : main
@@ -387,7 +428,7 @@ function sectionsFor(device: Device, snapshot: Snapshot, painted: Painted) {
       }
     }
   }
-  return { sections, multiple }
+  return sections
 }
 
 type Painted = Map<Reading | LightReading, Reading | LightReading>
@@ -395,33 +436,42 @@ type Painted = Map<Reading | LightReading, Reading | LightReading>
 export function present(device: Device, data: Snapshot, painted: Painted = new Map()) {
   const group = isGroup(device)
   const snapshot = group ? groupReport(data) : data
-  const { sections, multiple } = sectionsFor(device, snapshot, painted)
+  const sections = sectionsFor(device, snapshot, painted)
   const fields = sections.flatMap((section) => section.fields)
-  const switches = fields.filter(
-    (f) => f.hint === 'Power' || f.row.control?.domain.kind === 'Toggle'
-  )
+  // An indicator can be on while the outlet is off. Only a primary switch
+  // describes the device, regardless of which toggles have grants.
+  const switches = fields.filter((f) => f.hint === 'Power' || f.hint === 'Relay')
   // Only a single, unambiguous switch or lamp15's distinct main channel
   // belongs in the header. Never count just the *writable* switches.
   const primary = switches.filter((f) => f.key !== 'BackgroundPower')
   const power =
-    !multiple &&
     primary.length === 1 &&
+    (!snapshot.truncated || 'field' in primary[0].reported) &&
+    primary[0].hint === 'Power' &&
     granted(primary[0]) &&
     primary[0].row.control?.domain.kind === 'Toggle'
       ? primary[0]
       : undefined
   const shortcuts = fields.filter((f) => f !== power && (granted(f) || (!group && sleeping(f))))
   const paired = shortcuts.filter((f) => f.hint === 'Brightness' || f.hint === 'Power')
+  // Loads are operated in the panel unless the user adds a named shortcut.
   const defaults: Layout = (
-    (multiple || switches.length > 1) && paired.length
-      ? paired
-      : [...shortcuts].sort((a, b) => Number(b.hint === 'Rgb') - Number(a.hint === 'Rgb'))
+    switches.some((f) => f.hint === 'Relay')
+      ? []
+      : switches.length > 1 && paired.length
+        ? paired
+        : [...shortcuts].sort((a, b) => Number(b.hint === 'Rgb') - Number(a.hint === 'Rgb'))
   ).map(({ key }) => ({ key }))
   const facts = fields.filter(
-    (f) => !shortcuts.includes(f) && f !== power && !switches.includes(f) && !f.panelOnly
+    (f) =>
+      !shortcuts.includes(f) && !switches.includes(f) && !f.panelOnly && f.hint !== 'Measurement'
   )
   const actions = snapshot.services.filter((s) => s.actions?.some((a) => a.ticket))
   const direct = actions.filter((s) => s.actions?.every(immediate))
+  if (!facts.length && !switches.length && !shortcuts.length && !actions.length)
+    facts.push(
+      ...fields.filter((f) => f.hint === 'Measurement' && f.row.state.kind === 'Value').slice(0, 2)
+    )
   let summary = switchSummary(switches)
   if (!summary && group) summary = 'State unavailable'
   if (direct.length && facts.length) {
@@ -436,7 +486,7 @@ export function present(device: Device, data: Snapshot, painted: Painted = new M
   }
   const lit = switches.some((f) => switchValue(f) === true)
     ? true
-    : switches.length && switches.every((f) => switchValue(f) === false)
+    : !snapshot.truncated && switches.length && switches.every((f) => switchValue(f) === false)
       ? false
       : undefined
   return { sections, power, shortcuts, defaults, facts, actions, snapshot, direct, summary, lit }

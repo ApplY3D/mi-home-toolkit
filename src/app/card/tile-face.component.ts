@@ -44,23 +44,30 @@ export function choiceButtons(field: Field, shortcut: boolean) {
     @if (state.kind === 'Value' && (domain || sleeping(item))) {
       @switch (domain?.kind ?? (item.hint === 'Rgb' ? 'Rgb' : 'Range')) {
         @case ('Toggle') {
-          <span class="device-tile" [class.power-on]="state.value" [class.power-disc]="disc()">
-            <svg
-              aria-hidden="true"
-              viewBox="0 0 24 24"
-              width="18"
-              height="18"
-              stroke="currentColor"
-              stroke-width="2.2"
-              fill="none"
-              stroke-linecap="round"
-            >
-              <path d="M12 3v9M6.3 6.3a8 8 0 1 0 11.4 0" />
-            </svg>
-            @if (!disc()) {
-              {{ item.channel || item.label }} {{ state.value ? 'on' : 'off' }}
-            }
-          </span>
+          @if (item.hint === 'Power') {
+            <span class="device-tile" [class.power-on]="state.value" [class.power-disc]="disc()">
+              <svg
+                aria-hidden="true"
+                viewBox="0 0 24 24"
+                width="18"
+                height="18"
+                stroke="currentColor"
+                stroke-width="2.2"
+                fill="none"
+                stroke-linecap="round"
+              >
+                <path d="M12 3v9M6.3 6.3a8 8 0 1 0 11.4 0" />
+              </svg>
+              @if (!disc()) {
+                {{ item.channel || item.label }} {{ state.value ? 'on' : 'off' }}
+              }
+            </span>
+          } @else {
+            <span class="device-tile">
+              <span class="grow">{{ label(item) }}</span>
+              <span class="device-switch" [class.enabled]="state.value" aria-hidden="true"></span>
+            </span>
+          }
         }
         @case ('Range') {
           @let value = amount() ?? state.value;

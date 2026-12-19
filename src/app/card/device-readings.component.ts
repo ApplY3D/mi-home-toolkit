@@ -17,17 +17,17 @@ import { PropertyControlComponent } from './property-control.component'
       @if (expanded()) {
         @for (section of view.sections; track section.id) {
           @let first = section.fields[0];
-          @let heading = first.hint === 'Power' && granted(first);
+          @let heading = first.row.control?.domain.kind === 'Toggle' && granted(first);
           @if (section.fields.length > 1 || first !== view.power || view.sections.length > 1) {
             <section class="flex flex-col gap-1">
-              @if (section.name && !heading) {
+              @if (section.name && !heading && section.name !== first.label) {
                 <h3 class="font-semibold">{{ section.name }}</h3>
               }
               @for (field of section.fields; track field.key) {
                 @if (field !== view.power || view.sections.length > 1) {
                   <app-property-control
                     [field]="field"
-                    [section]="field === first ? section.name : ''"
+                    [section]="field.hint === 'Power' && field.channel ? section.name : ''"
                     [label]="shortcutLabel(field)"
                     [card]="card"
                     (apply)="card.write(field, $event)"

@@ -1414,11 +1414,11 @@ test('a stalled storage operation costs one timeout and later refresh can persis
 const target = { did: 'd1', model, specType }
 const reading = { did: 'd1', siid: 2, piid: 3, code: 0, value: 75 }
 
-test('switch power stays read-only and scoped to each reported channel', async (t) => {
+async function switchView(t, pinned, names = ['Left', 'Middle', 'Right'], ...steps) {
   const model = 'dummy.switch.wall'
   const type = 'urn:miot-spec-v2:device:switch:0000A003:dummy-wall:1'
-  const target = { did: lamp.did, model, specType: type }
-  const services = ['Left', 'Middle', 'Right'].map((description, i) => ({
+  const target = { did: lamp.did, model, specType: pinned ? type : null }
+  const services = names.map((description, i) => ({
     iid: i + 2, description, type: 'urn:miot-spec-v2:service:switch:0000780C:dummy-wall:1',
     properties: [{
       iid: 1, type: 'urn:miot-spec-v2:property:on:00000006:dummy-wall:1',
@@ -1426,22 +1426,69 @@ test('switch power stays read-only and scoped to each reported channel', async (
     }],
   }))
   const result = [4, 2].map(siid => ({ ...reading, siid, piid: 1, value: siid === 2 }))
-  const { invoke, login } = await fixture(
-    t, sign(), direct(), token(), inventory({ ...lamp, model, spec_type: type }),
+  const { calls, invoke, login } = await fixture(
+    t, sign(), direct(), token(), inventory({ ...lamp, model, spec_type: target.specType }),
     response({ instances: [{ model, type, version: 1 }] }), response({ type, services }),
-    response({ code: 0, result })
+    response({ code: 0, result }), ...steps
   )
   const { id: sessionId } = await login().result
   await invoke('get_devices', { sessionId })
   const view = await invoke('get_readings', { sessionId, target, refreshSpec: false })
+  const write = (siid, ticket, value) =>
+    invoke('set_property', { sessionId, change: { target, siid, piid: 1, ticket, value } })
   assert.deepEqual(view.services.map(({ siid, label, properties: [row] }) =>
-    [siid, label, row.hint, row.state.value, row.control]), [
-    [2, 'Left', 'Power', true, undefined],
-    [3, 'Middle', 'Power', undefined, undefined],
-    [4, 'Right', 'Power', false, undefined],
+    [siid, label, row.hint, row.state.value]), [
+    [2, names[0] ?? 'switch', 'Relay', true],
+    [3, names[1] ?? 'switch', 'Relay', undefined],
+    [4, names[2] ?? 'switch', 'Relay', false],
   ])
-  const change = { target, siid: 2, piid: 1, value: false, ticket: 'forged' }
-  assert.deepEqual(await invoke('set_property', { sessionId, change }), { kind: 'Stale' })
+  return { calls, write, controls: view.services.map(s => s.properties[0].control) }
+}
+
+test('a pinned switch grants distinct tickets only for reported channels', async (t) => {
+  const item = { did: lamp.did, siid: 4, piid: 1 }
+  const { calls, write, controls: [left, middle, right] } = await switchView(
+    t, true, undefined, response({ code: 0, result: [{ ...item, code: 0 }] }),
+    response({ code: 0, result: [{ ...item, code: 0, value: true }] })
+  )
+  assert.equal(middle, undefined)
+  for (const control of [left, right]) {
+    assert.deepEqual(control.domain, { kind: 'Toggle' })
+    assert.equal(typeof control.ticket, 'string')
+  }
+  assert.notEqual(left.ticket, right.ticket)
+  const before = calls.length
+  assert.deepEqual(await write(2, 'forged', false), { kind: 'Stale' })
+  assert.deepEqual(await write(3, right.ticket, true), { kind: 'Stale' })
+  assert.deepEqual(await write(4, left.ticket, true), { kind: 'Stale' })
+  assert.equal(calls.length, before)
+
+  const result = await write(4, right.ticket, true)
+  assert.equal(result.kind, 'Acknowledged')
+  assert.equal(result.check.kind, 'Matched')
+  assert.equal(result.check.ticket, undefined)
+  assert.deepEqual(await write(2, left.ticket, false), { kind: 'Stale' })
+  assert.deepEqual(await write(4, right.ticket, true), { kind: 'Stale' })
+  assert.deepEqual(calls.slice(before).map(c => [new URL(c.url).pathname, JSON.parse(c.fields.get('data'))]), [
+    ['/app/miotspec/prop/set', { params: [{ ...item, value: true }] }],
+    ['/app/miotspec/prop/get', { datasource: 1, params: [item] }],
+  ])
+})
+
+for (const label of ['Switch', undefined]) {
+  test('a pinned switch reports ambiguous channels read-only, label=' + label, async (t) => {
+    const { controls, write, calls } = await switchView(t, true, [label, label, label])
+    assert.deepEqual(controls, [undefined, undefined, undefined])
+    const before = calls.length
+    assert.deepEqual(await write(2, 'forged', false), { kind: 'Stale' })
+    assert.equal(calls.length, before)
+  })
+}
+
+test('an unpinned switch reports its channels without authorizing a load change', async (t) => {
+  const { controls, write } = await switchView(t, false)
+  assert.deepEqual(controls, [undefined, undefined, undefined])
+  assert.deepEqual(await write(2, 'forged', false), { kind: 'Stale' })
 })
 
 test('only signed inventory and released readable fields can start a private snapshot', async (t) => {

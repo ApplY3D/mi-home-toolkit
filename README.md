@@ -12,7 +12,8 @@ can reach devices directly on your home network or use Xiaomi Cloud.
 
 - Sign in with a password or QR code and complete Xiaomi verification.
 - Search devices, check readings and choose shortcuts for each card.
-- Adjust supported lights and fans, including brightness, color and fan speed.
+- Adjust supported lights, fans, air purifiers and humidifiers.
+- Control individual outlets and wall switches on supported devices.
 - Inspect device details, reveal a token or send a raw command.
 - Manage the separate Yeelight LAN control setting on supported lights.
 
@@ -52,6 +53,13 @@ Search **Devices** by name, model, IP address or device ID. Press Escape in
 the search field to show all devices again. Search filters the current list
 on this computer.
 
+Open a device to see its readings and controls. For example, a humidifier
+can show both the measured humidity and an adjustable target. A plug's
+indicator light is separate from the outlet. Open the panel to switch an
+outlet or an individual wall switch. Use **Edit card** to add a shortcut.
+If a setting can't be verified, it stays read-only or appears only under
+**Device info → Reported values**.
+
 Open a light to pick a color temperature under **Warmth**. The presets match
 the range and step each light supports. **Device info** shows the connection
 used for the last reading, plus firmware and Wi-Fi signal when available.
@@ -85,10 +93,11 @@ if the device has moved to a new address.
 For other Wi-Fi devices with a published MIoT model identifier, the desktop
 app tries local property reads. It requires a verified specification, a
 recognized reading and a complete numeric or boolean report of up to 18
-properties. Only supported light and fan settings receive local controls.
-Actions still require the cloud. This path has been tested with simulated
-devices. Firmware support varies, even when the same properties work in
-Xiaomi Cloud.
+properties. Local and cloud controls use the same rules for supported
+MIoT settings. Outlet and wall switch controls require an exact specification
+match from the device list. Actions still require the cloud. Local MIoT
+control has been tested with simulated devices. Firmware support varies,
+even when the same properties work in Xiaomi Cloud.
 
 The classic color bulb mapping covers `yeelink.light.color3`, `color4` and
 `color5`. Firmware must answer the local status request. Only supported

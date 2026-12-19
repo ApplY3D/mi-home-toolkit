@@ -34,12 +34,21 @@ impl Domain {
 // The catalog parser has validated syntax, positive versions and unique
 // instance IDs. For controls also require the standard namespace, exact
 // name/code and, if present, the device's own product suffix.
-fn standard<'a>(urn: &'a str, product: &str) -> Option<(&'a str, &'a str)> {
+fn standard<'a>(urn: &'a str, spec: &Specification) -> Option<(&'a str, &'a str)> {
     let mut parts = urn.strip_prefix("urn:miot-spec-v2:")?.split(':');
     parts.next()?;
     let key = (parts.next()?, parts.next()?);
     if let Some(owner) = parts.next() {
-        if owner != product || parts.next().is_none() || parts.next().is_some() {
+        let mut device = spec.urn.split(':').skip(5);
+        if Some(owner) != device.next() || parts.next().is_none() {
+            return None;
+        }
+        // Component versions are independent of the device version. When
+        // the component carries an extension it must match the device's.
+        if parts
+            .next()
+            .is_some_and(|suffix| Some(suffix) != device.nth(1))
+        {
             return None;
         }
     }
@@ -79,13 +88,7 @@ pub(super) fn distinct_service(
     (!spec.services.iter().any(|s| {
         // Multiple standard instances (e.g. left/right lights) are
         // legitimate. A different namespace or conflicting pair isn't.
-        let same = s
-            .urn
-            .strip_prefix("urn:miot-spec-v2:service:")
-            .is_some_and(|rest| {
-                let mut parts = rest.split(':');
-                (parts.next(), parts.next()) == (Some(key.0), Some(key.1))
-            });
+        let same = standard(&s.urn, spec) == Some(key);
         s.iid != service.iid
             && (label(&s.label).as_ref() == Some(&name) || (!same && collides(&s.urn, key)))
     }))
@@ -95,7 +98,16 @@ pub(super) fn distinct_service(
 // Avoid blank, visually duplicated or invisible labels. Unrecognized
 // descriptions are still available in the read-only snapshot.
 pub(super) fn label(text: &str) -> Option<String> {
-    if text.len() > 80 || !text.bytes().all(|b| b == b' ' || b.is_ascii_graphic()) {
+    // Keep direction controls, zero-width characters and combining marks
+    // out of identity comparisons. Public descriptions also use Chinese.
+    if text.len() > 80
+        || !text.chars().all(|c| {
+            c == ' '
+                || c.is_ascii_graphic()
+                || matches!(c, '一'..='鿿' | 'ぁ'..='ゖ' | 'ァ'..='ヺ' | '가'..='힣')
+                || (matches!(c, 'À'..='ʯ' | 'Α'..='ӿ') && c.is_alphabetic())
+        })
+    {
         return None;
     }
     let key = text
@@ -106,67 +118,329 @@ pub(super) fn label(text: &str) -> Option<String> {
     (!key.is_empty()).then_some(key)
 }
 
-pub(super) fn domain(spec: &Specification, siid: u32, piid: u32) -> Option<(&Property, Domain)> {
-    readable_domain(spec, siid, piid).filter(|(p, _)| p.access.iter().any(|a| a == "write"))
+// A device class constrains what a standard service can mean. In
+// particular, turning on a screen never means turning on the appliance.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Role {
+    Light,
+    Fan,
+    Relay,
+    Purifier,
+    Humidifier,
+    Screen,
+    Indicator,
+    DisplayUnit,
 }
 
-// A read-only switch can establish power, but its display hint alone cannot.
-pub(super) fn power_switch(spec: &Specification, siid: u32, piid: u32) -> bool {
-    matches!(readable_domain(spec, siid, piid), Some((_, Domain::Toggle)))
+impl Role {
+    fn resolve(spec: &Specification, service: (&str, &str)) -> Option<Self> {
+        use Role::*;
+        let mut device = spec.urn.split(':').skip(3);
+        let primary = match (device.next()?, device.next()?) {
+            ("light", "0000A001") => Some((("light", "00007802"), Light)),
+            ("fan", "0000A005") => Some((("fan", "00007808"), Fan)),
+            ("outlet", "0000A002") | ("switch", "0000A003") => {
+                Some((("switch", "0000780C"), Relay))
+            }
+            ("air-purifier", "0000A007") => Some((("air-purifier", "00007811"), Purifier)),
+            ("humidifier", "0000A00E") => Some((("humidifier", "00007818"), Humidifier)),
+            ("temperature-humidity-sensor", "0000A00A")
+            | ("speaker", "0000A015")
+            | ("television", "0000A010")
+            | ("air-monitor", "0000A008") => None,
+            _ => return None,
+        };
+        match service {
+            ("screen", "00007806") => Some(Screen),
+            ("indicator-light", "00007803") => Some(Indicator),
+            ("device-display-unit", "000078AC") => Some(DisplayUnit),
+            _ => primary.and_then(|(key, role)| (key == service).then_some(role)),
+        }
+    }
+
+    pub(super) fn specialized(self) -> bool {
+        matches!(self, Self::Light | Self::Fan)
+    }
 }
 
-fn readable_domain(spec: &Specification, siid: u32, piid: u32) -> Option<(&Property, Domain)> {
+pub(super) struct Capability<'a> {
+    pub property: &'a Property,
+    pub role: Role,
+    pub hint: &'static str,
+    pub domain: Domain,
+}
+
+impl Capability<'_> {
+    // Capture same-service prerequisites, including read-only switches.
+    // Missing, conflicting or untrusted metadata cannot prove a safe state.
+    pub(super) fn dependencies(
+        &self,
+        spec: &Specification,
+        service: &Service,
+        rows: &super::ReadingService,
+        local: bool,
+    ) -> Option<Vec<(u32, Value)>> {
+        let mut peers = vec![];
+        if !self.needs_power(service, local) {
+            return Some(peers);
+        }
+        let capture = |p: &Property| {
+            let cap = capability(spec, service, p)?;
+            let row = rows.properties.iter().find(|row| row.piid == p.iid)?;
+            let super::ReadingState::Value { value, .. } = &row.state else {
+                return None;
+            };
+            if !cap.domain.contains(value) {
+                return None;
+            }
+            Some((p.iid, value.clone()))
+        };
+        let power = service
+            .properties
+            .iter()
+            .find(|p| collides(&p.urn, ("on", "00000006")))?;
+        let switch = capture(power)?;
+        if switch.1 != true {
+            return None;
+        }
+        peers.push(switch);
+        if matches!(self.role, Role::Purifier | Role::Humidifier)
+            && !collides(&self.property.urn, ("mode", "00000008"))
+        {
+            if let Some(mode) = service
+                .properties
+                .iter()
+                .find(|p| collides(&p.urn, ("mode", "00000008")))
+            {
+                peers.push(capture(mode)?);
+            }
+        }
+        Some(peers)
+    }
+
+    fn needs_power(&self, service: &Service, local: bool) -> bool {
+        if matches!(self.domain, Domain::Toggle) {
+            return false;
+        }
+        match self.role {
+            Role::Light | Role::Fan => local,
+            Role::DisplayUnit => false,
+            // Some displays have only a level selector (including "dark").
+            // An explicit switch, even a malformed one, requires proof of on.
+            Role::Screen | Role::Indicator => service
+                .properties
+                .iter()
+                .any(|p| collides(&p.urn, ("on", "00000006"))),
+            _ => true,
+        }
+    }
+}
+
+// A service IID distinguishes reported switch states even when service
+// labels do not identify loads. This never supplies a domain or a ticket.
+pub(super) fn relay_reading(
+    spec: &Specification,
+    s: &Service,
+    p: &Property,
+) -> Option<&'static str> {
+    let on = ("on", "00000006");
+    (standard(&s.urn, spec)? == ("switch", "0000780C")
+        && standard(&p.urn, spec)? == on
+        && s.urn.split(':').nth(7) == p.urn.split(':').nth(7)
+        && p.format == "bool"
+        && p.unit.as_deref().unwrap_or("none") == "none"
+        && p.range.is_none()
+        && p.values.is_empty()
+        && distinct_property(s, p, on).is_some())
+    .then_some("Relay")
+}
+
+// Safe measurements can appear on an unfamiliar device. Never promote a
+// field just because it is numeric (an RFID tag can also be an integer).
+pub(super) fn measurement(spec: &Specification, s: &Service, p: &Property) -> Option<&'static str> {
+    let service = standard(&s.urn, spec)?;
+    let property = standard(&p.urn, spec)?;
+    if !matches!(p.format.as_str(), "uint8" | "uint16" | "uint32" | "float") || !p.values.is_empty()
+    {
+        return None;
+    }
+    match (service, property, p.unit.as_deref()?) {
+        (
+            ("environment", "0000780A") | ("temperature-humidity-sensor", "00007814"),
+            ("atmospheric-pressure", "00000036"),
+            "pascal",
+        )
+        | (
+            ("environment", "0000780A"),
+            ("pm2.5-density", "00000034") | ("pm10-density", "00000035"),
+            "μg/m3",
+        )
+        | (("environment", "0000780A"), ("co2-density", "0000004B"), "ppm")
+        | (("power-consumption", "0000780E"), ("electric-power", "00000066"), "watt")
+        | (("power-consumption", "0000780E"), ("power-consumption", "0000002F"), "kWh")
+        | (("filter", "0000780B"), ("filter-life-level", "0000001E"), "percentage")
+        | (("filter", "0000780B"), ("filter-used-time", "00000048"), "hours")
+        | (("filter", "0000780B"), ("filter-left-time", "0000001F"), "days") => {
+            distinct_service(spec, s, service)?;
+            distinct_property(s, p, property)?;
+            Some("Measurement")
+        }
+        _ => None,
+    }
+}
+
+// A pin fixes the layout but cannot identify which load a user sees.
+// The parser replaces a missing description with "switch". Neither that
+// fallback nor generic service wording distinguishes channels in a bank.
+fn distinct_channels(spec: &Specification) -> bool {
+    let switches = spec
+        .services
+        .iter()
+        .filter(|s| standard(&s.urn, spec) == Some(("switch", "0000780C")));
+    if switches.clone().count() < 2 {
+        return true;
+    }
+    let mut names = HashSet::new();
+    for service in switches {
+        let Some(name) = label(&service.label) else {
+            return false;
+        };
+        let channel: String = name
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|word| {
+                !matches!(
+                    *word,
+                    "switch"
+                        | "service"
+                        | "relay"
+                        | "channel"
+                        | "outlet"
+                        | "socket"
+                        | "power"
+                        | "status"
+                        | "开关"
+                )
+            })
+            .collect();
+        if channel.is_empty() || !names.insert(channel) {
+            return false;
+        }
+    }
+    true
+}
+
+pub(super) fn domain<'a>(
+    spec: &'a Specification,
+    target: &super::ReadTarget,
+    siid: u32,
+    piid: u32,
+) -> Option<Capability<'a>> {
     let service = spec.services.iter().find(|s| s.iid == siid)?;
     let p = service.properties.iter().find(|p| p.iid == piid)?;
-    let mut device = spec
-        .urn
-        .strip_prefix("urn:miot-spec-v2:device:")?
-        .split(':');
-    let kind = (device.next()?, device.next()?);
-    let product = device.next()?;
-    let service_type = standard(&service.urn, product)?;
-    let property = standard(&p.urn, product)?;
-    distinct_service(spec, service, service_type)?;
-    let property_label = distinct_property(service, p, property)?;
+    // A newer release for the model may assign different loads to channels.
+    // Only an inventory pin identifies the relay layout for this device.
+    capability(spec, service, p).filter(|c| {
+        p.access.iter().any(|a| a == "write")
+            && !(c.role == Role::Humidifier && collides(&p.urn, ("mode", "00000008")))
+            && (c.role != Role::Relay
+                || (target.spec_type.as_ref() == Some(&spec.urn) && distinct_channels(spec)))
+    })
+}
+
+// The same validated metadata defines the display role, the setting's
+// domain, and read-only power evidence. Only domain() checks write access.
+pub(super) fn capability<'a>(
+    spec: &Specification,
+    service: &Service,
+    p: &'a Property,
+) -> Option<Capability<'a>> {
+    use Role::*;
+    let key = standard(&service.urn, spec)?;
+    let role = Role::resolve(spec, key)?;
+    let property = standard(&p.urn, spec)?;
+    let extension = service.urn.split(':').nth(7);
+    if extension != p.urn.split(':').nth(7) {
+        return None;
+    }
+    distinct_service(spec, service, key)?;
+    let description = distinct_property(service, p, property)?;
     if !p.access.iter().any(|a| a == "read") {
         return None;
     }
-    let fan = match (kind, service_type) {
-        (("light", "0000A001"), ("light", "00007802")) => false,
-        (("fan", "0000A005"), ("fan", "00007808")) => true,
-        _ => return None,
-    };
+    // Extended light services can aggregate channels (e.g. main and
+    // background); only the ordinary light extension has known semantics.
+    if role == Light && extension.is_some_and(|s| s != "0000C802") {
+        return None;
+    }
     let unit = p.unit.as_deref().unwrap_or("none");
-    let control = match (fan, property, p.format.as_str(), unit) {
-        (_, ("on", "00000006"), "bool", "none")
-            if p.range.is_none()
-                && p.values.is_empty()
-                && matches!(
-                    property_label.as_str(),
-                    "on" | "power" | "switch" | "power switch" | "switch status" | "on/off"
-                ) =>
+    let (hint, domain) = match (role, property, p.format.as_str(), unit) {
+        (DisplayUnit, ("temperature-display-unit", "00000116"), "uint8", "none")
+            if p.range.is_none() =>
         {
-            Some(Domain::Toggle)
+            ("TemperatureUnit", scalar(p, 0, 255, |_| true)?)
         }
-        (false, ("brightness", "0000000D"), "uint8", "percentage" | "%") => range(p, 0, 100),
-        (false, ("color-temperature", "0000000F"), "uint16" | "uint32", "kelvin") => {
-            range(p, 1, 25000)
-        }
-        (true, ("fan-level", "00000016"), "uint8", "none") if p.range.is_some() => range(p, 0, 255),
-        (true, ("fan-level", "00000016") | ("mode", "00000008"), "uint8", "none") => {
-            if !(2..=64).contains(&p.values.len()) || p.range.is_some() {
+        (_, ("on", "00000006"), "bool", "none")
+            if role != DisplayUnit && p.range.is_none() && p.values.is_empty() =>
+        {
+            // An unrecognized primary switch description may conflict with
+            // the claimed power role (e.g. "Unlock"). Labels never grant it.
+            if !matches!(role, Indicator | Screen)
+                && !matches!(
+                    description.as_str(),
+                    "on" | "power"
+                        | "switch"
+                        | "power switch"
+                        | "switch status"
+                        | "on/off"
+                        | "开关"
+                        | "开关状态"
+                        | "电源"
+                        | "电源开关"
+                )
+            {
                 return None;
             }
-            let mut labels = HashSet::new();
-            let mut values = HashSet::new();
-            for choice in &p.values {
-                let name = label(&choice.label)?;
-                let value = u8::try_from(choice.value.as_u64()?).ok()?;
-                // A generic Mode list can also contain unrelated operations.
-                // Limit it to familiar airflow settings and numbered levels.
-                let known = match property.0 {
-                    "mode" => matches!(
-                        name.as_str(),
+            let hint = match role {
+                Screen => "Display",
+                Indicator => "Indicator",
+                Relay => "Relay",
+                _ => "Power",
+            };
+            (hint, Domain::Toggle)
+        }
+        (Light, ("brightness", "0000000D"), "uint8", "percentage" | "%") => {
+            ("Brightness", range(p, 0, 100)?)
+        }
+        (Light, ("color-temperature", "0000000F"), "uint16" | "uint32", "kelvin") => {
+            ("Temperature", range(p, 1, 25000)?)
+        }
+        (Screen | Indicator, ("brightness", "0000000D"), "uint8", "percentage" | "%") => {
+            let hint = if role == Screen {
+                "DisplayBrightness"
+            } else {
+                "IndicatorBrightness"
+            };
+            (hint, scalar(p, 0, 100, |_| true)?)
+        }
+        (Humidifier, ("target-humidity", "00000022"), "uint8", "percentage" | "%") => {
+            ("TargetHumidity", scalar(p, 0, 100, |_| true)?)
+        }
+        (Fan | Purifier | Humidifier, ("fan-level", "00000016"), "uint8", "none") => {
+            ("Speed", scalar(p, 0, 255, level)?)
+        }
+        // A humidifier preset can affect the target. Observe it but do not
+        // infer permission to switch modes.
+        (Humidifier, ("mode", "00000008"), "uint8", "none") if p.range.is_none() => {
+            ("Mode", scalar(p, 0, 255, |_| true)?)
+        }
+        (Fan | Purifier, ("mode", "00000008"), "uint8", "none") if p.range.is_none() => {
+            // Unlike fan-level, a mode may invoke unrelated operations.
+            (
+                "Mode",
+                scalar(p, 0, 255, |name| match role {
+                    Purifier => matches!(name, "auto" | "sleep" | "favorite" | "manual" | "silent"),
+                    _ => matches!(
+                        name,
                         "natural wind"
                             | "straight wind"
                             | "natural"
@@ -178,25 +452,53 @@ fn readable_domain(spec: &Specification, siid: u32, piid: u32) -> Option<(&Prope
                             | "breeze"
                             | "auto"
                     ),
-                    _ => {
-                        name.parse::<u8>().is_ok_and(|n| n.to_string() == name)
-                            || matches!(
-                                name.as_str(),
-                                "low" | "medium" | "high" | "auto" | "silent" | "turbo"
-                            )
-                    }
-                };
-                if !known || !labels.insert(name) || !values.insert(value) {
-                    return None;
-                }
-            }
-            Some(Domain::Choice {
-                options: p.values.clone(),
-            })
+                })?,
+            )
         }
-        _ => None,
-    }?;
-    Some((p, control))
+        _ => return None,
+    };
+    Some(Capability {
+        property: p,
+        role,
+        hint,
+        domain,
+    })
+}
+
+fn level(name: &str) -> bool {
+    let number = name.strip_prefix("level").unwrap_or(name).trim();
+    number.parse::<u8>().is_ok_and(|n| n.to_string() == number)
+        || matches!(
+            name,
+            "low" | "medium" | "high" | "auto" | "silent" | "turbo"
+        )
+}
+
+// A value list remains discrete even with a percentage unit. Preserve its
+// exact values, order and descriptions, never infer intermediate options.
+fn scalar(p: &Property, lower: u32, upper: u32, allowed: impl Fn(&str) -> bool) -> Option<Domain> {
+    if p.values.is_empty() {
+        return range(p, lower, upper);
+    }
+    if !(2..=64).contains(&p.values.len()) || p.range.is_some() {
+        return None;
+    }
+    let mut labels = HashSet::new();
+    let mut values = HashSet::new();
+    for choice in &p.values {
+        let name = label(&choice.label)?;
+        let value = u32::try_from(choice.value.as_u64()?).ok()?;
+        if !(lower..=upper).contains(&value)
+            || !allowed(&name)
+            || !labels.insert(name)
+            || !values.insert(value)
+        {
+            return None;
+        }
+    }
+    Some(Domain::Choice {
+        options: p.values.clone(),
+    })
 }
 
 pub(super) fn range(p: &Property, lower: u32, upper: u32) -> Option<Domain> {
