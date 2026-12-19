@@ -68,7 +68,7 @@ export function formatBytes(bytes: number) {
             <p id="route-note" class="secondary mt-1.5">
               {{
                 auth.lanOnly()
-                  ? 'Uses only your home network. Devices that can’t be reached there are unavailable. Sign-in and the device list still use Xiaomi Cloud.'
+                  ? 'Controls devices locally. Sign-in and the device list still use Xiaomi Cloud. MIoT devices need online specifications.'
                   : 'Uses Xiaomi miIO when available on your local network, otherwise Xiaomi Cloud.'
               }}
             </p>

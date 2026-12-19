@@ -25,7 +25,10 @@ describe('read queue', () => {
     queue.enqueue(name, task(name, ms), { priority })
 
   it('lets a visible local bulb finish beside a slow catalog read on startup', async () => {
-    queue.prune([{ did: 'bulb', localControl: true } as Device])
+    queue.prune([
+      { did: 'cloud1', model: 'example.fan.wifi', localControl: true } as Device,
+      { did: 'bulb', model: 'yeelink.light.color5', localControl: true } as Device,
+    ])
     read('cloud1', 'visible', 11_000)
     read('cloud2', 'visible', 11_000)
     const ready = vi.fn()
@@ -42,7 +45,7 @@ describe('read queue', () => {
   })
 
   it('leaves no slot idle for an offscreen bulb', async () => {
-    queue.prune([{ did: 'bulb', localControl: true } as Device])
+    queue.prune([{ did: 'bulb', model: 'yeelink.light.color5', localControl: true } as Device])
     read('cloud1')
     read('cloud2')
     read('gone')?.()

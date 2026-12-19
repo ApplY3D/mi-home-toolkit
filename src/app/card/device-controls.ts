@@ -20,6 +20,7 @@ import {
   format,
   granted,
   isGroup,
+  localBulb,
   type Layout,
   present,
   remembered,
@@ -362,8 +363,10 @@ export class DeviceControls {
     return choices.map((c) => c.label).join(', ') + ' · Last change not sent. Choose again.'
   }
 
-  // The bulb changed, arrived or left at home. Read it once things settle.
+  // Only poll MIoT devices after they prove local support. Otherwise each
+  // timer tick could also cause a cloud read for an unsupported device.
   bulbChanged() {
+    if (!localBulb(this.device) && this.local() !== 'Active') return
     this.changed = true
     this.gathering ??= setTimeout(() => {
       this.gathering = undefined

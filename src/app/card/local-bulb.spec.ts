@@ -235,7 +235,7 @@ describe('a bulb that answers at home', () => {
     visible.clear()
   })
 
-  async function render() {
+  async function render(device = bulb) {
     const fixture = TestBed.createComponent(DeviceComponent)
     const host: HTMLElement = fixture.nativeElement
     const advance = async (ms = 0) => {
@@ -244,7 +244,7 @@ describe('a bulb that answers at home', () => {
       await vi.advanceTimersByTimeAsync(0)
       fixture.detectChanges()
     }
-    fixture.componentRef.setInput('device', bulb)
+    fixture.componentRef.setInput('device', device)
     fixture.detectChanges()
     visible.get(host)!(true)
     await advance()
@@ -792,6 +792,60 @@ describe('a bulb that answers at home', () => {
     expect(house.sent).toEqual([])
   })
 
+  it('keeps MIoT property keys on both routes and polls only a proven local device', async () => {
+    const device = { ...bulb, model: 'example.fan.wifi', lanControl: false }
+    const fan = (local: 'Active' | 'Standby', value: boolean): Readings => ({
+      kind: 'Available',
+      verifySpec: false,
+      truncated: false,
+      local,
+      services: [
+        {
+          siid: 7,
+          label: 'Fan',
+          properties: [
+            {
+              piid: 4,
+              label: 'Power',
+              hint: 'Power',
+              format: 'bool',
+              unit: null,
+              state: { kind: 'Value', value, choice: null },
+              control: { ticket: 'local-property', domain: { kind: 'Toggle' } },
+            },
+          ],
+        },
+      ],
+    })
+    house.getReadings
+      .mockResolvedValueOnce(fan('Standby', false))
+      .mockResolvedValue(fan('Active', false))
+    const { card, advance, field, write } = await render(device)
+    expect(field('Power').key).toBe('7-4')
+    changed()
+    await advance(500)
+    expect(house.getReadings).toHaveBeenCalledTimes(1)
+    card().refresh('manual')
+    await advance()
+    expect(card().local()).toBe('Active')
+    expect(field('Power').key).toBe('7-4')
+    changed()
+    await advance(500)
+    expect(house.getReadings).toHaveBeenCalledTimes(3)
+    house.setProperty.mockResolvedValueOnce({
+      kind: 'Acknowledged',
+      pending: false,
+      check: { kind: 'Matched', state: { kind: 'Value', value: true, choice: null } },
+      view: fan('Active', true),
+    } as WriteResult)
+    write('Power', true)
+    await advance()
+    expect(house.setProperty).toHaveBeenCalledExactlyOnceWith(device, 7, 4, 'local-property', true)
+    expect(house.setLight).not.toHaveBeenCalled()
+    expect(field('Power').reported.state).toMatchObject({ value: true })
+    expect(card().pending()).toBe(false)
+  })
+
   describe('with LAN only', () => {
     const start = async (device: Partial<Device> = {}) => {
       house.lanOnly.set(true)
@@ -837,7 +891,7 @@ describe('a bulb that answers at home', () => {
       expect(house.sent).toEqual([])
       expect(house.setProperty).not.toHaveBeenCalled()
       expect(text()).toContain('Unavailable')
-      expect(text()).toContain('Can’t reach this light on the home network')
+      expect(text()).toContain('Can’t read this device on the home network')
       expect(card().message()).toContain('not sent')
       const reads = house.reads.length
       button('Retry status')!.click()

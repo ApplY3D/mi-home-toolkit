@@ -115,8 +115,8 @@ import { PropertyControlComponent } from './property-control.component'
         <p role="status">
           {{
             data.local === 'Standby'
-              ? 'Can’t reach this light on the home network. Check its power and network connection.'
-              : 'Local miIO control is unavailable for this light.'
+              ? 'Can’t read this device on the home network.'
+              : 'Local control is unavailable for this device.'
           }}
         </p>
       } @else if (data && data.kind !== 'Available') {

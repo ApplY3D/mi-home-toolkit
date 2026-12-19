@@ -7,7 +7,7 @@ use miio::miot::{ActionResult, Change, Invocation, LightChange, WriteResult};
 pub enum Local {
     /// No verified local answer this time.
     Standby,
-    /// The bulb itself answered.
+    /// The device itself answered.
     Active,
 }
 
@@ -48,11 +48,11 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
         let state = self.inner.lock().unwrap();
         let Session { client, info } = state.session(id)?;
         Ok(client
-            .local_bulb(&info.country, target)
+            .local_device(&info.country, target)
             .and_then(|b| self.lan.access(b)))
     }
 
-    /// Read the bulb itself when possible, otherwise the cloud at once. With
+    /// Read the device itself when possible, otherwise the cloud at once. With
     /// LAN only the cloud part answers without any request.
     pub async fn report(&self, id: u64, target: &ReadTarget, refresh_spec: bool) -> Result<Report> {
         let cloud = |readings| Report {
@@ -67,7 +67,30 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
             return Ok(cloud(readings));
         };
         let current = || matches!(self.access(id, target), Ok(Some(now)) if now == access);
-        let local = self.lan.read(&access, refresh_spec, current).await;
+        let local = if target.legacy_light() {
+            self.lan.read(&access, refresh_spec, current).await
+        } else {
+            self.lan.forget(&target.did);
+            match self
+                .catalog
+                .local_plan(&self.transport, target, refresh_spec, self.lan.only())
+                .await
+            {
+                Some(plan) => {
+                    self.lan
+                        .read_properties(
+                            &access,
+                            target,
+                            &self.catalog,
+                            &plan,
+                            refresh_spec,
+                            current,
+                        )
+                        .await
+                }
+                None => None,
+            }
+        };
         if self.access(id, target)?.as_ref() != Some(&access) {
             return Ok(cloud(Readings::Stale));
         }
@@ -76,7 +99,10 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
             state.session(id)?.client.retire_cloud_view(target);
             return Ok(Report::active(readings));
         }
-        let readings = self.get_readings(id, target, refresh_spec).await?;
+        // A generic local attempt already performed the requested catalog refresh.
+        let readings = self
+            .get_readings(id, target, refresh_spec && target.legacy_light())
+            .await?;
         Ok(Report {
             readings,
             local: Some(Local::Standby),
@@ -113,11 +139,27 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
         })
     }
 
-    pub async fn change_property(&self, id: u64, change: &Change) -> Result<WriteResult> {
-        let Some(_guard) = self.lan.exclusive(&change.target.did) else {
-            return Ok(WriteResult::Busy);
+    pub async fn change_property(&self, id: u64, change: &Change) -> Result<Written> {
+        let target = &change.target;
+        let Some(_guard) = self.lan.exclusive(&target.did) else {
+            return Ok(WriteResult::Busy.into());
         };
-        self.set_property(id, change).await
+        if !Hub::issued(&change.ticket) {
+            return self.set_property(id, change).await.map(Written::from);
+        }
+        let Some(access) = self.access(id, target)? else {
+            return Ok(WriteResult::Stale.into());
+        };
+        let current = || matches!(self.access(id, target), Ok(Some(now)) if now == access);
+        let (result, readings) = self
+            .lan
+            .write_property(&access, &self.catalog, change, current)
+            .await;
+        self.inner.lock().unwrap().session(id)?;
+        Ok(Written {
+            result,
+            view: readings.map(Report::active),
+        })
     }
 
     pub async fn run_action(&self, id: u64, invocation: &Invocation) -> Result<ActionResult> {
@@ -137,6 +179,7 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
         let Some(_guard) = self.lan.exclusive(did) else {
             return Err(CommandError::RequestFailed);
         };
+        self.lan.forget(did);
         self.call_device(id, did, method, params).await
     }
 }

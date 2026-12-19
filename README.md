@@ -51,8 +51,9 @@ account and survives restarts.
   it uses Xiaomi Cloud. A change can switch routes only if the app knows the
   command was never sent. A missing acknowledgement never triggers a replay.
 - **LAN only** uses local miIO or shows the device as unavailable. Sign-in and
-  the device list still use Xiaomi Cloud. The public catalog loads only if
-  you request specifications. The browser build is cloud-only.
+  the device list still use Xiaomi Cloud. MIoT property reads also need the
+  public model catalog. Classic bulb control works without that catalog.
+  Use **Refresh** to update the device list after a network change.
 
 Open **Device info → Reveal** to see a device token when Xiaomi supplies
 one for an individual device. **Hide** or close the panel to mask it again.
@@ -60,15 +61,23 @@ Desktop list and refresh responses omit the token value. Only Reveal asks
 the native inventory for that one token, without a network request. The
 browser build still receives tokens in its device list.
 
-Compatible individually owned Wi-Fi color bulbs use the existing Xiaomi
+Compatible individually owned Wi-Fi devices use the existing Xiaomi
 device token automatically in native memory. Revealing it is optional.
 macOS may ask for local network access.
 The app uses the private address from the device list, checks that it is on
-a directly connected subnet and verifies the bulb's reply before each change.
+a directly connected subnet and verifies the device's reply before each change.
 There is no network scan or router identification. Refresh the device list
-if the bulb has moved to a new address.
+if the device has moved to a new address.
 
-The shared color bulb mapping covers `yeelink.light.color3`, `color4` and
+For other Wi-Fi devices with a published MIoT model identifier, the desktop
+app tries local property reads. It requires a verified specification, a
+recognized reading and a complete numeric or boolean report of up to 18
+properties. Only supported light and fan settings receive local controls.
+Actions still require the cloud. This path has been tested with simulated
+devices. Firmware support varies, even when the same properties work in
+Xiaomi Cloud.
+
+The classic color bulb mapping covers `yeelink.light.color3`, `color4` and
 `color5`. Firmware must answer the local status request. Only supported
 values receive controls. The card checks again after a change and refreshes
 about every 30 seconds while visible. Changes from another app can take
@@ -126,7 +135,8 @@ sh generate-ico.sh <path-to-icon 1024x1024px>
 
 ## Why desktop app?
 
-It's not feasible for browser use due to the inability to read response headers within the browser environment
+Desktop supports direct local device control and saved accounts. The browser
+build uses Xiaomi Cloud through a proxy and keeps the session in memory.
 
 ## Similar projects
 

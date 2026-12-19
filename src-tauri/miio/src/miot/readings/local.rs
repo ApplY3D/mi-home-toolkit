@@ -1,0 +1,198 @@
+//! Native MIoT uses the same released specification, property types and write
+//! policy as the cloud. Only the transport owns endpoint credentials.
+use super::*;
+use crate::miot::{device_urn, Lookup};
+
+const BATCH_SIZE: usize = 6;
+const MAX_BATCHES: usize = 3;
+
+impl ReadTarget {
+    pub fn legacy_light(&self) -> bool {
+        yeelight::color_bulb(&self.model)
+    }
+
+    pub(super) fn miot_candidate(&self) -> bool {
+        self.spec_type
+            .as_deref()
+            .is_some_and(|urn| device_urn(urn).is_ok())
+    }
+}
+
+// Deserialize directly from the authenticated envelope. Converting to Value
+// first would silently discard duplicate status or identity fields.
+#[derive(Deserialize)]
+#[serde(transparent)]
+pub struct Rows(Vec<Item>);
+
+impl Rows {
+    pub fn acknowledged(self, change: &Change) -> Result<bool, WriteResult> {
+        change.acknowledged(self.0)
+    }
+}
+
+pub struct Plan(Selection);
+
+impl<S: Store> Catalog<S> {
+    pub async fn local_plan(
+        &self,
+        transport: &impl HttpTransport,
+        target: &ReadTarget,
+        retry: bool,
+        only: bool,
+    ) -> Option<Plan> {
+        if target.legacy_light() || !target.miot_candidate() {
+            return None;
+        }
+        let mode = if retry {
+            Lookup::RetryControls
+        } else {
+            Lookup::Controls
+        };
+        let selection = self
+            .select(transport, &target.model, target.spec_type.as_deref(), mode)
+            .await
+            .ok()??;
+        let spec = &selection.record.data.spec;
+        // Stay on the cloud when switching would lose an action or a
+        // separately mapped Yeelight control.
+        if !selection.eligible(self, target)
+            || (!only
+                && (actions::supported(spec) || !yeelight::lights(target, Some(spec)).is_empty()))
+        {
+            return None;
+        }
+        let plan = read_plan(spec, false);
+        if plan.is_empty()
+            || plan.len() > MAX_BATCHES * BATCH_SIZE
+            || plan.iter().any(|(_, p)| p.format == "string")
+            || !plan.iter().any(|(s, p)| display_hint(s, p).is_some())
+        {
+            return None;
+        }
+        Some(Plan(selection))
+    }
+}
+
+impl Plan {
+    pub fn current(&self, catalog: &Catalog<impl Store>, target: &ReadTarget) -> bool {
+        self.0.eligible(catalog, target)
+    }
+
+    pub fn batches(&self, target: &ReadTarget) -> Vec<Value> {
+        read_plan(&self.0.record.data.spec, false)
+            .chunks(BATCH_SIZE)
+            .map(|batch| {
+                Value::Array(
+                    batch
+                        .iter()
+                        .map(|(s, p)| json!({"did":target.did,"siid":s.iid,"piid":p.iid}))
+                        .collect(),
+                )
+            })
+            .collect()
+    }
+
+    pub fn decode(&self, target: &ReadTarget, replies: Vec<Rows>) -> Option<Vec<ReadingService>> {
+        let plan = read_plan(&self.0.record.data.spec, false);
+        if replies.len() != plan.len().div_ceil(BATCH_SIZE) {
+            return None;
+        }
+        let mut services = vec![];
+        for (batch, Rows(rows)) in plan.chunks(BATCH_SIZE).zip(replies) {
+            if rows.len() != batch.len() {
+                return None;
+            }
+            append_batch(&mut services, &target.did, batch, rows);
+        }
+        // append_batch joins by DID and both IIDs. A missing/duplicate key,
+        // invalid type or device error must never authorize a partial view.
+        services
+            .iter()
+            .flat_map(|s| &s.properties)
+            .all(|r| matches!(r.state, ReadingState::Value { .. }))
+            .then_some(services)
+    }
+
+    pub fn issue(
+        &self,
+        catalog: &Catalog<impl Store>,
+        target: &ReadTarget,
+        mut services: Vec<ReadingService>,
+    ) -> Option<(Readings, View)> {
+        if !self.current(catalog, target) {
+            return None;
+        }
+        let snapshot = Snapshot::properties(&self.0, &mut services, catalog.wall_time()?, true);
+        let view = View {
+            snapshot,
+            state: settings(&services),
+        };
+        Some((
+            Readings::Available {
+                services,
+                lights: vec![],
+                truncated: false,
+                verify_spec: false,
+            },
+            view,
+        ))
+    }
+}
+
+// Compare the settings that a change can depend on. Ambient temperature
+// or a diagnostic counter changing between reads should not block a fan.
+fn settings(services: &[ReadingService]) -> Vec<Value> {
+    services
+        .iter()
+        .flat_map(|s| &s.properties)
+        .filter_map(|row| match &row.state {
+            ReadingState::Value { value, .. }
+                if matches!(
+                    row.hint,
+                    Some("Power" | "Mode" | "Brightness" | "Temperature" | "Speed" | "Rgb")
+                ) =>
+            {
+                Some(value.clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+pub struct View {
+    snapshot: Snapshot,
+    state: Vec<Value>,
+}
+
+impl View {
+    pub fn current(&self, catalog: &Catalog<impl Store>, target: &ReadTarget) -> bool {
+        self.snapshot.fresh(catalog) && self.snapshot.eligible(catalog, target)
+    }
+
+    pub fn unchanged(&self, services: &[ReadingService]) -> bool {
+        self.state == settings(services)
+    }
+
+    pub fn validate(
+        &self,
+        catalog: &Catalog<impl Store>,
+        change: &Change,
+    ) -> Result<Plan, WriteResult> {
+        use WriteResult::*;
+        let grant = self
+            .snapshot
+            .grants
+            .get(&(change.siid, change.piid))
+            .ok_or(Stale)?;
+        if grant.ticket != change.ticket || !self.current(catalog, &change.target) {
+            return Err(Stale);
+        }
+        let selection = self.snapshot.selection().ok_or(Stale)?;
+        let (_, domain) =
+            policy::domain(&selection.record.data.spec, change.siid, change.piid).ok_or(Stale)?;
+        if !domain.contains(&change.value) || grant.reported == change.value {
+            return Err(Invalid);
+        }
+        Ok(Plan(selection))
+    }
+}

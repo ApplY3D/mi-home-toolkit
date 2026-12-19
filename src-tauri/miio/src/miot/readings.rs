@@ -2,6 +2,8 @@
 //! client, separate from both the public catalog and the caller's view.
 mod actions;
 mod controls;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod local;
 mod policy;
 mod yeelight;
 use super::{spec, Catalog, Property, Selection, Store, Unavailable, INDEX_TTL, SPEC_TTL};
@@ -35,7 +37,7 @@ pub struct ReadTarget {
 
 struct Member {
     #[cfg(not(target_arch = "wasm32"))]
-    local: crate::LocalBulb,
+    local: crate::LocalDevice,
     model: String,
     spec_type: Option<String>,
     online: bool,
@@ -250,7 +252,7 @@ pub struct Reading {
     pub control: Option<Control>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Clone)]
 #[serde(tag = "kind")]
 pub enum ReadingState {
     Unavailable,
@@ -369,7 +371,7 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
     /// exactly as the signed inventory last reported it. No shared, grouped
     /// or child device. Never log it or pass it to the webview.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn local_bulb(&self, country: &str, target: &ReadTarget) -> Option<crate::LocalBulb> {
+    pub fn local_device(&self, country: &str, target: &ReadTarget) -> Option<crate::LocalDevice> {
         let list = self.inventory.list.lock().unwrap();
         let member = list.members.get(&target.did)?.1.as_ref()?;
         let bulb = &member.local;
@@ -377,7 +379,7 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
             || member.group
             || member.model != target.model
             || member.spec_type != target.spec_type
-            || !yeelight::color_bulb(&member.model)
+            || (!target.legacy_light() && !target.miot_candidate())
             || !bulb.sole_owner
             || bulb.owner != self.session.as_ref()?.user_id
         {
@@ -460,28 +462,7 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
             return Ok(Readings::NoSpec);
         }
 
-        let mut plan = Vec::new();
-        for service in spec.into_iter().flat_map(|s| &s.services) {
-            if service
-                .urn
-                .split(':')
-                .nth(3)
-                .is_some_and(|s| s.eq_ignore_ascii_case("device-information"))
-            {
-                continue;
-            }
-            for property in &service.properties {
-                // Avoid arbitrary member data, including JSON in string properties.
-                if group
-                    && (property.format == "string" || display_hint(service, property).is_none())
-                {
-                    continue;
-                }
-                if readable(property) {
-                    plan.push((service, property));
-                }
-            }
-        }
+        let mut plan = spec.map(|s| read_plan(s, group)).unwrap_or_default();
         let truncated = plan.len() > MAX_PROPERTIES;
         plan.truncate(MAX_PROPERTIES);
         let mut services: Vec<ReadingService> = Vec::new();
@@ -755,6 +736,30 @@ fn display_hint(s: &super::Service, p: &Property) -> Option<&'static str> {
         (("speaker", "0000781C"), ("volume", "00000013")) => "Volume",
         _ => return None,
     })
+}
+
+fn read_plan(spec: &super::Specification, group: bool) -> Vec<(&super::Service, &Property)> {
+    let mut plan = Vec::new();
+    for service in &spec.services {
+        if service
+            .urn
+            .split(':')
+            .nth(3)
+            .is_some_and(|s| s.eq_ignore_ascii_case("device-information"))
+        {
+            continue;
+        }
+        for property in &service.properties {
+            // Avoid arbitrary member data, including JSON in string properties.
+            if group && (property.format == "string" || display_hint(service, property).is_none()) {
+                continue;
+            }
+            if readable(property) {
+                plan.push((service, property));
+            }
+        }
+    }
+    plan
 }
 
 fn readable(p: &Property) -> bool {

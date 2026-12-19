@@ -1,0 +1,281 @@
+// A pinned fan with non-default IIDs. The transport scripts only replies,
+// leaving session, inventory, catalog, packet and control validation intact.
+use super::*;
+use miio::miot::Change;
+
+pub(super) const MODEL: &str = "example.fan.wifi";
+const URN: &str = "urn:miot-spec-v2:device:fan:0000A005:example-fan:1";
+
+pub(super) fn catalog(request: &HttpRequest) -> Value {
+    if request.url.ends_with("/instances") {
+        return json!({"instances":[{"model":MODEL,"version":1,"type":URN}]});
+    }
+    assert!(request.url.ends_with("/instance"));
+    json!({"type":URN,"services":[{"iid":7,"type":"urn:miot-spec-v2:service:fan:00007808:example-fan:1",
+    "properties":[
+        {"iid":4,"type":"urn:miot-spec-v2:property:on:00000006:example-fan:1",
+        "description":"Power","format":"bool","access":["read","write"]},
+        {"iid":9,"type":"urn:miot-spec-v2:property:fan-level:00000016:example-fan:1",
+        "description":"Fan Level","format":"uint8","access":["read","write"],"value-range":[1,4,1]}
+    ]}]})
+}
+
+pub(super) fn rows(speed: u32) -> Value {
+    json!([{"did":DID,"siid":7,"piid":9,"code":0,"value":speed},
+           {"did":DID,"siid":7,"piid":4,"code":0,"value":true}])
+}
+
+fn fan() -> ReadTarget {
+    ReadTarget {
+        did: DID.into(),
+        model: MODEL.into(),
+        spec_type: Some(URN.into()),
+    }
+}
+
+fn ack(code: i32) -> Value {
+    json!([{"did":DID,"siid":7,"piid":9,"code":code}])
+}
+
+impl Rig {
+    async fn fan(only: bool) -> Self {
+        let rig = Self::new(false).await;
+        rig.home.bulb.lock().unwrap().miot = true;
+        let mut item = device(DID, MODEL);
+        item["spec_type"] = json!(URN);
+        item["isOnline"] = json!(!only);
+        rig.cloud.lock().unwrap().inventory = vec![item];
+        rig.list().await;
+        assert!(rig.state.set_lan_only(only));
+        rig
+    }
+    fn script(&self, replies: impl IntoIterator<Item = Value>) {
+        self.home.bulb.lock().unwrap().replies.extend(replies);
+    }
+    async fn status(&self) -> Value {
+        serde_json::to_value(
+            self.state
+                .report(self.info.id, &fan(), false)
+                .await
+                .unwrap(),
+        )
+        .unwrap()
+    }
+    async fn speed(&self, view: &Value, speed: u32) -> Value {
+        let change = Change {
+            target: fan(),
+            siid: 7,
+            piid: 9,
+            value: json!(speed),
+            ticket: view["services"][0]["properties"][1]["control"]["ticket"]
+                .as_str()
+                .unwrap()
+                .into(),
+        };
+        serde_json::to_value(
+            self.state
+                .change_property(self.info.id, &change)
+                .await
+                .unwrap(),
+        )
+        .unwrap()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn fan_uses_published_iids_even_if_cloud_reports_offline() {
+    let rig = Rig::fan(true).await;
+    rig.script([rows(1), rows(1), ack(0), rows(3)]);
+    let report = rig.status().await;
+    assert_eq!(report["local"], "Active", "{report}");
+    let properties = &report["services"][0]["properties"];
+    assert_eq!(properties[0]["state"]["value"], true);
+    assert_eq!(properties[1]["state"]["value"], 1);
+    assert_eq!(rig.speed(&report, 5).await["kind"], "Invalid");
+    let result = rig.speed(&report, 3).await;
+    assert_eq!(result["check"]["kind"], "Matched");
+    assert_eq!(result["view"]["local"], "Active");
+    assert_eq!(
+        result["view"]["services"][0]["properties"][1]["state"]["value"],
+        3
+    );
+    assert_eq!(rig.speed(&report, 2).await["kind"], "Stale");
+    let bulb = rig.home.bulb.lock().unwrap();
+    assert_eq!(bulb.calls.len(), 4);
+    assert_eq!(
+        bulb.calls[0],
+        (
+            "get_properties".into(),
+            json!([
+                {"did":DID,"siid":7,"piid":4},{"did":DID,"siid":7,"piid":9}
+            ])
+        )
+    );
+    assert_eq!(
+        bulb.calls[2],
+        (
+            "set_properties".into(),
+            json!([{"did":DID,"siid":7,"piid":9,"value":3}])
+        )
+    );
+    assert_eq!(rig.cloud.lock().unwrap().calls, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn missing_duplicate_foreign_or_ill_typed_properties_cannot_grant() {
+    let rig = Rig::fan(false).await;
+    for key in [
+        "missing",
+        "duplicate",
+        "did",
+        "code",
+        "error",
+        "value",
+        "siid",
+    ] {
+        let mut bad = rows(1);
+        match key {
+            "missing" => {
+                bad.as_array_mut().unwrap().pop();
+            }
+            "duplicate" => bad[1] = bad[0].clone(),
+            "did" => bad[0][key] = json!("222"),
+            "code" => bad[0][key] = Value::Null,
+            "error" => bad[0][key] = json!(-4001),
+            "value" => bad[0][key] = json!("1"),
+            _ => bad[0][key] = json!(2),
+        }
+        rig.script([bad]);
+        let view = rig.status().await;
+        assert_eq!(view["local"], "Standby", "{key}: {view}");
+        assert_eq!(view["kind"], "Available");
+        assert!(!view.to_string().contains("local-"));
+        tokio::time::advance(Duration::from_secs(60)).await;
+    }
+    assert_eq!(rig.home.connects(), 7);
+    assert_eq!(rig.cloud.lock().unwrap().calls, 7);
+}
+
+#[tokio::test(start_paused = true)]
+async fn stale_dependencies_epoch_or_catalog_prevent_delivery() {
+    let rig = Rig::fan(true).await;
+    let mut off = rows(1);
+    off[1]["value"] = json!(false);
+    rig.script([rows(1), off, rows(1), rows(1)]);
+    let view = rig.status().await;
+    assert_eq!(rig.speed(&view, 2).await["kind"], "Stale");
+    let view = rig.status().await;
+    rig.state.set_lan_only(false);
+    assert_eq!(rig.speed(&view, 2).await["kind"], "Stale");
+    let view = rig.status().await;
+    let _ = rig.state.clear_cache().await;
+    assert_eq!(rig.speed(&view, 2).await["kind"], "Stale");
+    assert!(rig
+        .home
+        .bulb
+        .lock()
+        .unwrap()
+        .calls
+        .iter()
+        .all(|(m, _)| m == "get_properties"));
+    assert_eq!(rig.cloud.lock().unwrap().calls, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_replay_after_ambiguous_ack_and_pending_is_not_confirmation() {
+    let rig = Rig::fan(false).await;
+    for (reply, expected) in [
+        (Value::Null, "Unknown"),
+        (ack(-4002), "Rejected"),
+        (ack(99), "Unknown"),
+        (json!([{"did":DID,"siid":7,"piid":4,"code":0}]), "Unknown"),
+        (ack(1), "Acknowledged"),
+    ] {
+        rig.script([rows(1), rows(1), reply]);
+        if expected == "Acknowledged" {
+            rig.script([rows(2)]);
+        }
+        let view = rig.status().await;
+        let result = rig.speed(&view, 2).await;
+        assert_eq!(result["kind"], expected);
+        assert!(result.get("view").is_none());
+        if expected == "Acknowledged" {
+            assert_eq!(result["pending"], true);
+        }
+        assert_eq!(rig.speed(&view, 2).await["kind"], "Stale");
+    }
+    assert_eq!(
+        rig.home
+            .bulb
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
+            .filter(|(m, _)| m == "set_properties")
+            .count(),
+        5
+    );
+    assert_eq!(rig.cloud.lock().unwrap().calls, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn off_and_incomplete_preflight_do_not_offer_an_adjustment_on_either_route() {
+    let rig = Rig::fan(false).await;
+    let mut off = rows(1);
+    off[1]["value"] = json!(false);
+    let mut partial = off.clone();
+    partial[0]["code"] = json!(-4003);
+    rig.script([off, rows(2), partial]);
+    let view = rig.status().await;
+    assert_eq!(view["local"], "Active");
+    assert!(view["services"][0]["properties"][0]
+        .get("control")
+        .is_some());
+    assert!(view["services"][0]["properties"][1]
+        .get("control")
+        .is_none());
+    let view = rig.status().await;
+    assert_eq!(rig.speed(&view, 3).await["kind"], "Stale");
+    assert_eq!(rig.cloud.lock().unwrap().calls, 0);
+    assert_eq!(rig.home.bulb.lock().unwrap().calls.len(), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn different_or_missing_readback_never_reissues_a_ticket() {
+    let rig = Rig::fan(false).await;
+    for (reply, check) in [(rows(1), "Different"), (Value::Null, "Unavailable")] {
+        rig.script([rows(1), rows(1), ack(0), reply]);
+        let view = rig.status().await;
+        let result = rig.speed(&view, 2).await;
+        assert_eq!(result["kind"], "Acknowledged");
+        assert_eq!(result["check"]["kind"], check);
+        assert!(result.get("view").is_none());
+        assert_eq!(rig.speed(&view, 2).await["kind"], "Stale");
+    }
+    assert_eq!(rig.cloud.lock().unwrap().calls, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_a_failed_connection_offers_a_fresh_cloud_route() {
+    let rig = Rig::fan(false).await;
+    rig.script([rows(1)]);
+    let view = rig.status().await;
+    *rig.home.reachable.lock().unwrap() = false;
+    assert_eq!(rig.speed(&view, 2).await["kind"], "Unsent");
+    let cloud = rig.status().await;
+    assert_eq!(cloud["local"], "Standby");
+    assert!(!cloud.to_string().contains("local-"));
+    assert_eq!(rig.home.connects(), 2);
+    assert_eq!(rig.cloud.lock().unwrap().calls, 1);
+    assert_eq!(rig.speed(&view, 2).await["kind"], "Stale");
+}
+
+#[tokio::test(start_paused = true)]
+async fn property_route_checks_the_full_did_before_asking_for_status() {
+    let rig = Rig::fan(true).await;
+    rig.home.bulb.lock().unwrap().miot = false;
+    assert_eq!(rig.status().await["kind"], "LanOnly");
+    assert_eq!(rig.home.connects(), 1);
+    assert!(rig.home.bulb.lock().unwrap().calls.is_empty());
+    assert_eq!(rig.cloud.lock().unwrap().calls, 0);
+}

@@ -5,6 +5,8 @@ mod cache;
 mod files;
 mod index;
 mod readings;
+#[cfg(not(target_arch = "wasm32"))]
+pub use readings::local;
 pub(crate) use readings::{supports_lan, Inventory};
 pub use readings::{
     ActionControl, ActionInput, ActionKind, ActionResult, Argument, Change, Check, Control, Domain,

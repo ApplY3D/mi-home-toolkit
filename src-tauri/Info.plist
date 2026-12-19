@@ -3,6 +3,6 @@
 <plist version="1.0">
 <dict>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Reads and controls compatible Xiaomi lights on your local network.</string>
+	<string>Mi Home Toolkit uses your local network to check the status of compatible Xiaomi devices and control them directly.</string>
 </dict>
 </plist>
