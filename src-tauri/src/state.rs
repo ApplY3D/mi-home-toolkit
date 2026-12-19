@@ -24,6 +24,7 @@ pub enum CommandError {
     InvalidCountry,
     InvalidParams,
     LoginFailed,
+    InvalidCredentials,
     QrExpired,
     QrRejected,
     VerificationRequired,
@@ -39,6 +40,7 @@ pub enum CommandError {
 impl CommandError {
     fn login(error: anyhow::Error) -> Self {
         match error.downcast_ref::<LoginIssue>() {
+            Some(LoginIssue::InvalidCredentials) => Self::InvalidCredentials,
             Some(LoginIssue::QrExpired) => Self::QrExpired,
             Some(LoginIssue::QrRejected) => Self::QrRejected,
             Some(LoginIssue::VerificationRequired) => Self::VerificationRequired,
@@ -1110,6 +1112,17 @@ impl<T: HttpTransport> Login<'_, T> {
                     .is_none_or(|a| a.status != Status::Ready)
             }) {
                 return Err(CommandError::Cancelled);
+            }
+            // A verified restore also updates a label from an older version.
+            if let Some(account) = state
+                .index
+                .accounts
+                .iter_mut()
+                .find(|a| Some(a.id) == restored)
+            {
+                if let Some(saved) = client.saved_session(&country) {
+                    account.mask = saved.mask();
+                }
             }
             state.last_successful_login = self.id.sequence;
             let change = self.state.publish(

@@ -180,11 +180,11 @@ impl Storage {
     }
 
     pub async fn prepare(&self, session: SavedSession, accounts: Vec<Account>) -> Option<Prepared> {
-        // A masked suffix is a display hint, never proof of identity.
-        // Preferences follow the same verified identity, never a matching mask.
+        // A mask only avoids needless keyring prompts. Records are replaced and
+        // preferences kept only for the same verified user.
         let mut previous = None;
         for candidate in accounts {
-            if candidate.status != Status::Removing && candidate.suffix == session.suffix() {
+            if candidate.status != Status::Removing && session.fits(&candidate.mask) {
                 let found = (candidate.id, candidate.profile);
                 if self
                     .load(candidate)
@@ -209,7 +209,7 @@ impl Storage {
         let mut pending = Prepared {
             account: Account {
                 id: Uuid::new_v4(),
-                suffix: session.suffix().into(),
+                mask: session.mask(),
                 country: session.country().into(),
                 status: Status::Ready,
                 profile: previous.map_or_else(Uuid::new_v4, |(_, profile)| profile),
@@ -264,9 +264,9 @@ impl AccountStore for Storage {
         (record.id == account.id
             && session.is_valid()
             && session.country() == account.country
-            && session.suffix() == account.suffix)
-            .then_some(session)
-            .ok_or(())
+            && session.fits(&account.mask))
+        .then_some(session)
+        .ok_or(())
     }
 
     async fn save(&self, id: Uuid, session: SavedSession) -> Result<(), ()> {
@@ -346,6 +346,8 @@ mod tests {
         assert_eq!(account.profile, id);
         let saved = serde_json::to_value(&account).unwrap();
         assert_eq!(saved["profile"], serde_json::json!(id));
+        assert_eq!(saved["mask"], "•••••");
+        assert!(saved.get("suffix").is_none());
         assert_eq!(serde_json::from_value::<Account>(saved).unwrap(), account);
         let mut extra = legacy;
         extra["token"] = "x".into();
@@ -362,6 +364,45 @@ mod tests {
     }
 
     #[test]
+    fn labels_show_at_most_two_digits_at_each_end() {
+        let read = |fields: serde_json::Value| {
+            let mut account = serde_json::json!({
+                "id": Uuid::new_v4(), "country": "de", "status": "Ready"
+            });
+            account
+                .as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            let account: Account = serde_json::from_value(account).unwrap();
+            let index = Index {
+                accounts: vec![account.clone()],
+                selected: None,
+            };
+            index.is_valid().then_some(account.mask)
+        };
+        for (fields, expected) in [
+            (serde_json::json!({"suffix": "6789"}), Some("•••••89")),
+            (serde_json::json!({"suffix": ""}), Some("•••••")),
+            (serde_json::json!({"mask": "12•••••89"}), Some("12•••••89")),
+            (serde_json::json!({"mask": "•••••89"}), Some("•••••89")),
+            (serde_json::json!({"mask": "•••••"}), Some("•••••")),
+            (serde_json::json!({"suffix": "89"}), None),
+            (serde_json::json!({"suffix": "x789"}), None),
+            (serde_json::json!({"mask": "123456789"}), None),
+            (serde_json::json!({"mask": "12•••••"}), None),
+            (serde_json::json!({"mask": "123•••••789"}), None),
+            (serde_json::json!({"mask": "12••••••89"}), None),
+            (
+                serde_json::json!({"mask": "•••••89", "suffix": "6789"}),
+                None,
+            ),
+            (serde_json::json!({}), None),
+        ] {
+            assert_eq!(read(fields.clone()).as_deref(), expected, "{fields}");
+        }
+    }
+
+    #[test]
     fn desktop_index_replaces_metadata_and_consumes_only_valid_startup_choices() {
         // Exercise only the two metadata methods, under a fresh disposable path.
         let root = std::env::temp_dir().join(format!("mi-home-index-{}", Uuid::new_v4()));
@@ -369,7 +410,7 @@ mod tests {
         assert!(store.read_index().unwrap().accounts.is_empty());
         let mut account = Account {
             id: Uuid::new_v4(),
-            suffix: "1234".into(),
+            mask: "12•••••89".into(),
             country: "cn".into(),
             status: Status::Ready,
             profile: Uuid::new_v4(),

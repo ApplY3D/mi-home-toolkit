@@ -1128,7 +1128,7 @@ describe('desktop sign-in and devices', () => {
 
   const saved = {
     id: 'opaque-id',
-    suffix: '1234',
+    mask: '12•••••34',
     country: 'us',
     status: 'Ready',
     profile: 'opaque-profile',
@@ -1728,6 +1728,117 @@ describe('desktop sign-in and devices', () => {
     })
   }
 
+  describe('a rejected password', () => {
+    const typed = ' pass word '
+    const setup = async () => {
+      const results: ReturnType<typeof pending<Session>>[] = []
+      ipc.mockImplementation((name) => {
+        if (name !== 'login' && name !== 'login_qr' && name !== 'restore_account') return null
+        const result = pending<Session>()
+        results.push(result)
+        return result.promise
+      })
+      const fixture = TestBed.createComponent(LoginPageComponent)
+      const page: HTMLElement = fixture.nativeElement
+      document.body.append(page)
+      await fixture.whenStable()
+      const { form } = fixture.componentInstance
+      const { password } = form.controls
+      form.setValue({ ...credentials, password: typed })
+      await fixture.whenStable()
+      const submit = async () => {
+        page.querySelector('form')!.requestSubmit()
+        await fixture.whenStable()
+        expect(password.value).toBe('')
+      }
+      await submit()
+      const reject = async (kind = 'InvalidCredentials', at = results.length - 1) => {
+        results[at].reject({ kind })
+        await settled()
+        await fixture.whenStable()
+      }
+      return { fixture, page, form, password, results, submit, reject }
+    }
+    const settled = () => new Promise((resolve) => setTimeout(resolve))
+
+    it('returns to the field unchanged, masked and selected for another try', async () => {
+      const { page, password, reject, submit, results } = await setup()
+      await reject()
+      const input = page.querySelector<HTMLInputElement>('[formcontrolname=password]')!
+      expect(password.value).toBe(typed)
+      expect([input.value, input.type]).toEqual([typed, 'password'])
+      expect(document.activeElement).toBe(input)
+      expect(auth.notice()).toBe('Sign-in failed. Check your account and password.')
+      // Only the field has it. Nothing is stored or sent until the next submit.
+      expect(JSON.stringify([auth.notice(), auth.session(), auth.accounts()])).not.toContain(typed)
+      expect(JSON.stringify({ ...localStorage, ...sessionStorage })).not.toContain(typed)
+      expect(results).toHaveLength(1)
+      await submit()
+      await reject()
+      expect(password.value).toBe(typed)
+    })
+
+    for (const kind of ['LoginFailed', 'RateLimited', 'VerificationRequired', 'TimedOut', 'RequestFailed'])
+      it('is dropped after ' + kind, async () => {
+        const { password, reject } = await setup()
+        await reject(kind)
+        expect(auth.notice()).not.toBe('')
+        expect(password.value).toBe('')
+      })
+
+    it('is dropped by a cancellation, even if the rejection arrives late or after a new try', async () => {
+      const { password, reject, form, submit, fixture } = await setup()
+      void auth.cancel()
+      await fixture.whenStable()
+      await reject()
+      expect(password.value).toBe('')
+      form.setValue({ ...credentials, password: 'second' })
+      await submit()
+      void auth.cancel()
+      form.setValue({ ...credentials, password: 'third' })
+      await submit()
+      await reject('InvalidCredentials', 1)
+      expect(password.value).toBe('')
+      await reject('InvalidCredentials', 2)
+      expect(password.value).toBe('third')
+    })
+
+    it('does not follow a changed account or server, but keeps a correction', async () => {
+      const { password, reject, form, submit, page } = await setup()
+      for (const change of [{ email: 'other' }, { country: 'us' }]) {
+        await reject()
+        expect(password.value).not.toBe('')
+        form.patchValue(change)
+        expect(password.value).toBe('')
+        password.setValue(typed)
+        await submit()
+      }
+      await reject()
+      const input = page.querySelector<HTMLInputElement>('[formcontrolname=password]')!
+      input.value = 'corrected'
+      input.dispatchEvent(new Event('input'))
+      form.patchValue({ email: 'mistyped account' })
+      expect(password.value).toBe('corrected')
+    })
+
+    it('is dropped by QR sign-in, a saved account, sign-out and leaving the page', async () => {
+      for (const leave of ['qr', 'restore', 'signOut', 'destroy']) {
+        const { password, reject, fixture } = await setup()
+        await reject()
+        expect(password.value).toBe(typed)
+        const page = fixture.componentInstance
+        if (leave === 'qr') page.chooseQr()
+        if (leave === 'restore') void auth.restore('saved')
+        if (leave === 'signOut') void page.signOut()
+        if (leave === 'destroy') fixture.destroy()
+        else await fixture.whenStable()
+        expect(password.value).toBe('')
+        auth.cancel()
+        if (leave !== 'destroy') fixture.destroy()
+      }
+    })
+  })
+
   it('starts QR only on selection, clears the password and forwards just the region and opt-in', async () => {
     const result = pending<Session>()
     ipc.mockImplementation(() => result.promise)
@@ -1860,7 +1971,7 @@ describe('desktop sign-in and devices', () => {
     const page: HTMLElement = fixture.nativeElement
     await fixture.whenStable()
     expect(auth.session()).toBeNull()
-    expect(page.textContent).toContain('••••1234 · USA')
+    expect(page.textContent).toContain('12•••••34 · USA')
     expect(page.textContent).toContain('Checking saved session')
     expect(page.textContent).not.toContain(saved.id)
     expect(ipc).toHaveBeenCalledExactlyOnceWith('restore_account', {
@@ -1916,7 +2027,7 @@ describe('desktop sign-in and devices', () => {
     const page: HTMLElement = fixture.nativeElement
     await fixture.whenStable()
     expect(ipc).not.toHaveBeenCalled()
-    button(page, '••••1234').click()
+    button(page, '12•••••34').click()
     await expect.poll(() => page.textContent).toContain('Sign in again')
     expect(button(page, 'Expired').disabled).toBe(true)
     mockIPC((cmd, args) => {
@@ -1933,7 +2044,7 @@ describe('desktop sign-in and devices', () => {
     await auth.forget(saved.id)
     await fixture.whenStable()
     expect(auth.accounts()).toEqual([])
-    expect(page.textContent).not.toContain('••••1234')
+    expect(page.textContent).not.toContain('12•••••34')
     expect(ipc).toHaveBeenLastCalledWith('forget_account', {
       attempt: { frontend: 8, sequence: 3 },
       accountId: saved.id,
@@ -1958,7 +2069,7 @@ describe('desktop sign-in and devices', () => {
     it(
       'reconciles ' + (failure ? 'denied' : 'successful') + ' forget after sign-out',
       async () => {
-        const other = { ...saved, id: 'other', suffix: '9999' }
+        const other = { ...saved, id: 'other', mask: '99•••••99' }
         const deletion = pending<(typeof saved)[]>()
         const remaining = failure ? [saved, { ...other, status: 'Removing' }] : [saved]
         mockIPC((cmd) => {
@@ -1984,8 +2095,8 @@ describe('desktop sign-in and devices', () => {
         await fixture.whenStable()
         expect(auth.accounts()).toEqual(remaining)
         expect(auth.notice()).toBe('')
-        if (failure) expect(button(page, '••••9999').disabled).toBe(true)
-        else expect(page.textContent).not.toContain('••••9999')
+        if (failure) expect(button(page, '99•••••99').disabled).toBe(true)
+        else expect(page.textContent).not.toContain('99•••••99')
       }
     )
   }

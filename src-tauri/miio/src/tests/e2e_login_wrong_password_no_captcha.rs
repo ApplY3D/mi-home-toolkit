@@ -113,7 +113,10 @@ use crate::transport::HttpMethod::Get;
 async fn test_wrong_password_no_captcha_errors_immediately_without_looping() {
     let mut mi = client(vec![sign(), response(200, WRONG_PASSWORD), sign()]);
     let err = mi.login(USER, PASSWORD).await.unwrap_err();
-    assert!(err.to_string().contains("Please verify your credentials"));
+    assert!(matches!(
+        err.downcast_ref(),
+        Some(crate::LoginIssue::InvalidCredentials)
+    ));
     assert!(mi.session.is_none());
     let sent = mi.transport.finish();
     assert_eq!(sent.len(), 3);

@@ -24,6 +24,7 @@ pub use qr::QrProgress;
 /// Reasons a caller can act on without inspecting server text.
 #[derive(Debug)]
 pub enum LoginIssue {
+    InvalidCredentials,
     VerificationRequired,
     RateLimited,
     TimedOut,
@@ -35,6 +36,7 @@ pub enum LoginIssue {
 impl std::fmt::Display for LoginIssue {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
+            Self::InvalidCredentials => "Login failed: Please verify your credentials.",
             Self::VerificationRequired => "Account verification required",
             Self::RateLimited => "Sent too many codes. Try again tomorrow.",
             Self::TimedOut => "Verification timed out",
@@ -72,7 +74,6 @@ mod login_codes {
     /// tips and descriptions can contain account details or links.
     pub fn error_message(code: i64) -> Option<&'static str> {
         match code {
-            INVALID_CREDENTIAL => Some("Login failed: Please verify your credentials."),
             INVALID_USERNAME => {
                 Some("Login failed: Invalid username format. Please check your email/phone.")
             }
@@ -452,13 +453,23 @@ impl<'a, T: HttpTransport> Login<'a, T> {
                 return self.two_factor(notification).await;
             }
             match data["code"].as_i64() {
+                Some(login_codes::INVALID_CREDENTIAL) => {
+                    return Err(LoginIssue::InvalidCredentials).context("Login step 2");
+                }
                 Some(
-                    login_codes::INVALID_CREDENTIAL_WITH_CAPTCHA
-                    | login_codes::INVALID_CAPTCHA_CODE,
+                    code @ (login_codes::INVALID_CREDENTIAL_WITH_CAPTCHA
+                    | login_codes::INVALID_CAPTCHA_CODE),
                 ) => {
                     // One refresh distinguishes a new challenge from a wrong password.
                     let (new_sign, solved) = self.sign(&mut remaining).await?;
-                    ensure!(solved, "Login failed: Please verify your credentials.");
+                    if !solved {
+                        // Only the first code says anything about the password.
+                        return Err(if code == login_codes::INVALID_CREDENTIAL_WITH_CAPTCHA {
+                            LoginIssue::InvalidCredentials.into()
+                        } else {
+                            code_error("Login step 2", &data)
+                        });
+                    }
                     sign = new_sign;
                     answer = None;
                 }

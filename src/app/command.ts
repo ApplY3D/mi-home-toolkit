@@ -11,6 +11,7 @@ const messages = {
   QrExpired: 'This QR code expired. Request a new code to try again.',
   QrRejected: 'QR sign-in was not approved. Try a new code or use your password.',
   LoginFailed: 'Sign-in failed. Check your credentials and connection, then try again.',
+  InvalidCredentials: 'Sign-in failed. Check your account and password.',
   VerificationRequired:
     'Complete verification in your Xiaomi Account, then sign in here again.',
   RateLimited: 'Too many verification codes requested. Try again tomorrow.',

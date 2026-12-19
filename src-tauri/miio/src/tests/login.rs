@@ -250,6 +250,36 @@ async fn captcha_retries_use_the_new_ick_and_sign() {
 }
 
 #[tokio::test]
+async fn only_a_definite_rejection_is_reported_as_a_wrong_password() {
+    for (replies, rejected) in [
+        (vec![sign(), response(200, r#"{"code":70002}"#)], true),
+        (vec![sign(), response(200, WRONG_PASSWORD), sign()], true),
+        // A rejected CAPTCHA, an unknown code and a limit say nothing about it.
+        (
+            vec![sign(), response(200, r#"{"code":87001}"#), sign()],
+            false,
+        ),
+        (vec![sign(), response(200, r#"{"code":20003}"#)], false),
+        (vec![sign(), response(200, r#"{"code":70022}"#)], false),
+        // Step 1 always answers 70016. Without a _sign it is only malformed.
+        (vec![response(200, r#"{"code":70016}"#)], false),
+    ] {
+        let mut mi = client(replies);
+        let error = mi.login(USER, PASSWORD).await.unwrap_err();
+        assert_eq!(
+            matches!(
+                error.downcast_ref(),
+                Some(crate::LoginIssue::InvalidCredentials)
+            ),
+            rejected,
+            "{error:#}"
+        );
+        assert!(!format!("{error:#}").contains(PASSWORD));
+        mi.transport.finish();
+    }
+}
+
+#[tokio::test]
 async fn captcha_during_refresh_retries_auth_with_fresh_sign() {
     let mut mi = client(vec![
         sign(),

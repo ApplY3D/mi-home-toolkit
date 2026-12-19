@@ -640,11 +640,17 @@ async fn only_opted_in_sessions_restore_with_the_same_identity_and_region() {
     let (mut restarted, startup) = TestApp::start(app.store.clone()).await;
     assert!(startup.session.is_none());
     assert_eq!(startup.restore, Some(account));
-    let picker = serde_json::to_string(&startup).unwrap();
-    assert!(picker.contains("6789"));
-    let index = serde_json::to_string(&*app.store.index.lock().unwrap()).unwrap();
+    // Either random UUID can contain the old four-digit suffix by chance.
+    let without_ids = |json: String| {
+        json.replace(&account.to_string(), "")
+            .replace(&signed_in.profile.unwrap().to_string(), "")
+    };
+    let picker = without_ids(serde_json::to_string(&startup).unwrap());
+    assert!(picker.contains("\"12•••••89\""));
+    let index = without_ids(serde_json::to_string(&*app.store.index.lock().unwrap()).unwrap());
     for secret in [
         "123456789",
+        "6789",
         "test-password",
         "SENTINEL",
         "ssecurity",
@@ -812,6 +818,71 @@ async fn preferences_follow_one_verified_identity_but_not_a_mask_or_a_forgotten_
 }
 
 #[tokio::test]
+async fn equal_and_older_masks_never_stand_in_for_the_verified_user() {
+    let mut app = TestApp::new().await;
+    // All four share one mask. 12345678 and 12995678 also shared an old suffix.
+    let users = [12345678, 12995678, 12000078, 1277778];
+    let mut sequence = 0;
+    let mut sessions = vec![];
+    for user in users {
+        sequence += 1;
+        sessions.push(app.remember(sequence, user).await);
+    }
+    let accounts = app.state.saved_accounts();
+    assert_eq!(accounts.len(), users.len());
+    assert!(accounts.iter().all(|a| a.mask == "12•••••78"));
+
+    // Read the same records as an older version left them.
+    for account in &mut app.store.index.lock().unwrap().accounts {
+        let mut old = serde_json::to_value(&*account).unwrap();
+        old.as_object_mut().unwrap().remove("mask");
+        old["suffix"] = "5678".into();
+        *account = serde_json::from_value(old).unwrap();
+    }
+    let (mut app, startup) = TestApp::start(app.store.clone()).await;
+    assert!(!startup.warning);
+    assert!(startup.accounts.iter().all(|a| a.mask == "•••••78"));
+
+    // Signing in again replaces only that user's record and keeps its preferences.
+    for (i, user) in users.into_iter().enumerate().rev() {
+        sequence += 1;
+        let again = app.remember(sequence, user).await;
+        assert_eq!(again.profile, sessions[i].profile);
+        assert_ne!(again.account, sessions[i].account);
+        assert_eq!(app.state.saved_accounts().len(), users.len());
+    }
+    assert!(app
+        .state
+        .saved_accounts()
+        .iter()
+        .all(|a| a.mask == "12•••••78"));
+}
+
+#[tokio::test]
+async fn a_verified_restore_updates_an_older_label_but_a_failed_one_keeps_it() {
+    let mut app = TestApp::new().await;
+    let first = app.remember(1, 123456789).await;
+    let id = first.account.unwrap();
+    let label = |store: &FakeStore| store.index.lock().unwrap().accounts[0].mask.clone();
+    app.store.index.lock().unwrap().accounts[0].mask = "•••••89".into();
+    let (mut app, _) = TestApp::start(app.store.clone()).await;
+    let restore = app.restore(1, id);
+    drop(app.next().await.1);
+    assert_eq!(bounded(restore).await.unwrap(), Err(RestoreFailed));
+    assert_eq!(label(&app.store), "•••••89");
+
+    let restore = app.restore(2, id);
+    app.respond(response(EMPTY)).await;
+    let session = bounded(restore).await.unwrap().unwrap();
+    assert_eq!(
+        (session.account, session.profile),
+        (Some(id), first.profile)
+    );
+    assert_eq!(label(&app.store), "12•••••89");
+    assert_eq!(app.state.saved_accounts()[0].mask, "12•••••89");
+}
+
+#[tokio::test]
 async fn missing_locked_oversized_and_malformed_records_never_reach_http() {
     let mut app = TestApp::new().await;
     let id = app.remember(1, 123456789).await.account.unwrap();
@@ -955,7 +1026,7 @@ async fn blocked_keyring_read_or_write_cannot_prevent_logout_or_publish_late() {
 async fn invalid_public_metadata_is_not_displayed_or_trusted() {
     let mut app = TestApp::new().await;
     app.remember(1, 123456789).await;
-    app.store.index.lock().unwrap().accounts[0].suffix = "SENTINEL".into();
+    app.store.index.lock().unwrap().accounts[0].mask = "SENTINEL".into();
     let (mut app, startup) = TestApp::start(app.store.clone()).await;
     assert!(startup.warning);
     assert!(startup.accounts.is_empty() && startup.restore.is_none());
