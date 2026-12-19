@@ -20,6 +20,9 @@ can reach devices directly on your home network or use Xiaomi Cloud.
 
 ### 1. Sign in
 
+Only one desktop instance can use the same app data directory at a time.
+If you launch it again, the second copy exits. Use the window already open.
+
 Sign in with your Xiaomi account and choose the server location for your devices.
 Leave **Remember me** unchecked to use the session only until the app closes.
 On a trusted computer, check it to keep the session in macOS Keychain, Windows
