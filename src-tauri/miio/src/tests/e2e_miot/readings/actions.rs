@@ -26,7 +26,7 @@ use crate::miot::{ActionResult, Invocation};
 
 // Synthetic variant of the published lamp. Reverse numeric PIID order and
 // include a decoy duration in another service. Neither duration is writable.
-fn fixture() -> Value {
+pub(super) fn fixture() -> Value {
     let mut spec: Value = serde_json::from_str(SPEC).unwrap();
     let s = &mut spec["services"][0];
     s["description"] = json!("Light");

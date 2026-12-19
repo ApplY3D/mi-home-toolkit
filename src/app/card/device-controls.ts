@@ -196,9 +196,8 @@ const skipped: Record<LocalSkip, string> = {
   CloudActions: 'Auto keeps actions on Xiaomi Cloud.',
   CloudLight: 'Auto keeps Yeelight controls on Xiaomi Cloud.',
   NoProperties: 'No supported local readings.',
-  TooManyProperties: 'The report exceeds 18 fields.',
+  TooManyProperties: 'Auto keeps reports over 18 fields on Xiaomi Cloud.',
   Text: 'Local reads don’t support text fields.',
-  NoDisplay: 'No recognized local readings.',
 }
 
 function hasValue(data: Snapshot) {
@@ -267,8 +266,13 @@ export class DeviceControls {
       typeof local === 'object' &&
       typeof local.Skipped === 'string' &&
       Object.hasOwn(skipped, local.Skipped)
-    )
-      return 'Local read skipped. ' + skipped[local.Skipped]
+    ) {
+      const reason =
+        local.Skipped === 'Text' && !this.lanOnly
+          ? 'Auto keeps text fields on Xiaomi Cloud.'
+          : skipped[local.Skipped]
+      return 'Local read skipped. ' + reason
+    }
     return ''
   })
   // A single offline row still rules out a separate Yeelight setup request.
@@ -279,7 +283,10 @@ export class DeviceControls {
   incomplete = computed(() => {
     const data = this.readings()
     if (data?.kind !== 'Available') return ''
-    if (data.batchFailed) return 'Read interrupted. Values are read-only.'
+    if (data.batchFailed)
+      return data.local === 'Active'
+        ? 'Local read incomplete. Values are read-only.'
+        : 'Read interrupted. Values are read-only.'
     return this.cloudOffline() ? 'Some fields offline. Values are read-only.' : ''
   })
   private success = signal<{ time: string; stamp: GrantStamp } | null>(null)
@@ -571,6 +578,7 @@ export class DeviceControls {
   // timer tick could also cause a cloud read for an unsupported device.
   // After a failure, allow a slower retry while the card stays visible.
   bulbChanged() {
+    if (this.local() === 'Active' && this.incomplete()) return
     if (!localBulb(this.device) && this.local() !== 'Active') {
       if (!this.localVerified || (this.stamp?.age() ?? 0) < 90_000) return
     }
@@ -758,7 +766,8 @@ export class DeviceControls {
           this.grants.set(key, { ticket: control.ticket, value: state.value, stored })
       }
     if (offline || this.lanStamp?.revision !== stamp.revision) this.forgetLan()
-    if (data?.kind === 'Available' && data.local === 'Active') this.localVerified = true
+    if (data?.kind === 'Available' && data.local === 'Active' && !data.batchFailed)
+      this.localVerified = true
     const previous = this.readings()
     this.readings.set(data)
     this.queue.remember(this.device, this.scope(), data)

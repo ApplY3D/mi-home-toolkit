@@ -30,7 +30,7 @@ const BATCH: usize = 14;
 const MAX_PROPERTIES: usize = 5 * BATCH;
 const RESPONSE_LIMIT: usize = 256 * 1024;
 
-#[derive(Deserialize, PartialEq)]
+#[derive(Clone, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ReadTarget {
     pub did: String,
@@ -268,6 +268,8 @@ pub enum Readings {
         truncated: bool,
         #[serde(skip_serializing_if = "is_zero")]
         omitted: usize,
+        #[serde(rename = "omittedText", skip_serializing_if = "is_zero")]
+        omitted_text: usize,
         #[serde(rename = "batchFailed", skip_serializing_if = "std::ops::Not::not")]
         batch_failed: bool,
         #[serde(rename = "unavailableActions", skip_serializing_if = "is_zero")]
@@ -673,6 +675,7 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
             services,
             truncated: omitted > 0,
             omitted,
+            omitted_text: 0,
             batch_failed,
             unavailable_actions,
         })

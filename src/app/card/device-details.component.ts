@@ -102,6 +102,13 @@ export class DeviceDetailsComponent {
     return data?.kind === 'Available' || data?.kind === 'Offline' ? data : null
   })
   omitted = computed(() => count(this.coverage()?.omitted))
+  omittedText = computed(() => {
+    const data = this.coverage()
+    return data?.kind === 'Available' && data.local === 'Active'
+      ? Math.min(this.omitted(), count(data.omittedText))
+      : 0
+  })
+  overLimit = computed(() => this.omitted() - this.omittedText())
   unavailable = computed(() => count(this.coverage()?.unavailableActions))
   summary = computed(() => {
     const card = this.card()
@@ -123,12 +130,14 @@ export class DeviceDetailsComponent {
     lines.push(`Result: ${result}`)
     if (card.localIssue()) lines.push(card.localIssue())
     if (available && !card.answered()) lines.push(card.status())
-    if (available?.batchFailed) lines.push('Cloud batch failed')
+    if (available?.batchFailed)
+      lines.push(available.local === 'Active' ? 'Local read incomplete' : 'Cloud batch failed')
     if (available && card.cloudOffline()) lines.push('Offline fields')
     if (card.stale()) lines.push('Settings: Stale')
     if (available?.verifySpec === true) lines.push('Spec: Unverified')
     if (this.omitted()) lines.push(`Omitted fields: ${this.omitted()}`)
     else if (available?.truncated === true) lines.push('Truncated: Yes')
+    if (this.omittedText()) lines.push(`Text fields omitted: ${this.omittedText()}`)
     if (this.unavailable()) lines.push(`Unavailable actions: ${this.unavailable()}`)
     return lines.join('\n')
   })

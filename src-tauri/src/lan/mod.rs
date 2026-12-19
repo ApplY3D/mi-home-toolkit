@@ -358,6 +358,7 @@ impl Hub {
             lights,
             truncated: false,
             omitted: 0,
+            omitted_text: 0,
             batch_failed: false,
             unavailable_actions: 0,
             verify_spec: false,

@@ -451,3 +451,73 @@ async fn desktop_reports_skips_omissions_and_incomplete_cloud_batches_separately
         }
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn lan_only_keeps_partial_values_but_never_issues_or_reuses_incomplete_grants() {
+    for missing in [4, 9, 100] {
+        let rig = Rig::fan(true).await;
+        rig.cloud.lock().unwrap().extra_fields = 1;
+        let mut full = rows(1);
+        full.as_array_mut()
+            .unwrap()
+            .push(json!({"did":DID,"siid":7,"piid":100,"code":0,"value":5}));
+        let mut partial = full.clone();
+        partial
+            .as_array_mut()
+            .unwrap()
+            .retain(|v| v["piid"] != missing);
+        rig.script([partial.clone(), full, partial]);
+        let read = rig.status().await;
+        assert_eq!(read["local"], "Active", "{read}");
+        assert_eq!(read["batchFailed"], true);
+        assert!(!read.to_string().contains("ticket"));
+        assert!(read.to_string().contains("Unavailable"));
+        let view = rig.status().await;
+        assert_eq!(rig.speed(&view, 2).await["kind"], "Stale");
+        assert_eq!(rig.speed(&view, 2).await["kind"], "Stale");
+        assert_eq!(rig.calls(), 0);
+        assert!(rig
+            .home
+            .bulb
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
+            .all(|(method, _)| method == "get_properties"));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn bounded_lan_read_preflight_and_readback_use_the_same_three_batches() {
+    let rig = Rig::fan(true).await;
+    rig.cloud.lock().unwrap().extra_fields = 17;
+    let batches = |speed| {
+        let mut all = rows(speed).as_array().unwrap().clone();
+        all.extend(
+            (100..116).map(|piid| json!({"did":DID,"siid":7,"piid":piid,"code":0,"value":1})),
+        );
+        all.chunks(6).map(|batch| json!(batch)).collect::<Vec<_>>()
+    };
+    rig.script([batches(1)[0].clone(), Value::Null]);
+    let partial = rig.status().await;
+    assert_eq!(partial["batchFailed"], true);
+    assert_eq!(partial["omitted"], 1);
+    assert!(!partial.to_string().contains("ticket"));
+    rig.script(batches(1));
+    rig.script(batches(1));
+    rig.script([ack(0)]);
+    rig.script(batches(3));
+    let view = rig.status().await;
+    assert_eq!(view["omitted"], 1);
+    let result = rig.speed(&view, 3).await;
+    assert_eq!(result["check"]["kind"], "Matched");
+    assert_eq!(result["view"]["omitted"], 1);
+    assert_eq!(rig.speed(&view, 2).await["kind"], "Stale");
+    assert_eq!(rig.calls(), 0);
+    let bulb = rig.home.bulb.lock().unwrap();
+    let calls = &bulb.calls[2..];
+    assert_eq!(calls.len(), 10);
+    assert_eq!(calls[..3], calls[3..6]);
+    assert_eq!(calls[..3], calls[7..]);
+    assert_eq!(calls[6].0, "set_properties");
+}
