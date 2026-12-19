@@ -1396,6 +1396,257 @@ describe('device cards', () => {
     expect(mi.setProperty).toHaveBeenCalledExactlyOnceWith(bulb, 2, 2, 'level', 65)
   })
 
+  describe('slider wheel', () => {
+    function wheel(slider: HTMLInputElement, deltaY = -100, options: WheelEventInit = {}) {
+      const event = new WheelEvent('wheel', { bubbles: true, cancelable: true, deltaY, ...options })
+      // happy-dom omits the inherited mouse modifiers on WheelEvent.
+      for (const key of ['ctrlKey', 'metaKey', 'shiftKey', 'altKey'] as const)
+        if (options[key]) Object.defineProperty(event, key, { value: true })
+      slider.dispatchEvent(event)
+      return event.defaultPrevented
+    }
+
+    async function focused() {
+      const card = await clockCard()
+      const slider = card.host.querySelector<HTMLInputElement>('article input[type=range]')!
+      slider.focus()
+      return { ...card, slider }
+    }
+
+    it('leaves hover, horizontal scroll, zoom, modifiers and locked controls alone', async () => {
+      const { slider, fixture, advance } = await focused()
+      slider.blur()
+      expect(wheel(slider)).toBe(false)
+      slider.focus()
+      const focus = vi.spyOn(document, 'hasFocus').mockReturnValue(false)
+      expect(wheel(slider)).toBe(false)
+      focus.mockRestore()
+      expect(wheel(slider, 0)).toBe(false)
+      expect(wheel(slider, -2, { deltaX: 5 })).toBe(false)
+      expect(wheel(slider, -1, { cancelable: false })).toBe(false)
+      for (const key of ['ctrlKey', 'metaKey', 'shiftKey', 'altKey'])
+        expect(wheel(slider, -100, { [key]: true })).toBe(false)
+      fixture.componentInstance.controls()!.refreshingDevice.set(true)
+      expect(wheel(slider)).toBe(false)
+      await advance(500)
+      expect(slider.value).toBe('64')
+      expect(mi.setProperty).not.toHaveBeenCalled()
+    })
+
+    it('paints each step, gathers fine pixel deltas and releases the burst once', async () => {
+      mi.setProperty.mockReturnValueOnce(pending().promise)
+      const { slider, host, advance } = await focused()
+      expect(wheel(slider)).toBe(true)
+      await advance(150)
+      expect(slider.getAttribute('aria-valuetext')).toBe('65%')
+      expect(host.querySelector('article .level-track')!.textContent).toContain('65%')
+      for (let i = 0; i < 20; i++) wheel(slider, -2)
+      expect(slider.value).toBe('66')
+      await advance(150)
+      wheel(slider, -3, { deltaMode: WheelEvent.DOM_DELTA_LINE })
+      wheel(slider, 1, { deltaMode: WheelEvent.DOM_DELTA_PAGE })
+      await advance(150)
+      expect(mi.setProperty).not.toHaveBeenCalled()
+      await advance(200)
+      expect(mi.setProperty).toHaveBeenCalledExactlyOnceWith(expect.anything(), 2, 2, 'level', 66)
+    })
+
+    it('honors a non-unit step and both bounds without writing a round trip', async () => {
+      const domain = { ...range.domain, min: 59, max: 72, step: 5 }
+      const level = { ...brightness, control: { ...range, domain } }
+      mi.getReadings.mockResolvedValueOnce({
+        ...snapshot,
+        services: [{ ...light, properties: [light.properties[0], level] }],
+      })
+      const { slider, advance } = await focused()
+      wheel(slider)
+      wheel(slider)
+      expect(slider.value).toBe('69')
+      wheel(slider, 100)
+      await advance(500)
+      expect(mi.setProperty).not.toHaveBeenCalled()
+      wheel(slider, 100)
+      wheel(slider, 100)
+      expect(slider.value).toBe('59')
+      await advance(500)
+      expect(mi.setProperty).toHaveBeenCalledExactlyOnceWith(expect.anything(), 2, 2, 'level', 59)
+    })
+
+    for (const cause of [
+      'blur',
+      'window',
+      'Escape',
+      'hidden',
+      'destroy',
+      'refresh',
+      'session',
+      'expiry',
+    ]) {
+      it('discards a queued release on ' + cause, async () => {
+        const { slider, show, fixture } = await focused()
+        expect(wheel(slider)).toBe(true)
+        if (cause === 'blur') slider.blur()
+        if (cause === 'window') window.dispatchEvent(new Event('blur'))
+        if (cause === 'Escape')
+          slider.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+        if (cause === 'hidden') show(false)
+        if (cause === 'destroy') fixture.destroy()
+        if (cause === 'refresh') fixture.componentInstance.controls()!.refresh('manual')
+        if (cause === 'session') session.set({ id: 1, revision: 1 })
+        if (cause === 'expiry') vi.setSystemTime(Date.now() + 300_000)
+        vi.advanceTimersByTime(500)
+        expect(slider.value).toBe('64')
+        expect(mi.setProperty).not.toHaveBeenCalled()
+      })
+    }
+
+    it('cancels on panel close even when the card remains visible', async () => {
+      const { open, find } = await render()
+      const slider = (await open()).querySelector<HTMLInputElement>('input[type=range]')!
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      slider.focus()
+      expect(wheel(slider)).toBe(true)
+      find('dialog [aria-label="Close"]').click()
+      await vi.advanceTimersByTimeAsync(500)
+      expect(mi.setProperty).not.toHaveBeenCalled()
+    })
+
+    for (const pointer of [false, true]) {
+      it('yields to a new ' + (pointer ? 'drag' : 'key press'), async () => {
+        const { slider, advance } = await focused()
+        wheel(slider)
+        move(slider, 89)
+        change(slider, '89')
+        expect(slider.value).toBe('65')
+        if (pointer) press(slider)
+        else slider.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft' }))
+        expect(slider.value).toBe('64')
+        expect(wheel(slider)).toBe(false)
+        move(slider, 63)
+        await advance(500)
+        expect(mi.setProperty).not.toHaveBeenCalled()
+        if (pointer) change(slider, '63')
+        else slider.dispatchEvent(new KeyboardEvent('keyup', { key: 'ArrowLeft' }))
+        expect(mi.setProperty).toHaveBeenCalledExactlyOnceWith(expect.anything(), 2, 2, 'level', 63)
+      })
+    }
+
+    function levelReport(level: number, ticket: string, local = false) {
+      const row = { ...brightness, state: value(level), control: { ...range, ticket } }
+      return {
+        ...available,
+        local: local ? 'Active' : undefined,
+        services: [{ ...light, properties: [light.properties[0], row] }],
+      }
+    }
+
+    for (const local of [false, true]) {
+      for (const gap of [60, 300, 400, 600, 900]) {
+        for (const input of ['wheel', 'key', 'drag']) {
+          it(input + ' reaches 74 at ' + gap + ' ms intervals, local=' + local, async () => {
+            const wait = (ms: number) => new Promise<void>((done) => setTimeout(done, ms))
+            let level = 64
+            let serial = 0
+            const ticket = () => 'grant-' + ++serial
+            mi.getReadings.mockImplementation(async () => {
+              if (serial) await wait(local ? 75 : 350)
+              return levelReport(level, ticket(), local)
+            })
+            mi.setProperty.mockImplementation(async (_device, _siid, _piid, _grant, next) => {
+              await wait(local ? 150 : 700)
+              level = next
+              return local
+                ? { ...matched(next), view: levelReport(level, ticket(), true) }
+                : matched(next, ticket())
+            })
+            const { slider, advance, fixture } = await focused()
+            for (let step = 0; step < 10; step++) {
+              if (input === 'wheel') expect(wheel(slider)).toBe(true)
+              else {
+                const key = { key: 'ArrowRight' }
+                if (input === 'key') slider.dispatchEvent(new KeyboardEvent('keydown', key))
+                else press(slider)
+                const next = slider.valueAsNumber + 1
+                move(slider, next)
+                change(slider, String(next))
+                if (input === 'key') slider.dispatchEvent(new KeyboardEvent('keyup', key))
+              }
+              await advance(gap)
+            }
+            await advance(15_000)
+            expect(level).toBe(74)
+            expect(slider.value).toBe('74')
+            expect(document.activeElement).toBe(slider)
+            expect(fixture.componentInstance.controls()!.pending()).toBe(false)
+            const calls = mi.setProperty.mock.calls
+            expect(new Set(calls.map((call) => call[3])).size).toBe(calls.length)
+            if (input === 'wheel' && gap === 60) expect(calls).toHaveLength(1)
+          })
+        }
+      }
+    }
+
+    // A reply during the next burst retires the old grant, not the user's
+    // new step. Release must reconcile it against the waiting report.
+    for (const reply of ['new report', 'rotated grant']) {
+      it('releases the next wheel edit with a fresh ticket after a ' + reply, async () => {
+        const first = pending()
+        mi.setProperty.mockReturnValueOnce(first.promise).mockReturnValueOnce(pending().promise)
+        const { slider, advance } = await focused()
+        wheel(slider)
+        await advance(300)
+        expect(wheel(slider)).toBe(true)
+        expect(slider.value).toBe('66')
+        const report = levelReport(65, 'fresh')
+        mi.getReadings.mockResolvedValueOnce(report)
+        first.resolve(reply === 'new report' ? { ...matched(65), view: report } : matched(65))
+        await advance(500)
+        expect(slider.value).toBe('66')
+        expect(mi.setProperty.mock.calls.map((call) => call.slice(3))).toEqual([
+          ['level', 65],
+          ['fresh', 66],
+        ])
+      })
+    }
+
+    for (const reply of ['off', 'pending', 'unknown']) {
+      it('does not send a wheel step across a reply of ' + reply, async () => {
+        const first = pending()
+        mi.setProperty.mockReturnValueOnce(first.promise)
+        const { slider, advance } = await focused()
+        wheel(slider)
+        await advance(300)
+        wheel(slider)
+        const off = levelReport(65, 'fresh')
+        off.services[0].properties[0] = power
+        if (reply === 'off') first.resolve({ ...matched(65), view: off })
+        if (reply === 'pending') first.resolve({ ...matched(65), pending: true })
+        if (reply === 'unknown') first.resolve({ kind: 'Unknown' })
+        await advance(15_000)
+        expect(mi.setProperty).toHaveBeenCalledExactlyOnceWith(expect.anything(), 2, 2, 'level', 65)
+      })
+    }
+
+    it('cannot queue brightness behind a switch-off before the next paint', async () => {
+      mi.setProperty.mockReturnValueOnce(pending().promise)
+      const { slider, fixture, find, host, advance } = await focused()
+      const write = vi.spyOn(fixture.componentInstance.controls()!, 'write')
+      wheel(slider)
+      find('article [role=switch]').click()
+      vi.advanceTimersByTime(300)
+      await advance(1)
+      expect(write).toHaveBeenCalledTimes(1)
+      expect(host.querySelector('article input[type=range]')).toBeNull()
+      expect(mi.setProperty).toHaveBeenCalledExactlyOnceWith(
+        expect.anything(),
+        2,
+        1,
+        'switch',
+        false
+      )
+    })
+  })
+
   it('consumes only an active slider Escape and rejects late release', async () => {
     const { open, settle } = await render()
     const panel = await open()

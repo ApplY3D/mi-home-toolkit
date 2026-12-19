@@ -76,6 +76,7 @@ import {
               [value]="draft()"
               [attr.aria-disabled]="blocked()"
               (pointerdown)="drag($event)"
+              (wheel)="wheel($event, slider)"
               (keydown)="keyDown($event)"
               (keyup)="keyUp($event)"
               (blur)="cancel()"
@@ -234,6 +235,12 @@ export class PropertyControlComponent {
     field: Field
     key?: string
     slider?: HTMLInputElement
+    wheel?: {
+      timer?: ReturnType<typeof setTimeout>
+      current: () => boolean
+      direction: number
+      distance: number
+    }
     listeners: AbortController
   }
   // Another field's pending choice repaints this one. Keep a drag in place.
@@ -254,6 +261,7 @@ export class PropertyControlComponent {
   }
 
   private begin(key?: string) {
+    if (this.gesture?.wheel) this.cancel()
     if (!this.card().beginEdit(this.cancel)) return
     this.gesture?.listeners.abort()
     this.gesture = { field: this.field(), key, listeners: new AbortController() }
@@ -295,6 +303,71 @@ export class PropertyControlComponent {
     )
     document.addEventListener('contextmenu', this.cancel, options)
     window.addEventListener('blur', this.cancel, { signal: drag.listeners.signal })
+  }
+
+  wheel(event: WheelEvent, slider: HTMLInputElement) {
+    const { deltaMode, deltaX, deltaY } = event
+    if (
+      document.activeElement !== slider ||
+      !document.hasFocus() ||
+      !event.cancelable ||
+      event.defaultPrevented ||
+      event.ctrlKey ||
+      event.metaKey ||
+      event.shiftKey ||
+      event.altKey ||
+      event.buttons ||
+      !Number.isFinite(deltaY) ||
+      Math.abs(deltaY) <= Math.abs(deltaX) ||
+      this.blocked() ||
+      (this.gesture && !this.gesture.wheel)
+    )
+      return
+
+    const domain = this.field().row.control?.domain
+    const value = this.draft()
+    if (domain?.kind !== 'Range' || typeof value !== 'number') return
+    const direction = -Math.sign(deltaY)
+    const next = value + direction * domain.step
+    const within = next >= domain.min && next <= domain.max
+    if (!this.gesture) {
+      if (!within) return
+      const edit = this.begin()
+      if (!edit) return
+      edit.slider = slider
+      edit.wheel = { current: this.card().wheelGuard(edit.field), direction: 0, distance: 0 }
+      window.addEventListener('blur', this.cancel, { signal: edit.listeners.signal })
+    }
+    const wheel = this.gesture?.wheel
+    if (!wheel) return
+    if (!wheel.current()) return this.cancel()
+    event.preventDefault()
+
+    // Respond immediately to a notch or reversal. Gather small trackpad
+    // deltas between steps so momentum doesn't race to the end of the range.
+    wheel.distance += Math.abs(deltaY) / (deltaMode === WheelEvent.DOM_DELTA_PIXEL ? 40 : 1)
+    if (direction !== wheel.direction || wheel.distance >= 1) {
+      wheel.direction = direction
+      wheel.distance = 0
+      if (within) {
+        slider.value = String(next)
+        this.draft.set(next)
+      }
+    }
+    clearTimeout(wheel.timer)
+    wheel.timer = setTimeout(() => {
+      if (this.gesture?.wheel !== wheel) return
+      const state = this.gesture.field.row.state
+      if (
+        document.activeElement !== slider ||
+        !document.hasFocus() ||
+        !wheel.current() ||
+        state.kind !== 'Value' ||
+        state.value === this.draft()
+      )
+        return this.cancel()
+      this.finish(this.draft())
+    }, 250)
   }
 
   // A press records identity only. It may end elsewhere or span a refresh.
@@ -412,6 +485,7 @@ export class PropertyControlComponent {
   private release() {
     this.colorPress = undefined
     const slider = this.gesture?.slider
+    clearTimeout(this.gesture?.wheel?.timer)
     this.gesture?.listeners.abort()
     this.gesture = undefined
     return slider
@@ -452,7 +526,11 @@ export class PropertyControlComponent {
   }
 
   preview(input: HTMLInputElement) {
-    if (this.blocked() || this.gesture?.field.reported !== this.field().reported)
+    if (
+      this.gesture?.wheel ||
+      this.blocked() ||
+      this.gesture?.field.reported !== this.field().reported
+    )
       input.value = String(this.draft())
     else {
       this.gesture.slider = input
@@ -462,7 +540,7 @@ export class PropertyControlComponent {
 
   change(input: HTMLInputElement) {
     if (this.gesture?.key) return
-    this.finish(input.valueAsNumber)
+    if (!this.gesture?.wheel) this.finish(input.valueAsNumber)
     input.value = String(this.draft())
   }
 
