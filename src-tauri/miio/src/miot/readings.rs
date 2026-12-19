@@ -36,6 +36,7 @@ pub struct ReadTarget {
 }
 
 struct Member {
+    row_ref: uuid::Uuid,
     #[cfg(not(target_arch = "wasm32"))]
     local: crate::LocalDevice,
     model: String,
@@ -53,6 +54,9 @@ const MAX_ABSENCES: usize = 4096;
 
 #[derive(Default)]
 struct List {
+    // Publish only what the signed inventory accepted. IPC can deliver
+    // overlapping list and card updates in either order.
+    snapshot: crate::InventorySnapshot,
     issued: u64,
     latest: u64,
     country: String,
@@ -114,12 +118,13 @@ impl PendingInventory<'_> {
             let latest = list.latest;
             list.pending.retain(|n| *n > latest);
             list.members.clear();
+            list.snapshot.devices.clear();
             list.absent.clear();
             country.clone_into(&mut list.country);
         }
         list.latest = list.latest.max(order);
         let mut updates = HashMap::new();
-        for d in devices {
+        for d in devices.iter_mut() {
             if valid_did(&d.did) && ids.is_none_or(|ids| ids.contains(&d.did.as_str())) {
                 // Reject duplicate identities but retain any group restriction.
                 let group = d.is_group();
@@ -142,6 +147,7 @@ impl PendingInventory<'_> {
             list.pending.retain(|n| *n >= order);
             list.members.retain(|_, (stamp, _)| *stamp > order);
         }
+        let mut skipped = HashSet::new();
         for (did, (device, group)) in updates {
             if list
                 .members
@@ -149,19 +155,25 @@ impl PendingInventory<'_> {
                 .is_some_and(|(stamp, _)| *stamp > order)
                 || list.absent.get(&did).is_some_and(|stamp| *stamp > order)
             {
+                skipped.insert(did);
                 continue;
             }
             if device.is_some() || group {
                 list.absent.remove(&did);
-                let member = device.map(|d| Member {
-                    #[cfg(not(target_arch = "wasm32"))]
-                    local: d.local(order),
-                    model: d.model.clone(),
-                    spec_type: d.spec_type.clone(),
-                    online: d.is_online,
-                    group,
-                    controls: None,
-                    lan: None,
+                let member = device.map(|d| {
+                    let row_ref = uuid::Uuid::new_v4();
+                    d.row_ref = Some(row_ref);
+                    Member {
+                        row_ref,
+                        #[cfg(not(target_arch = "wasm32"))]
+                        local: d.local(order),
+                        model: d.model.clone(),
+                        spec_type: d.spec_type.clone(),
+                        online: d.is_online,
+                        group,
+                        controls: None,
+                        lan: None,
+                    }
                 });
                 list.members.insert(did, (order, member));
             } else {
@@ -177,6 +189,31 @@ impl PendingInventory<'_> {
                 }
             }
         }
+
+        // Keep newer card updates, including absences, when an earlier list
+        // finishes last. A targeted refresh preserves the order of siblings.
+        let rows = &mut list.snapshot.devices;
+        let position = rows
+            .iter()
+            .position(|d| ids.is_some_and(|ids| ids.contains(&d.did.as_str())));
+        rows.retain(|d| {
+            skipped.contains(&d.did)
+                || ids.map_or_else(|| d.order > order, |ids| !ids.contains(&d.did.as_str()))
+        });
+        let at = position.unwrap_or(if ids.is_none() { 0 } else { rows.len() });
+        let incoming = devices
+            .iter_mut()
+            .filter(|d| {
+                !skipped.contains(&d.did) && ids.is_none_or(|ids| ids.contains(&d.did.as_str()))
+            })
+            .map(|d| {
+                d.order = order;
+                #[cfg(not(target_arch = "wasm32"))]
+                d.token.clear();
+                d.clone()
+            });
+        rows.splice(at..at, incoming);
+        list.snapshot.version += 1;
     }
 }
 
@@ -326,6 +363,38 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
         list.pending.clear();
         list.absent.clear();
         list.members.clear();
+        list.snapshot.devices.clear();
+    }
+
+    pub fn inventory_snapshot(&self, country: &str) -> crate::InventorySnapshot {
+        let list = self.inventory.list.lock().unwrap();
+        if list.country != country {
+            return crate::InventorySnapshot::default();
+        }
+        #[cfg(target_arch = "wasm32")]
+        return list.snapshot.clone();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let mut snapshot = list.snapshot.clone();
+            let mut addresses = HashMap::new();
+            for member in list.members.values().filter_map(|row| row.1.as_ref()) {
+                *addresses.entry(&member.local.ip).or_insert(0) += 1;
+            }
+            for device in &mut snapshot.devices {
+                device.local_control = self
+                    .local_member(
+                        &list,
+                        country,
+                        &ReadTarget {
+                            did: device.did.clone(),
+                            model: device.model.clone(),
+                            spec_type: device.spec_type.clone(),
+                        },
+                    )
+                    .is_some_and(|b| !b.token.is_empty() && addresses.get(&b.ip) == Some(&1));
+            }
+            snapshot
+        }
     }
 
     /// Revoke every issued control but keep the device list.
@@ -373,6 +442,22 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn local_device(&self, country: &str, target: &ReadTarget) -> Option<crate::LocalDevice> {
         let list = self.inventory.list.lock().unwrap();
+        let bulb = self.local_member(&list, country, target)?;
+        let unique = !list
+            .members
+            .values()
+            .filter_map(|row| row.1.as_ref())
+            .any(|other| other.local.did != bulb.did && other.local.ip == bulb.ip);
+        unique.then(|| bulb.clone())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn local_member<'a>(
+        &self,
+        list: &'a List,
+        country: &str,
+        target: &ReadTarget,
+    ) -> Option<&'a crate::LocalDevice> {
         let member = list.members.get(&target.did)?.1.as_ref()?;
         let bulb = &member.local;
         if list.country != country
@@ -385,12 +470,7 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
         {
             return None;
         }
-        let unique = !list
-            .members
-            .values()
-            .filter_map(|row| row.1.as_ref())
-            .any(|other| other.local.did != bulb.did && other.local.ip == bulb.ip);
-        unique.then(|| bulb.clone())
+        Some(bulb)
     }
 
     /// The owner checks session identity across await points. The signed

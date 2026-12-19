@@ -139,13 +139,14 @@ async fn concurrent_reads_and_an_interrupted_write_share_one_renewal_even_on_lat
         let mut app = TestApp::new().await;
         let session = app.renewable(remember).await;
         let id = session.id;
+        let raw = app.list_raw_target(id).await;
         let a = app.list(id);
         let b = app.list(id);
         let pending = [app.next().await, app.next().await];
         let state = app.state.clone();
-        let rpc = tokio::spawn(async move { state.call_device(id, "1", "write", None).await });
+        let rpc = tokio::spawn(async move { state.call_device(id, &raw, "write", None).await });
         let (request, late) = app.next().await;
-        assert!(request.url.ends_with("/rpc/1"));
+        assert!(request.url.ends_with("/rpc/d1"));
         for (_, reply) in pending {
             assert!(reply.send(response(EXPIRED)).is_ok());
         }
@@ -632,7 +633,7 @@ async fn expiry_and_memory_only_switch_keep_the_actual_saved_keys_after_rotation
     }
 }
 
-const DEVICES: &str = r#"{"code":0,"result":{"list":[{
+pub(super) const DEVICES: &str = r#"{"code":0,"result":{"list":[{
         "did":"d1","name":"Lamp","model":"dummy.light.demo","isOnline":true,
         "adminFlag":1,"bssid":"","desc":"","extra":{},"family_id":0,
         "latitude":"","longitude":"","localip":"","mac":"","p2p_id":"",
@@ -913,7 +914,8 @@ async fn memory_only_rpc_renewal_changes_revision_between_readings_and_lan() {
     assert_eq!(app.state.session_info(id).await.unwrap(), session);
 
     let state = app.state.clone();
-    let manual = tokio::spawn(async move { state.call_device(id, "d2", "test", None).await });
+    let raw = state.current_raw(id).await;
+    let manual = tokio::spawn(async move { state.call_device(id, &raw, "test", None).await });
     app.respond(response(EXPIRED)).await;
     assert!(app
         .verify_renewal("de")
@@ -980,7 +982,9 @@ async fn lan_ticket_is_exclusive_and_dies_on_cancel_replacement_or_verification_
             Ok(WriteResult::Busy)
         ));
         assert!(matches!(
-            app.state.call_device(id, "d1", "manual", None).await,
+            app.state
+                .call_device(id, &app.state.current_raw(id).await, "manual", None)
+                .await,
             Err(RequestFailed)
         ));
         if end == "cancel" {
@@ -1024,4 +1028,85 @@ async fn lan_ticket_is_exclusive_and_dies_on_cancel_replacement_or_verification_
         ));
         assert!(app.requests.try_recv().is_err());
     }
+}
+
+#[tokio::test]
+async fn a_late_list_cannot_restore_a_removed_raw_target_or_its_token_reference() {
+    for renew in [false, true] {
+        let mut app = TestApp::new().await;
+        let id = app.renewable(false).await.id;
+        let raw = app.list_raw_target(id).await;
+        let old = app.list(id);
+        let (_, late) = app.next().await;
+        let state = app.state.clone();
+        let refresh = tokio::spawn(async move { state.refresh_inventory(id, Some("d1")).await });
+        if renew {
+            app.respond(response(EXPIRED)).await;
+            app.exchange().await;
+        } else {
+            app.respond(response(EMPTY)).await;
+        }
+        let reply = bounded(refresh).await.unwrap().unwrap();
+        assert!(reply.inventory.unwrap().devices.is_empty());
+        assert_eq!(reply.session.revision, u64::from(renew));
+        late.send(response(DEVICES)).ok().unwrap();
+        assert!(bounded(old).await.unwrap().unwrap().is_empty());
+        let current_revision = miio::RawTarget {
+            revision: reply.session.revision,
+            ..raw
+        };
+        assert_eq!(
+            app.state
+                .run_command(id, &current_revision, "get_prop", None)
+                .await,
+            Err(RequestFailed)
+        );
+        assert!(app.requests.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
+async fn interrupted_raw_reply_publishes_the_new_reveal_reference_without_replaying() {
+    let mut app = TestApp::new().await;
+    let id = app.renewable(false).await.id;
+    let old = app.list_raw_target(id).await;
+    let initial = serde_json::to_value(app.state.inventory_reply(id).await.unwrap()).unwrap();
+    let state = app.state.clone();
+    let send = tokio::spawn(async move {
+        state
+            .device_reply(id, state.run_command(id, &old, "get_prop", None))
+            .await
+    });
+    app.respond(response(EXPIRED)).await;
+    app.verify_renewal("de")
+        .await
+        .send(response(DEVICES))
+        .ok()
+        .unwrap();
+    let reply = bounded(send).await.unwrap().unwrap();
+    assert_eq!(reply.result, Err(CommandInterrupted));
+    let renewed = serde_json::to_value(reply).unwrap();
+    let before = &initial["inventory"]["devices"][0];
+    let after = &renewed["inventory"]["devices"][0];
+    assert_eq!(after["token"], "");
+    assert_ne!(after["tokenRef"], before["tokenRef"]);
+    let raw = raw_target(after, 1);
+    let reveal = |row: &Value| {
+        app.state
+            .reveal_token(
+                id,
+                &raw.target,
+                serde_json::from_value(row["tokenRef"].clone()).unwrap(),
+            )
+            .unwrap()
+    };
+    assert!(reveal(before).is_none());
+    assert!(reveal(after).is_some());
+    for stale in [raw_target(before, 1), raw_target(after, 0)] {
+        assert_eq!(
+            app.state.run_command(id, &stale, "get_prop", None).await,
+            Err(RequestFailed)
+        );
+    }
+    assert!(app.requests.try_recv().is_err());
 }

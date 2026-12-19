@@ -41,10 +41,23 @@ describe('desktop sign-in and devices', () => {
   // Fire and forget, so it stays out of each test's scripted replies.
   let prepare: Mock<() => unknown>
 
+  let inventoryVersion = 0
+  const raw = { device: { did: '1', model: 'demo', rowRef: 'row' }, revision: 0 }
   const dispatch: Parameters<typeof mockIPC>[0] = async (command, args) => {
     const session = auth.session()
+    const order = ++inventoryVersion
     const value = await ipc(command, args)
-    if (['get_devices', 'get_device', 'get_readings', 'set_property', 'invoke_action', 'read_lan_control', 'set_light', 'call_device'].includes(command)) {
+    if (command === 'get_devices' || command === 'get_device') {
+      const did = (args as { did?: string }).did
+      const previous = queries.getQueryData<{ did: string }[]>(['devices', session?.id]) ?? []
+      const rows = (value as { did: string }[]).map((d) => ({ ...d, rowRef: d.did + order }))
+      const devices = command === 'get_devices' ? rows : [
+        ...rows.filter((row) => row.did === did),
+        ...previous.filter((row) => row.did !== did),
+      ]
+      return { session, inventory: { version: order, devices }, result: { Ok: null } }
+    }
+    if (['get_readings', 'set_property', 'invoke_action', 'read_lan_control', 'set_light', 'call_device'].includes(command)) {
       return { session, result: { Ok: value } }
     }
     return value
@@ -379,7 +392,7 @@ describe('desktop sign-in and devices', () => {
     await expect.poll(() => page.textContent).toContain('Unable to load devices')
     expect(page.textContent).not.toContain('No devices')
     const mi = TestBed.inject(MiService)
-    await expect(mi.callDevice({ did: '1', method: 'write' })).rejects.toThrow(
+    await expect(mi.callDevice({ ...raw, method: 'write' })).rejects.toThrow(
       /Request failed/
     )
     expect(ipc.mock.calls.filter(([cmd]) => cmd === 'call_device')).toHaveLength(1)
@@ -410,7 +423,7 @@ describe('desktop sign-in and devices', () => {
     await expect(list).rejects.toMatchObject({ kind: 'SessionExpired' })
     await expect(card).rejects.toMatchObject({ kind: 'StaleSession' })
     expect(auth.session()).toEqual(second)
-    await expect(mi.callDevice({ did: '1', method: 'write' })).rejects.toMatchObject({
+    await expect(mi.callDevice({ ...raw, method: 'write' })).rejects.toMatchObject({
       kind: 'StaleSession',
     })
     expect(ipc).not.toHaveBeenCalledWith('call_device', expect.anything())
@@ -600,9 +613,9 @@ describe('desktop sign-in and devices', () => {
       [[lamp, { ...lamp, name: 'Copy' }], null],
       [[{ ...lamp, did: 'other' }, lamp], lamp],
       [[], null],
-    ]) {
+    ] as const) {
       ipc.mockReturnValueOnce(reply)
-      expect(await mi.getDevice(lamp.did)).toEqual(expected)
+      expect(await mi.getDevice(lamp.did)).toEqual(expected && expect.objectContaining(expected))
     }
   })
 
@@ -763,7 +776,7 @@ describe('desktop sign-in and devices', () => {
       command.resolve(['private result'])
       await expect.poll(() => power()?.getAttribute('aria-checked')).toBe('true')
       expect(read).toHaveBeenCalledTimes(2)
-      expect(read).toHaveBeenLastCalledWith(lamp, false)
+      expect(read).toHaveBeenLastCalledWith(expect.objectContaining(lamp), false)
       expect(page.innerHTML).not.toContain('private result')
       expect(ipc.mock.calls.map(([name]) => name)).toEqual(['login', 'get_devices', 'call_device'])
     } finally {
@@ -1109,8 +1122,10 @@ describe('desktop sign-in and devices', () => {
       await expect.poll(() => page.textContent).not.toContain(lamp.name)
       lookup.resolve(metadata)
       await fixture.whenStable()
-      expect(page.querySelector('app-device-details')).toBeNull()
-      if (change !== 'logout') {
+      // Same device, fresh details. A different sign-in still closes the panel.
+      if (change === 'card refresh') expect(button(page, 'Reveal token')).toBeTruthy()
+      else expect(page.querySelector('app-device-details')).toBeNull()
+      if (change !== 'logout' && change !== 'card refresh') {
         await expect.poll(() => page.textContent).toContain(replacement.name)
         await tools(page)
         await fixture.whenStable()
@@ -1129,7 +1144,7 @@ describe('desktop sign-in and devices', () => {
     const page: HTMLElement = fixture.nativeElement
     await expect.poll(() => page.textContent).toContain(old.name)
     page.querySelector<HTMLButtonElement>('app-device [aria-label="Refresh device"]')!.click()
-    await expect.poll(() => page.textContent).toContain('Device unavailable')
+    await expect.poll(() => page.textContent).toContain('No devices found')
     expect(page.textContent).not.toContain(old.name)
     expect(page.querySelector('app-device [aria-label="Execute command"]')).toBeNull()
   })
@@ -1176,7 +1191,7 @@ describe('desktop sign-in and devices', () => {
           ? mi.getDevices()
           : command === 'get_device'
             ? mi.getDevice('1')
-            : mi.callDevice({ did: '1', method: 'set' })
+            : mi.callDevice({ ...raw, method: 'set' })
       await expect(result).rejects.toMatchObject({ kind: 'SessionExpired' })
       expect(auth.session()).toBeNull()
       expect(auth.notice()).toContain('expired')
@@ -1339,7 +1354,7 @@ describe('desktop sign-in and devices', () => {
         const mi = TestBed.inject(MiService)
         const old = mi.getDevice('old')
         if (command === 'call_device')
-          await expect(mi.callDevice({ did: 'other', method: 'write' })).rejects.toMatchObject({
+          await expect(mi.callDevice({ ...raw, method: 'write' })).rejects.toMatchObject({
             kind: 'CommandInterrupted',
           })
         else if (command === 'get_device') await mi.getDevice('other')
@@ -1368,7 +1383,7 @@ describe('desktop sign-in and devices', () => {
       throw new Error('Unexpected command')
     })
     const mi = TestBed.inject(MiService)
-    await expect(mi.callDevice({ did: '1', method: 'write' })).rejects.toThrow(
+    await expect(mi.callDevice({ ...raw, method: 'write' })).rejects.toThrow(
       /command was not repeated/
     )
     await expect.poll(() => auth.currentAccount()).toEqual(next)
@@ -1895,6 +1910,65 @@ describe('desktop sign-in and devices', () => {
     await expect.poll(() => !!button(page, 'Turn on for 3 lights')).toBe(true)
     const dialog = page.querySelector<HTMLDialogElement>('app-lan-setup dialog')!
     return { fixture, page, dialog, pendingWrite }
+  }
+
+  for (const [count, changed] of [[1, false], [3, false], [3, true]] as const) {
+    const outcome = changed ? 'retires setup for a different target' : 'keeps the LAN outcome'
+    it(`${outcome} on verification renewal, light count ${count}`, async () => {
+      ipc.mockResolvedValueOnce(first)
+      await auth.login(credentials, () => true)
+      const initial = auth.session()!
+      const renewed = { ...initial, revision: 1 }
+      const inventory = (revision: number) => ({
+        version: 1,
+        devices: Array.from({ length: count }, (_, i) => ({
+          ...light,
+          did: String(i),
+          rowRef: 'row' + i + revision,
+          tokenRef: 'token' + i + revision,
+          spec_type: changed && i === 2 && revision ? 'different' : light.spec_type,
+        })),
+      })
+      const writes = vi.fn()
+      mockIPC((cmd, args) => {
+        if (cmd === 'get_devices')
+          return { session: initial, inventory: inventory(0), result: { Ok: null } }
+        if (cmd === 'read_lan_control')
+          return {
+            session: auth.session(),
+            result: { Ok: { kind: 'Available', enabled: !!auth.session()?.revision, ticket: 'off' } },
+          }
+        if (cmd === 'set_light') {
+          writes(args)
+          return {
+            session: renewed,
+            inventory: inventory(1),
+            result: { Ok: { kind: 'Acknowledged', pending: false, check: { kind: 'Renewed' } } },
+          }
+        }
+        throw new Error('Unexpected command')
+      })
+      const fixture = TestBed.createComponent(DevicesPageComponent)
+      const page: HTMLElement = fixture.nativeElement
+      const label = 'Turn on for ' + count + (count === 1 ? ' light' : ' lights')
+      await expect.poll(() => !!button(page, label)).toBe(true)
+      const dialog = page.querySelector<HTMLDialogElement>('app-lan-setup dialog')!
+      button(dialog, label).click()
+      await expect.poll(() => auth.session()?.revision).toBe(1)
+      await expect
+        .poll(() => queries.getQueryData<Device[]>(['devices', first.id])?.[0].rowRef)
+        .toBe('row01')
+      await fixture.whenStable()
+      // Two slots can already be in flight. A third light must never be sent.
+      expect(writes).toHaveBeenCalledTimes(Math.min(count, 2))
+      expect(dialog.open).toBe(!changed)
+      if (changed) return
+      expect(dialog.textContent).toContain('may have changed')
+      expect(dialog.textContent).toContain('Sent. Not confirmed')
+      button(dialog, 'Check again').click()
+      await expect.poll(() => dialog.textContent).toContain('All set')
+      expect(writes).toHaveBeenCalledTimes(Math.min(count, 2))
+    })
   }
 
   it('keeps focus in LAN setup after Stop while pending requests finish', async () => {

@@ -152,7 +152,10 @@
             </div>
           }
           @if (details() || card.group) {
-            <app-device-details [card]="card" [spinning]="spinning()" (raw)="command(card)" />
+            <!-- Keep the panel, but retire token reveals and spec requests with their row. -->
+            @for (row of [card]; track row) {
+              <app-device-details [card]="row" [spinning]="spinning()" (raw)="command(row)" />
+            }
           } @else {
             <app-device-readings [controls]="card" [expanded]="true" />
             <nav class="device-links" aria-label="More">

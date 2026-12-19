@@ -38,7 +38,13 @@ async function dispatch(browser, request, notify) {
   assert.equal(reply.session.id, request.sessionId)
   assert.ok(Number.isSafeInteger(reply.session.revision))
   if ('Err' in reply.result) throw reply.result.Err
+  if (request.command === 'get_devices') return reply.inventory.devices
+  if (request.command === 'get_device') return reply.inventory.devices.filter(d => d.did === request.did)
   return reply.result.Ok
+}
+
+function draft({ did, model, spec_type: specType, rowRef }, revision = 0) {
+  return { target: { did, model, specType }, rowRef, revision }
 }
 
 async function fixture(t, ...steps) {
@@ -166,7 +172,7 @@ test('direct login, scoped cookies, signed inventory, individual refresh and RPC
     direct(),
     token(),
     inventory(bulb),
-    inventory(),
+    inventory(bulb),
     response({ result: ['1'] }),
     response({ result: { status: 'ok' } })
   )
@@ -202,9 +208,12 @@ test('direct login, scoped cookies, signed inventory, individual refresh and RPC
   assert.equal(exchange.url, 'http://localhost:1304/sts?userId=42&ticket=a%2Bb')
   assert.equal(exchange.overrides.Cookie, undefined)
 
-  const args = { sessionId: session.id, did: bulb.did }
-  assert.deepEqual(await invoke('get_devices', { sessionId: 1 }), [bulb])
-  assert.deepEqual(await invoke('get_device', args), [])
+  const [{rowRef, ...row}] = await invoke('get_devices', { sessionId: 1 })
+  assert.deepEqual(row, bulb)
+  const [current] = await invoke('get_device', {sessionId: session.id, did: bulb.did})
+  assert.notEqual(current.rowRef, rowRef)
+  const args = { sessionId: session.id, raw: draft(current) }
+  await rejects(invoke('call_device', { ...args, raw: { ...args.raw, rowRef }, method: 'get_prop' }), 'RequestFailed')
   assert.deepEqual(
     await invoke('call_device', { ...args, method: 'get_prop', params: '["lan_ctrl"]' }),
     ['1']
@@ -377,6 +386,7 @@ test('stale results cannot cross regions, account replacement, sign-out or reloa
     direct(),
     token(),
     () => old.promise,
+    inventory(lamp),
     () => previous.promise,
     sign(),
     direct(),
@@ -388,18 +398,19 @@ test('stale results cannot cross regions, account replacement, sign-out or reloa
   const changed = await invoke('set_country', { sessionId: first.id, country: 'de' })
   old.resolve(expired())
   await rejects(staleList, 'StaleSession')
+  const raw = draft((await invoke('get_devices',{sessionId: changed.id}))[0])
   await rejects(
-    invoke('call_device', { sessionId: first.id, did: '1', method: 'set_ps' }),
+    invoke('call_device', { sessionId: first.id, raw, method: 'set_ps' }),
     'StaleSession'
   )
-  const staleRpc = invoke('call_device', { sessionId: changed.id, did: '1', method: 'get_prop' })
+  const staleRpc = invoke('call_device', { sessionId: changed.id, raw, method: 'get_prop' })
   const next = await login(2, { email: 'other@example.invalid', country: 'cn' }).result
   previous.resolve(response({ result: ['old'] }))
   await rejects(staleRpc, 'StaleSession')
   assert.equal(calls[4].target, 'https://de.api.io.mi.com')
   assert.deepEqual(await invoke('get_devices', { sessionId: next.id }), [])
-  assert.equal(calls[8].target, 'https://api.io.mi.com')
-  assert.match(calls[8].overrides.Cookie, /serviceToken=next-token/)
+  assert.equal(calls[9].target, 'https://api.io.mi.com')
+  assert.match(calls[9].overrides.Cookie, /serviceToken=next-token/)
   await invoke('logout', { attempt: attempt(3) })
   await rejects(invoke('get_devices', { sessionId: next.id }), 'StaleSession')
   assert.equal((await invoke('frontend_ready')).session, null)
@@ -412,6 +423,7 @@ test('only explicit expiry clears the session and failed writes are never replay
     sign(),
     direct(),
     token(),
+    inventory(lamp),
     new Response('{"result":"dummy-secret"}', {
       status: 503,
       headers: { 'x-uproxy-status': 'invalid' },
@@ -422,7 +434,8 @@ test('only explicit expiry clears the session and failed writes are never replay
     expired()
   )
   const { id: sessionId } = await login().result
-  const write = (params) => invoke('call_device', { sessionId, did: '1', method: 'write', params })
+  const raw = draft((await invoke('get_devices', { sessionId }))[0])
+  const write = (params) => invoke('call_device', { sessionId, raw, method: 'write', params })
   await rejects(write('{'), 'InvalidParams')
   await rejects(write(), 'RequestFailed')
   await rejects(write(), 'RequestFailed')
@@ -513,6 +526,7 @@ test('one renewal handles concurrent expiry and a late write without sending it 
     sign(),
     renewable(),
     token(),
+    inventory(lamp),
     () => late.promise,
     expired(),
     expired(),
@@ -527,8 +541,9 @@ test('one renewal handles concurrent expiry and a late write without sending it 
     expired()
   )
   const session = await login().result
+  const raw = draft((await invoke('get_devices', { sessionId: session.id }))[0])
   const args = { sessionId: session.id }
-  const write = invoke('call_device', { ...args, did: '1', method: 'set_ps' })
+  const write = invoke('call_device', { ...args, raw, method: 'set_ps' })
   const list = invoke('get_devices', args)
   const one = invoke('get_device', { ...args, did: '1' })
   await started.promise
@@ -539,7 +554,7 @@ test('one renewal handles concurrent expiry and a late write without sending it 
   await rejects(write, 'CommandInterrupted')
   assert.deepEqual(await invoke('get_devices', args), [])
   await rejects(invoke('get_devices', args), 'SessionExpired')
-  const get = calls[6]
+  const get = calls[7]
   assert.equal(get.method, 'GET')
   assert.equal(get.target, account)
   assert.equal(get.url, 'http://localhost:1304/pass/serviceLogin?sid=xiaomiio&_json=true')
@@ -552,7 +567,7 @@ test('one renewal handles concurrent expiry and a late write without sending it 
     assert.doesNotMatch(call.url, /passToken|demo-pass|rotated/)
     if (call !== get) assert.doesNotMatch(JSON.stringify(call.overrides), /passToken/)
   }
-  for (const call of calls.slice(9)) {
+  for (const call of calls.slice(10)) {
     assert.equal(call.target, 'https://us.api.io.mi.com')
     assert.match(call.overrides.Cookie, /serviceToken=fresh;/)
   }
@@ -572,6 +587,7 @@ test('RPC expiry can lead renewal but never reports success or sends a second RP
     sign(),
     renewable(),
     token(),
+    inventory(lamp),
     expired(),
     renewed(),
     token('new'),
@@ -579,8 +595,9 @@ test('RPC expiry can lead renewal but never reports success or sends a second RP
     inventory()
   )
   const { id: sessionId } = await login().result
+  const raw = draft((await invoke('get_devices', { sessionId }))[0])
   await rejects(
-    invoke('call_device', { sessionId, did: '1', method: 'write' }),
+    invoke('call_device', { sessionId, raw, method: 'write' }),
     'CommandInterrupted'
   )
   assert.deepEqual(await invoke('get_devices', { sessionId }), [])
@@ -617,6 +634,7 @@ test('an STS outage cools down renewal without rotating credentials or replaying
     sign(),
     renewable(),
     token(),
+    inventory(lamp),
     expired(),
     renewed(),
     response('Forbidden', [], { 'x-uproxy-status': '403' }),
@@ -627,14 +645,15 @@ test('an STS outage cools down renewal without rotating credentials or replaying
     inventory()
   )
   const { id: sessionId } = await login().result
-  await rejects(invoke('call_device', { sessionId, did: '1', method: 'write' }), 'RequestFailed')
+  const raw = draft((await invoke('get_devices', { sessionId }))[0])
+  await rejects(invoke('call_device', { sessionId, raw, method: 'write' }), 'RequestFailed')
   now += 29000
   await rejects(invoke('get_devices', { sessionId }), 'RequestFailed')
-  assert.equal(calls.length, 7)
+  assert.equal(calls.length, 8)
   now += 2000
   assert.deepEqual(await invoke('get_devices', { sessionId }), [])
   assert.equal(calls.filter((c) => c.url.includes('/rpc/')).length, 1)
-  for (const i of [4, 8]) {
+  for (const i of [5, 9]) {
     assert.match(calls[i - 1].overrides.Cookie, /serviceToken=sample-token;/)
     assert.match(calls[i].overrides.Cookie, /passToken=demo-pass/)
     assert.equal(calls[i + 1].target, new URL(sts).origin)
@@ -1558,9 +1577,7 @@ test('a slow inventory cannot reauthorize a device removed by a newer refresh', 
   await started.promise
   await invoke('get_devices', { sessionId })
   late.resolve(inventory(lamp))
-  // The old caller still gets its own response, but that response cannot
-  // restore membership after the later signed inventory removed the device.
-  assert.equal((await old)[0].did, lamp.did)
+  assert.deepEqual(await old, [])
   await rejects(invoke('get_readings', { sessionId, target, refreshSpec: false }), 'RequestFailed')
 })
 
@@ -1609,7 +1626,7 @@ for (const command of ['get_devices', 'get_device']) {
     await started.promise
     assert.deepEqual(await invoke('get_device', { sessionId, did: lamp.did }), [])
     late.resolve(inventory(lamp))
-    assert.equal((await old)[0].did, lamp.did)
+    assert.deepEqual(await old, [])
     await rejects(read(), 'RequestFailed')
     assert.equal(calls.length, 5)
     await invoke('get_devices', { sessionId })
@@ -2236,12 +2253,12 @@ for (const command of ['get_devices', 'get_device', 'call_device']) {
     const session = await login().result
     const sessionId = session.id
     const target = { did: color5.did, model: color5.model }
-    await browser.invoke({ command: 'get_devices', sessionId })
+    const list = await browser.invoke({ command: 'get_devices', sessionId })
     const first = await browser.invoke({ command: 'get_readings', sessionId, target, refreshSpec: false })
     const other = await browser.invoke({
       command, sessionId,
       ...(command !== 'get_devices' ? { did: sibling.did } : {}),
-      ...(command === 'call_device' ? { method: 'test' } : {}),
+      ...(command === 'call_device' ? { method: 'test', raw: draft(list.inventory.devices[1]) } : {}),
     })
     const lan = await browser.invoke({ command: 'read_lan_control', sessionId, target })
     assert.deepEqual(first.session, session)
@@ -2252,7 +2269,9 @@ for (const command of ['get_devices', 'get_device', 'call_device']) {
     if (command === 'call_device') {
       assert.deepEqual(other.result, { Err: { kind: 'CommandInterrupted' } })
       assert.equal(calls.filter(c => c.url.endsWith('/rpc/d2')).length, 1)
-    } else assert.equal(other.result.Ok.length, command === 'get_devices' ? 2 : 1)
+    }
+    assert.equal(other.inventory.devices.length, 2)
+    assert.notEqual(other.inventory.devices[0].rowRef, list.inventory.devices[0].rowRef)
   })
 }
 
@@ -2344,7 +2363,7 @@ test('group identity from inventory blocks direct commands and strips private da
     const args = { sessionId, target }
     const change = { target, ticket: 'forged', value: false }
     const stale = { kind: 'Stale' }
-    await rejects(invoke('call_device', { sessionId, did, method: 'set_power', pid: '0' }), 'RequestFailed')
+    await rejects(invoke('call_device', { sessionId, raw: draft(cards.find(d => d.did === did)), method: 'set_power' }), 'RequestFailed')
     assert.deepEqual(await invoke('read_lan_control', args), stale)
     for (const field of ['Lan', 'Power']) {
       assert.deepEqual(await invoke('set_light', { sessionId, change: { ...change, field } }), stale)
@@ -2475,3 +2494,36 @@ for (const end of ['renewal', 'inventory', 'region', 'ambiguous']) {
     ])
   })
 }
+
+test('raw drafts require a unique, current individual row and the original revision', async (t) => {
+  const sibling = { ...lamp, did: 'd2' }
+  const { invoke, login, calls } = await fixture(t,
+    sign(), renewable(), token(), inventory(lamp, sibling),
+    inventory(), inventory(lamp, lamp), inventory(lamp), expired(), renewed(), token('fresh'),
+    inventory(lamp, sibling), inventory(lamp), response({ result: ['on'] })
+  )
+  const { id: sessionId } = await login().result
+  const list = () => invoke('get_devices', { sessionId })
+  const one = (did) => invoke('get_device', { sessionId, did })
+  const send = (raw) => invoke('call_device', { sessionId, raw, method: 'get_prop' })
+  const [first] = await list()
+  const raw = draft(first)
+  for (const target of [{ ...raw.target, model: 'other' }, { ...raw.target, specType: undefined }]) {
+    await rejects(send({ ...raw, target }), 'RequestFailed')
+  }
+  await one(lamp.did)
+  await rejects(send(raw), 'RequestFailed')
+  const duplicate = await one(lamp.did)
+  assert.equal(duplicate.length, 2)
+  await rejects(send(raw), 'RequestFailed')
+  const [next] = await one(lamp.did)
+  await rejects(send(raw), 'RequestFailed')
+  await one(sibling.did)
+  await rejects(send(draft(next, 1)), 'RequestFailed')
+  assert.equal(calls.filter(c => c.url.includes('/rpc/')).length, 0)
+  // Reopen the renewed card with its own row and revision.
+  const current = await invoke('get_devices', { sessionId })
+  await rejects(send(draft(current[0], 0)), 'RequestFailed')
+  assert.deepEqual(await send(draft(current[0], 1)), ['on'])
+  assert.equal(calls.filter(c => c.url.includes('/rpc/')).length, 1)
+})

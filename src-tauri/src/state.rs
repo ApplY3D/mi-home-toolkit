@@ -100,6 +100,14 @@ pub struct SessionInfo {
 }
 
 #[derive(Serialize)]
+pub struct DeviceReply<T> {
+    session: SessionInfo,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    inventory: Option<miio::InventorySnapshot>,
+    result: Result<T>,
+}
+
+#[derive(Serialize)]
 pub struct Startup {
     frontend: u64,
     session: Option<SessionInfo>,
@@ -126,7 +134,7 @@ struct Inner<T: HttpTransport> {
     last_session_id: u64,
     session: Option<Session<T>>,
     // Use the verification result exactly once, for this session's initial list.
-    verified_devices: Option<Vec<Device>>,
+    verified_devices: bool,
     index: Index,
     // New key -> old key until the index write and cleanup have both settled.
     replacements: HashMap<Uuid, Uuid>,
@@ -170,7 +178,7 @@ impl<T: HttpTransport> Inner<T> {
         profile: Option<Uuid>,
     ) -> SessionInfo {
         self.lan.retire();
-        self.verified_devices = None;
+        self.verified_devices = false;
         self.last_session_id += 1;
         let info = SessionInfo {
             id: self.last_session_id,
@@ -221,7 +229,7 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
                 last_session_id: 0,
                 replacements: HashMap::new(),
                 session: None,
-                verified_devices: None,
+                verified_devices: false,
                 writable: index.is_ok(),
                 index: index.unwrap_or_default(),
                 lan,
@@ -325,7 +333,7 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
             session.client.cancel_renewal();
         }
         state.session = None;
-        state.verified_devices = None;
+        state.verified_devices = false;
         self.lan.retire();
         if !state.writable {
             return Err(CommandError::StorageUnavailable);
@@ -615,7 +623,7 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
         if state.index.selected == Some(id) {
             state.index.selected = None;
             state.session = None;
-            state.verified_devices = None;
+            state.verified_devices = false;
             self.lan.retire();
         }
         if let Some(account) = state
@@ -953,20 +961,34 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
         .await
     }
 
-    pub async fn get_devices(&self, id: u64) -> Result<Vec<Device>> {
-        {
+    // A single-device status refresh needs a cloud route. A full inventory
+    // can also come from the initial sign-in verification, even in LAN only.
+    pub async fn refresh_inventory(&self, id: u64, did: Option<&str>) -> Result<DeviceReply<()>> {
+        let verified = if did.is_some() {
+            self.lan.cloud_route().ok_or(CommandError::LanOnly)?;
+            false
+        } else {
             let mut state = self.inner.lock().unwrap();
             state.session(id)?;
-            if let Some(devices) = state.verified_devices.take() {
-                return Ok(devices);
-            }
+            std::mem::take(&mut state.verified_devices)
+        };
+        if !verified {
+            self.request(
+                id,
+                async |s| {
+                    s.client
+                        .get_devices(
+                            did.as_ref().map(std::slice::from_ref),
+                            Some(&s.info.country),
+                        )
+                        .await
+                        .map(drop)
+                },
+                |_, _| Ok(()),
+            )
+            .await?;
         }
-        self.request(
-            id,
-            async |s| s.client.get_devices(None, Some(&s.info.country)).await,
-            |list, _| Ok(list.to_vec()),
-        )
-        .await
+        self.inventory_reply(id).await
     }
 
     pub fn reveal_token(
@@ -980,21 +1002,10 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
         Ok(client.reveal_token(&info.country, target, token_ref))
     }
 
-    // The status of one device, unlike the list that sign-in needs.
-    pub async fn get_device(&self, id: u64, did: &str) -> Result<Vec<Device>> {
-        self.lan.cloud_route().ok_or(CommandError::LanOnly)?;
-        self.request(
-            id,
-            async |s| s.client.get_device(did, Some(&s.info.country)).await,
-            |list, _| Ok(list.iter().filter(|d| d.matches_id(did)).cloned().collect()),
-        )
-        .await
-    }
-
     pub async fn call_device(
         &self,
         id: u64,
-        did: &str,
+        raw: &miio::RawTarget,
         method: &str,
         params: Option<&str>,
     ) -> Result<Value> {
@@ -1002,12 +1013,21 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
             .map(serde_json::from_str)
             .transpose()
             .map_err(|_| CommandError::InvalidParams)?;
-        self.lan.cloud_route().ok_or(CommandError::LanOnly)?;
+        let route = self.lan.cloud_route().ok_or(CommandError::LanOnly)?;
         self.request(
             id,
             async |s| {
+                if raw.revision != s.info.revision {
+                    anyhow::bail!("Stale draft");
+                }
                 s.client
-                    .call_device(did, method, params, Some(&s.info.country))
+                    .call_listed_device(&s.info.country, raw, method, params, || {
+                        if !self.current_client(id, s, route) {
+                            return false;
+                        }
+                        self.lan.forget(&raw.target.did);
+                        true
+                    })
                     .await
             },
             |_, _| Err(CommandError::CommandInterrupted),
@@ -1015,12 +1035,48 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
         .await
     }
 
+    // Pair the current session and its accepted inventory under the same
+    // lock. Never relabel an old client's HTTP response with a newer revision.
+    async fn inventory_reply(&self, id: u64) -> Result<DeviceReply<()>> {
+        self.storage.flush_index().await;
+        let state = self.inner.lock().unwrap();
+        let current = state.session(id)?;
+        Ok(DeviceReply {
+            session: current.info.clone(),
+            inventory: Some(current.client.inventory_snapshot(&current.info.country)),
+            result: Ok(()),
+        })
+    }
+
+    pub async fn device_reply<R>(
+        &self,
+        id: u64,
+        request: impl std::future::Future<Output = Result<R>>,
+    ) -> Result<DeviceReply<R>> {
+        let before = self.inner.lock().unwrap().session(id)?.client.clone();
+        let result = match request.await {
+            Ok(value) => Ok(value),
+            Err(CommandError::CommandInterrupted) => Err(CommandError::CommandInterrupted),
+            Err(error) => return Err(error),
+        };
+        self.storage.flush_index().await;
+        let state = self.inner.lock().unwrap();
+        let current = state.session(id)?;
+        Ok(DeviceReply {
+            session: current.info.clone(),
+            inventory: (!Arc::ptr_eq(&before, &current.client))
+                .then(|| current.client.inventory_snapshot(&current.info.country)),
+            result,
+        })
+    }
+
+    #[cfg(test)]
     pub async fn session_info(&self, id: u64) -> Result<SessionInfo> {
         self.storage.flush_index().await;
         Ok(self.inner.lock().unwrap().session(id)?.info.clone())
     }
 
-    // Renewal preserves the UI session ID and its device cache. The identity
+    // Renewal preserves the UI session ID but replaces the signed inventory. The identity
     // and region are unchanged, but the protected record can get a new key.
     async fn publish_renewal(
         &self,
@@ -1080,7 +1136,7 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
         let (snapshot, sequence) = {
             let mut state = self.inner.lock().unwrap();
             let session = state.session(id)?.clone();
-            state.verified_devices = None;
+            state.verified_devices = false;
             (session, state.sequence)
         };
         let result = run(&snapshot).await;
@@ -1219,7 +1275,7 @@ impl<T: HttpTransport> Login<'_, T> {
                 restored.filter(|_| !save_requested),
                 warning,
             );
-            state.verified_devices = devices;
+            state.verified_devices = devices.is_some();
             change
         };
         self.state.persist(change).await

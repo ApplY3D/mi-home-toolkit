@@ -306,7 +306,11 @@ impl Snapshot {
 }
 
 impl Inventory {
-    pub(crate) fn manual_command<'a>(&'a self, did: &'a str) -> anyhow::Result<Operation<'a>> {
+    pub(crate) fn manual_command<'a>(
+        &'a self,
+        did: &'a str,
+        listed: Option<(&str, &crate::RawTarget)>,
+    ) -> anyhow::Result<Operation<'a>> {
         // The DID becomes a URL segment. Reject alternate spellings that
         // could bypass the inventory check after URL parsing or decoding.
         if did.starts_with("group.")
@@ -319,7 +323,25 @@ impl Inventory {
         let operation =
             Operation::begin(self, did).ok_or_else(|| anyhow::anyhow!("Device busy"))?;
         // A manual method may affect either view even if its reply is lost.
-        if let Some((_, member)) = self.list.lock().unwrap().members.get_mut(did) {
+        let mut list = self.list.lock().unwrap();
+        if let Some((country, raw)) = listed {
+            let valid = list
+                .members
+                .get(did)
+                .and_then(|(_, m)| m.as_ref())
+                .is_some_and(|m| {
+                    list.country == country
+                        && m.online
+                        && !m.group
+                        && m.model == raw.target.model
+                        && m.spec_type == raw.target.spec_type
+                        && m.row_ref == raw.row_ref
+                });
+            if !valid {
+                anyhow::bail!("Device unavailable");
+            }
+        }
+        if let Some((_, member)) = list.members.get_mut(did) {
             let member = member
                 .as_mut()
                 .filter(|m| !m.group)

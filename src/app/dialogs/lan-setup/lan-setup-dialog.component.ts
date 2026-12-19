@@ -6,6 +6,7 @@ import {
   ElementRef,
   inject,
   input,
+  linkedSignal,
   output,
   signal,
   untracked,
@@ -89,18 +90,37 @@ export class LanSetupDialogComponent {
   closed = output<boolean>()
   setup = signal<LanSetup | null>(null)
 
+  // Renewal rotates references even when setup still shows the same lights.
+  // Keep those results. GrantStamp retires the old tickets for queued writes.
+  private selection = linkedSignal({
+    source: () => ({
+      devices: this.inventory()(),
+      // Sample the revision when the cards receive their new rows.
+      revision: untracked(() => this.auth.session()?.revision),
+    }),
+    computation: ({ devices, revision }, previous): Device[] => {
+      if (!previous || previous.source.revision === revision) return devices
+      const original = previous.value
+      if (original.length !== devices.length) return devices
+      const fields: (keyof Device)[] = [
+        'did', 'model', 'spec_type', 'pid', 'parent_id', 'uid', 'mac', 'name', 'isOnline', 'lanControl',
+      ]
+      const same = original.every((old, i) => fields.every((key) => old[key] === devices[i][key]))
+      return same ? original : devices
+    },
+  })
+
   constructor() {
     inject(DestroyRef).onDestroy(() => this.setup()?.dispose())
     afterRenderEffect(() => {
       // Wait until new cards have received their inputs. Keep the rendered
       // selection tied to this inventory even while a send waits for a slot.
-      const inventory = this.inventory()
-      const devices = inventory()
+      const devices = this.selection()
       const dialog = this.dialog().nativeElement
       untracked(() => {
         if (this.setup()) return this.close(false, true)
         this.setup.set(
-          new LanSetup(devices, this.mi, this.queue, () => dialog.open && inventory() === devices)
+          new LanSetup(devices, this.mi, this.queue, () => dialog.open && this.selection() === devices)
         )
       })
     })

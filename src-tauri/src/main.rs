@@ -8,9 +8,11 @@ mod state;
 
 use accounts::DesktopStore;
 use anyhow::Context;
-use miio::{accounts::Account, Answer, Device, QrProgress, ReqwestTransport};
+use miio::{accounts::Account, Answer, QrProgress, ReqwestTransport};
 use serde_json::Value;
-use state::{AppState, AttemptId, CommandError, Prompt, Report, SessionInfo, Startup, Written};
+use state::{
+    AppState, AttemptId, CommandError, DeviceReply, Prompt, Report, SessionInfo, Startup, Written,
+};
 use std::sync::Arc;
 use tauri::{ipc::Channel, Manager, State};
 use tauri_plugin_log::{Builder, Target, TargetKind};
@@ -130,28 +132,6 @@ async fn set_country(
     state.set_country(session_id, country).await
 }
 
-// A protected credential rotation may change the picker's opaque key. Keep
-// session metadata outside the untrusted RPC value, even for JSON null.
-#[derive(serde::Serialize)]
-struct DeviceReply<T> {
-    session: SessionInfo,
-    result: Result<T, CommandError>,
-}
-
-async fn device_reply<T>(
-    state: &AppState,
-    session_id: u64,
-    result: Result<T, CommandError>,
-) -> Result<DeviceReply<T>, CommandError> {
-    match result {
-        Ok(_) | Err(CommandError::CommandInterrupted) => Ok(DeviceReply {
-            session: state.session_info(session_id).await?,
-            result,
-        }),
-        Err(error) => Err(error),
-    }
-}
-
 #[tauri::command]
 async fn get_spec(
     state: State<'_, AppState>,
@@ -176,8 +156,9 @@ async fn invoke_action(
     session_id: u64,
     invocation: miio::miot::Invocation,
 ) -> Result<DeviceReply<miio::miot::ActionResult>, CommandError> {
-    let result = state.run_action(session_id, &invocation).await;
-    device_reply(&state, session_id, result).await
+    state
+        .device_reply(session_id, state.run_action(session_id, &invocation))
+        .await
 }
 
 #[tauri::command]
@@ -186,8 +167,9 @@ async fn read_lan_control(
     session_id: u64,
     target: miio::miot::ReadTarget,
 ) -> Result<DeviceReply<miio::miot::LanControl>, CommandError> {
-    let result = state.read_lan_control(session_id, &target).await;
-    device_reply(&state, session_id, result).await
+    state
+        .device_reply(session_id, state.read_lan_control(session_id, &target))
+        .await
 }
 
 #[tauri::command]
@@ -196,8 +178,9 @@ async fn set_light(
     session_id: u64,
     change: miio::miot::LightChange,
 ) -> Result<DeviceReply<Written>, CommandError> {
-    let result = state.change_light(session_id, &change).await;
-    device_reply(&state, session_id, result).await
+    state
+        .device_reply(session_id, state.change_light(session_id, &change))
+        .await
 }
 
 #[tauri::command]
@@ -206,8 +189,9 @@ async fn set_property(
     session_id: u64,
     change: miio::miot::Change,
 ) -> Result<DeviceReply<Written>, CommandError> {
-    let result = state.change_property(session_id, &change).await;
-    device_reply(&state, session_id, result).await
+    state
+        .device_reply(session_id, state.change_property(session_id, &change))
+        .await
 }
 
 #[tauri::command]
@@ -217,16 +201,18 @@ async fn get_readings(
     target: miio::miot::ReadTarget,
     refresh_spec: bool,
 ) -> Result<DeviceReply<Report>, CommandError> {
-    let result = state.report(session_id, &target, refresh_spec).await;
-    device_reply(&state, session_id, result).await
+    // Tauri moves the command future through several wrappers on the UI thread.
+    // Keeping the full report inline can overflow the 1 MiB Windows stack.
+    let report = Box::pin(state.report(session_id, &target, refresh_spec));
+    state.device_reply(session_id, report).await
 }
 
 #[tauri::command]
 async fn get_devices(
     state: State<'_, AppState>,
     session_id: u64,
-) -> Result<DeviceReply<Vec<Device>>, CommandError> {
-    device_reply(&state, session_id, state.get_devices(session_id).await).await
+) -> Result<DeviceReply<()>, CommandError> {
+    state.refresh_inventory(session_id, None).await
 }
 
 #[tauri::command]
@@ -244,22 +230,24 @@ async fn get_device(
     state: State<'_, AppState>,
     session_id: u64,
     did: String,
-) -> Result<DeviceReply<Vec<Device>>, CommandError> {
-    device_reply(&state, session_id, state.get_device(session_id, &did).await).await
+) -> Result<DeviceReply<()>, CommandError> {
+    state.refresh_inventory(session_id, Some(&did)).await
 }
 
 #[tauri::command]
 async fn call_device(
     state: State<'_, AppState>,
     session_id: u64,
-    did: String,
+    raw: miio::RawTarget,
     method: String,
     params: Option<String>,
 ) -> Result<DeviceReply<Value>, CommandError> {
-    let result = state
-        .run_command(session_id, &did, &method, params.as_deref())
-        .await;
-    device_reply(&state, session_id, result).await
+    state
+        .device_reply(
+            session_id,
+            state.run_command(session_id, &raw, &method, params.as_deref()),
+        )
+        .await
 }
 
 #[tauri::command]
@@ -336,4 +324,17 @@ fn main() -> anyhow::Result<()> {
     )));
     app.run(|_, _| {});
     Ok(())
+}
+
+#[test]
+fn get_readings_keeps_the_dispatch_future_small() {
+    // Measure the actual command without constructing a webview or an account.
+    fn size<F>(
+        _: impl FnOnce(State<'static, AppState>, u64, miio::miot::ReadTarget, bool) -> F,
+    ) -> usize {
+        std::mem::size_of::<F>()
+    }
+
+    let bytes = size(get_readings);
+    assert!(bytes < 4096, "get_readings future occupies {bytes} bytes");
 }

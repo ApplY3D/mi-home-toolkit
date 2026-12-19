@@ -264,8 +264,7 @@ class DeviceListComponent {
     return this.deviceComponents().flatMap((card) => {
       const device = card.currentDevice()
       if (!device) return []
-      // Respect known offline status on entry. A later session renewal
-      // discards card readings, but doesn't replace the inventory.
+      // Respect known offline status on entry.
       const offline = untracked(() => card.controls()?.readings()?.kind === 'Offline')
       return offline ? { ...device, isOnline: false } : device
     })

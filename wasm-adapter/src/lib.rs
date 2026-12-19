@@ -132,7 +132,7 @@ enum Command {
     },
     CallDevice {
         session_id: u32,
-        did: String,
+        raw: miio::RawTarget,
         method: String,
         params: Option<String>,
     },
@@ -166,6 +166,8 @@ struct Session {
 #[derive(Serialize)]
 struct DeviceReply<T> {
     session: serde_json::Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    inventory: Option<miio::InventorySnapshot>,
     result: Result<T>,
 }
 
@@ -181,9 +183,10 @@ impl Session {
         })
     }
 
-    fn reply<T: Serialize>(&self, result: Result<T>) -> Result<JsValue> {
+    fn reply<T: Serialize>(&self, result: Result<T>, inventory: bool) -> Result<JsValue> {
         output(&DeviceReply {
             session: self.info(),
+            inventory: inventory.then(|| self.client.inventory_snapshot(&self.country)),
             result,
         })
     }
@@ -196,7 +199,7 @@ struct State {
     last_session_id: u32,
     attempt: Option<Attempt>,
     session: Option<Session>,
-    verified_devices: Option<Vec<Device>>,
+    verified_devices: bool,
 }
 
 impl State {
@@ -236,7 +239,7 @@ impl State {
         client: Rc<Client>,
         country: String,
     ) -> Result<JsValue> {
-        self.verified_devices = None;
+        self.verified_devices = false;
         self.last_session_id += 1;
         let session = self.session.insert(Session {
             owner,
@@ -296,7 +299,7 @@ impl Browser {
                 state.frontend += 1;
                 state.sequence = 0;
                 state.attempt = None;
-                state.verified_devices = None;
+                state.verified_devices = false;
                 state.session = None;
                 output(&json!({
                     "frontend": state.frontend,
@@ -349,7 +352,7 @@ impl Browser {
             Command::Logout { attempt } => {
                 let mut state = self.state.borrow_mut();
                 state.advance(attempt)?;
-                state.verified_devices = None;
+                state.verified_devices = false;
                 state.session = None;
                 Ok(JsValue::UNDEFINED)
             }
@@ -389,6 +392,7 @@ impl Browser {
             } => {
                 self.request(
                     session_id,
+                    false,
                     async |s| {
                         s.client
                             .invoke_action(&self.catalog, &s.country, &invocation, || {
@@ -403,6 +407,7 @@ impl Browser {
             Command::ReadLanControl { session_id, target } => {
                 self.request(
                     session_id,
+                    false,
                     async |s| {
                         s.client
                             .read_lan_control(&self.catalog, &s.country, &target, || {
@@ -417,6 +422,7 @@ impl Browser {
             Command::SetLight { session_id, change } => {
                 self.request(
                     session_id,
+                    false,
                     async |s| {
                         s.client
                             .set_light(&self.catalog, &s.country, &change, || {
@@ -431,6 +437,7 @@ impl Browser {
             Command::SetProperty { session_id, change } => {
                 self.request(
                     session_id,
+                    false,
                     async |s| {
                         s.client
                             .set_property(&self.catalog, &s.country, &change, || {
@@ -449,6 +456,7 @@ impl Browser {
             } => {
                 self.request(
                     session_id,
+                    false,
                     async |s| {
                         s.client
                             .read_properties(
@@ -468,34 +476,30 @@ impl Browser {
                 {
                     let mut state = self.state.borrow_mut();
                     state.session(session_id)?;
-                    if let Some(list) = state.verified_devices.take() {
-                        return state.session(session_id)?.reply(Ok(list));
+                    if std::mem::take(&mut state.verified_devices) {
+                        return state.session(session_id)?.reply(Ok(()), true);
                     }
                 }
                 self.request(
                     session_id,
-                    async |s| s.client.get_devices(None, Some(&s.country)).await,
-                    |list, _| Ok(list.to_vec()),
+                    true,
+                    async |s| s.client.get_devices(None, Some(&s.country)).await.map(drop),
+                    |_, _| Ok(()),
                 )
                 .await
             }
             Command::GetDevice { session_id, did } => {
                 self.request(
                     session_id,
-                    async |s| s.client.get_device(&did, Some(&s.country)).await,
-                    |list, _| {
-                        Ok(list
-                            .iter()
-                            .filter(|d| d.matches_id(&did))
-                            .cloned()
-                            .collect())
-                    },
+                    true,
+                    async |s| s.client.get_device(&did, Some(&s.country)).await.map(drop),
+                    |_, _| Ok(()),
                 )
                 .await
             }
             Command::CallDevice {
                 session_id,
-                did,
+                raw,
                 method,
                 params,
             } => {
@@ -506,9 +510,15 @@ impl Browser {
                     .map_err(|_| InvalidParams)?;
                 self.request(
                     session_id,
+                    false,
                     async |s| {
+                        if raw.revision != u64::from(s.revision) {
+                            anyhow::bail!("Stale draft");
+                        }
                         s.client
-                            .call_device(&did, &method, params, Some(&s.country))
+                            .call_listed_device(&s.country, &raw, &method, params, || {
+                                self.current_client(session_id, s)
+                            })
                             .await
                     },
                     |_, _| Err(CommandInterrupted),
@@ -596,7 +606,7 @@ impl Browser {
             None => LoginFailed,
         })?;
         let info = state.publish(id, Rc::new(client), country)?;
-        state.verified_devices = devices;
+        state.verified_devices = devices.is_some();
         Ok(info)
     }
 
@@ -611,15 +621,23 @@ impl Browser {
     async fn request<R: Serialize>(
         &self,
         id: u32,
+        inventory: bool,
         run: impl AsyncFnOnce(&Session) -> anyhow::Result<R>,
         recover: impl FnOnce(&[Device], &anyhow::Error) -> Result<R>,
     ) -> Result<JsValue> {
         let snapshot = self.state.borrow().session(id)?.clone();
-        self.state.borrow_mut().verified_devices = None;
+        self.state.borrow_mut().verified_devices = false;
         let sequence = self.state.borrow().sequence;
         let result = run(&snapshot).await;
         let error = match result {
-            Ok(value) => return self.state.borrow().session(id)?.reply(Ok(value)),
+            Ok(value) => {
+                let state = self.state.borrow();
+                let current = state.session(id)?;
+                return current.reply(
+                    Ok(value),
+                    inventory || !Rc::ptr_eq(&snapshot.client, &current.client),
+                );
+            }
             Err(error) => error,
         };
         let renewal = {
@@ -654,13 +672,13 @@ impl Browser {
         let mut state = self.state.borrow_mut();
         let current = state.session(id)?;
         match outcome {
-            Ok(list) => current.reply(recover(&list, &error)),
+            Ok(list) => current.reply(recover(&list, &error), true),
             Err(RenewalError::RetryLater) => Err(RequestFailed),
             Err(RenewalError::Superseded) => Err(StaleSession),
             Err(RenewalError::SignIn)
                 if state.sequence == sequence && Rc::ptr_eq(&current.client, &snapshot.client) =>
             {
-                state.verified_devices = None;
+                state.verified_devices = false;
                 state.session = None;
                 Err(SessionExpired)
             }

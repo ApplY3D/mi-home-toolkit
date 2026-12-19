@@ -664,9 +664,10 @@ async fn one_change_at_a_time_across_both_routes() {
     );
     assert_eq!(first["kind"], "Acknowledged");
     assert_eq!(second["kind"], "Busy");
+    let raw = rig.state.current_raw(rig.info.id).await;
     let (command, third) = tokio::join!(
         rig.state
-            .run_command(rig.info.id, DID, "set_bright", Some("[5]")),
+            .run_command(rig.info.id, &raw, "set_bright", Some("[5]")),
         rig.write(&first["view"], Brightness, json!(20)),
     );
     command.unwrap();
@@ -708,7 +709,8 @@ async fn lan_only_controls_the_bulb_and_never_asks_the_cloud_about_a_device() {
     assert_eq!(away, json!({"kind":"LanOnly","local":"Standby"}));
     let setting = rig.state.read_lan_control(id, &target()).await.unwrap();
     assert!(matches!(setting, miio::miot::LanControl::Unavailable));
-    let command = rig.state.run_command(id, DID, "set_bright", Some("[5]"));
+    let raw = rig.state.current_raw(id).await;
+    let command = rig.state.run_command(id, &raw, "set_bright", Some("[5]"));
     assert_eq!(command.await, Err(LanOnly));
     assert!(matches!(rig.state.get_device(id, DID).await, Err(LanOnly)));
     assert_eq!(rig.calls(), 0);

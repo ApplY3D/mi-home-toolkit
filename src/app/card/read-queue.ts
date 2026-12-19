@@ -22,7 +22,7 @@ type Options = {
 type Task = { read: () => Promise<void>; priority: Priority } & Pick<Options, 'dropped' | 'after'>
 
 // The same physical device, model, spec and group membership.
-function identity({ did, model, spec_type, pid, parent_id }: Device) {
+export function identity({ did, model, spec_type, pid, parent_id }: Device) {
   return JSON.stringify([did, model, spec_type ?? null, String(pid), parent_id ?? null])
 }
 

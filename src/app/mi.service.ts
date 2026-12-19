@@ -17,6 +17,7 @@ import {
 
 type DeviceReply<T> = {
   session: Session
+  inventory?: { version: number; devices: Device[] }
   result: { Ok: T } | { Err: { kind: 'CommandInterrupted' } }
 }
 
@@ -40,6 +41,9 @@ export class MiService {
     const request = { ...args, sessionId }
     try {
       const reply = await command<DeviceReply<T>>(name, request)
+      if (reply.session.id !== sessionId) throw new CommandError('StaleSession')
+      if (reply.inventory)
+        this.auth.publishInventory(reply.session, reply.inventory, name === 'get_device')
       void this.auth.syncAccount(sessionId, reply.session)
       if ('Err' in reply.result) throw new CommandError('CommandInterrupted')
       if (this.auth.session()?.id !== sessionId) throw new CommandError('StaleSession')
@@ -91,8 +95,13 @@ export class MiService {
     })
   }
 
-  getDevices() {
-    return this.request<GetDevicesResponse>('get_devices')
+  private devices() {
+    return this.auth.queries.getQueryData<GetDevicesResponse>(['devices', this.sessionId]) ?? []
+  }
+
+  async getDevices() {
+    await this.request<void>('get_devices')
+    return this.devices()
   }
 
   // Never put the revealed value in device data or the query cache.
@@ -106,16 +115,31 @@ export class MiService {
   }
 
   async getDevice(did: string) {
-    const devices = await this.request<GetDevicesResponse>('get_device', { did })
+    await this.request<void>('get_device', { did })
     // An absent or repeated identity must never replace a card with another device.
-    const matches = devices.filter((device) => device.did === did)
+    const matches = this.devices().filter((device) => device.did === did)
     return matches.length === 1 ? matches[0] : null
   }
 
-  callDevice(data: { did: string; method: string; params?: string | null }) {
-    const { did, method, params } = data
+  currentRow(device: Device) {
+    const rows = this.devices().filter((row) => row.did === device.did)
+    return rows.length === 1 && rows[0] === device && !!device.rowRef && device.isOnline
+  }
+
+  callDevice(data: {
+    device: Pick<Device, 'did' | 'model' | 'spec_type' | 'rowRef'>
+    revision: number
+    method: string
+    params?: string | null
+  }) {
+    const {
+      device: { did, model, spec_type, rowRef },
+      revision,
+      method,
+      params,
+    } = data
     return this.request<unknown>('call_device', {
-      did,
+      raw: { target: { did, model, specType: spec_type }, rowRef, revision },
       method,
       params: params || undefined,
     })

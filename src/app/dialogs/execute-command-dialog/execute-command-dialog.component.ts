@@ -2,6 +2,8 @@ import {
   ChangeDetectionStrategy,
   Component,
   computed,
+  effect,
+  untracked,
   DestroyRef,
   inject,
   input,
@@ -147,6 +149,21 @@ export class ExecuteCommandDialogComponent {
     }
   })
   blocked = input(false)
+  private revision = computed(
+    () => this.device() && untracked(() => this.miService.auth.session()?.revision)
+  )
+
+  constructor() {
+    effect(() => {
+      const device = this.device()
+      if (!device || this.reply()) return
+      if (
+        this.revision() !== this.miService.auth.session()?.revision ||
+        (this.blocked() && !this.miService.currentRow(device))
+      )
+        this.reset()
+    })
+  }
   started = output()
   completed = output()
   private miService = inject(MiService)
@@ -180,8 +197,12 @@ export class ExecuteCommandDialogComponent {
   async executeCommand() {
     const device = this.device()
     const { method, params } = this.form.value
+    const revision = this.revision()
     if (
       !device?.did ||
+      !this.miService.currentRow(device) ||
+      revision == null ||
+      revision !== this.miService.auth.session()?.revision ||
       isGroup(device) ||
       !method?.trim() ||
       this.blocked() ||
@@ -202,7 +223,7 @@ export class ExecuteCommandDialogComponent {
     const pending = { status: 'pending', text: 'Loading…' } as const
     this.reply.set(pending)
     try {
-      const data = await this.miService.callDevice({ did: device.did, method, params })
+      const data = await this.miService.callDevice({ device, revision, method, params })
       if (this.destroyRef.destroyed || this.reply() !== pending) return
       this.reply.set({ status: 'success', text: JSON.stringify(data) ?? '' })
     } catch (error) {
