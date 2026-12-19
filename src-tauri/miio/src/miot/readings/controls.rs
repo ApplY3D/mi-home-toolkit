@@ -138,7 +138,11 @@ pub(super) struct Grant {
 
 impl Grant {
     pub(super) fn issue(value: &Value, domain: Domain) -> (Self, Control) {
-        let ticket = Uuid::new_v4().to_string();
+        Self::named(value, domain, "")
+    }
+
+    fn named(value: &Value, domain: Domain, prefix: &str) -> (Self, Control) {
+        let ticket = format!("{prefix}{}", Uuid::new_v4());
         (
             Self {
                 ticket: ticket.clone(),
@@ -167,7 +171,7 @@ pub(super) struct Snapshot {
     created: Instant,
     wall: Duration,
     pub(super) actions: HashMap<(u32, u32), String>,
-    grants: HashMap<(u32, u32), Grant>,
+    pub(super) grants: HashMap<(u32, u32), Grant>,
 }
 
 impl Snapshot {
@@ -196,6 +200,17 @@ impl Snapshot {
         services: &mut Vec<ReadingService>,
         wall: Duration,
     ) -> Self {
+        let mut view = Self::properties(selection, services, wall, false);
+        view.actions = super::actions::issue(&selection.record.data.spec, services);
+        view
+    }
+
+    pub(super) fn properties(
+        selection: &Selection,
+        services: &mut [ReadingService],
+        wall: Duration,
+        local: bool,
+    ) -> Self {
         let mut view = Self::new(
             wall,
             Binding::Published {
@@ -205,7 +220,21 @@ impl Snapshot {
             },
         );
         for service in services.iter_mut() {
+            // A local adjustment must not turn on a stopped fan or light.
+            let powered = service.properties.iter().any(|row| {
+                row.hint == Some("Power")
+                    && matches!(
+                        &row.state,
+                        ReadingState::Value {
+                            value: Value::Bool(true),
+                            ..
+                        }
+                    )
+            });
             for row in &mut service.properties {
+                if local && !powered && row.hint != Some("Power") {
+                    continue;
+                }
                 let ReadingState::Value { value, .. } = &row.state else {
                     continue;
                 };
@@ -214,12 +243,12 @@ impl Snapshot {
                 else {
                     continue;
                 };
-                let (grant, control) = Grant::issue(value, domain);
+                let (grant, control) =
+                    Grant::named(value, domain, if local { "local-" } else { "" });
                 view.grants.insert((service.siid, row.piid), grant);
                 row.control = Some(control);
             }
         }
-        view.actions = super::actions::issue(&selection.record.data.spec, services);
         view
     }
 
@@ -251,7 +280,7 @@ impl Snapshot {
         }
     }
 
-    fn selection(&self) -> Option<Selection> {
+    pub(super) fn selection(&self) -> Option<Selection> {
         let Binding::Published {
             index,
             entry,
@@ -372,21 +401,13 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
         if !valid() {
             return Ok(Unknown);
         }
-        let row = match reply.and_then(property_rows) {
+        let pending = match reply.and_then(property_rows) {
             Err(e) if e.is::<SessionExpired>() => return Err(e),
-            Ok(rows) => change.exact(rows),
-            Err(_) => None,
-        };
-        let Some(row) = row else { return Ok(Unknown) };
-        let pending = match row.code.as_i64() {
-            Some(code @ (0 | 1)) if success_message(&row.message) => code == 1,
-            Some(-4002 | -4003 | -4005 | -4007) => return Ok(Rejected),
-            Some(code @ -709_999_999..=-700_000_000)
-                if matches!(-code % 1000, 1 | 2 | 3 | 8 | 11 | 23 | 43 | 100 | 905) =>
-            {
-                return Ok(Rejected);
-            }
-            _ => return Ok(Unknown),
+            Ok(rows) => match change.acknowledged(rows) {
+                Ok(pending) => pending,
+                Err(result) => return Ok(result),
+            },
+            Err(_) => return Ok(Unknown),
         };
         // One cloud check, never a poll or a second write. Even a matching
         // value can be cached and says nothing about physical actuation.
@@ -431,6 +452,21 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
 }
 
 impl Change {
+    pub(super) fn acknowledged(&self, rows: Vec<Item>) -> Result<bool, WriteResult> {
+        use WriteResult::*;
+        let row = self.exact(rows).ok_or(Unknown)?;
+        match row.code.as_i64() {
+            Some(code @ (0 | 1)) if success_message(&row.message) => Ok(code == 1),
+            Some(-4002 | -4003 | -4005 | -4007) => Err(Rejected),
+            Some(code @ -709_999_999..=-700_000_000)
+                if matches!(-code % 1000, 1 | 2 | 3 | 8 | 11 | 23 | 43 | 100 | 905) =>
+            {
+                Err(Rejected)
+            }
+            _ => Err(Unknown),
+        }
+    }
+
     fn exact(&self, mut rows: Vec<Item>) -> Option<Row> {
         if rows.len() != 1 {
             return None;

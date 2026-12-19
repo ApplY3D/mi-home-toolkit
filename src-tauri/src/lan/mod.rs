@@ -3,6 +3,7 @@
 //! status on that same socket, even when the last read just succeeded.
 #[cfg(test)]
 pub mod fake;
+mod miot;
 mod net;
 mod packet;
 mod policy;
@@ -12,7 +13,7 @@ mod tests;
 mod wire;
 
 use miio::miot::{Check, Control, LightField, LightReading, ReadingState, Readings, WriteResult};
-use miio::LocalBulb;
+use miio::LocalDevice;
 pub use net::{Network, System};
 use packet::{Codec, Reply};
 use serde_json::{json, Value};
@@ -42,7 +43,14 @@ pub struct Access {
     token: [u8; 16],
 }
 
+#[derive(Clone, Copy)]
+enum Protocol {
+    Classic,
+    Miot,
+}
+
 struct Peer {
+    protocol: Protocol,
     socket: Box<dyn net::Datagram>,
     codec: Codec,
     stamp: u32,
@@ -50,29 +58,30 @@ struct Peer {
 }
 
 impl Peer {
-    async fn open(net: &dyn Network, access: &Access) -> Option<Self> {
+    async fn open(net: &dyn Network, access: &Access, protocol: Protocol) -> Option<Self> {
         let socket = net.open(access.ip)?;
         if !socket.send(&packet::HELLO) {
             return None;
         }
         let hello = timeout(WAIT, socket.receive()).await.ok()??;
-        if hello.len() != 32 {
+        if hello.len() != 32 || (matches!(protocol, Protocol::Miot) && hello[4..8] != [0; 4]) {
             return None;
         }
         let stamp = packet::header(&hello, access.did)?;
         Some(Self {
+            protocol,
             socket,
             codec: Codec::new(access.did, access.token),
             stamp,
             started: Stamp::now(),
         })
     }
-    async fn call(
+    async fn call<T: serde::de::DeserializeOwned>(
         &self,
         method: &str,
         params: &Value,
         current: impl FnOnce() -> bool,
-    ) -> Result<Reply, WriteResult> {
+    ) -> Result<Reply<T>, WriteResult> {
         let elapsed = self.started.age();
         if elapsed > Duration::from_secs(5) || !self.socket.current() {
             return Err(WriteResult::Unsent);
@@ -95,7 +104,11 @@ impl Peer {
             .ok()
             .flatten()
             .ok_or(WriteResult::Unknown)?;
-        if self.started.age() > Duration::from_secs(5) {
+        // MIoT includes the high word of its 64-bit DID. Classic bulbs
+        // use those four bytes as a reserved field.
+        if self.started.age() > Duration::from_secs(5)
+            || (matches!(self.protocol, Protocol::Miot) && data.get(4..8) != Some(&[0; 4][..]))
+        {
             return Err(WriteResult::Unknown);
         }
         self.codec
@@ -103,7 +116,11 @@ impl Peer {
             .ok_or(WriteResult::Unknown)
     }
     async fn read(&self, current: impl FnOnce() -> bool) -> Option<State> {
-        let Reply::Ok(values) = self.call("get_prop", &json!(PROPS), current).await.ok()? else {
+        let Reply::Ok(values) = self
+            .call::<Vec<String>>("get_prop", &json!(PROPS), current)
+            .await
+            .ok()?
+        else {
             return None;
         };
         State::full(&values)
@@ -133,12 +150,14 @@ struct Shared {
     only: bool,
     modes: u64,
     views: HashMap<u32, View>,
+    properties: HashMap<u32, (u64, miio::miot::local::View)>,
     retry: HashMap<u32, Instant>,
 }
 impl Shared {
     fn retire(&mut self) {
         self.epoch += 1;
         self.views.clear();
+        self.properties.clear();
         self.retry.clear();
     }
 }
@@ -205,17 +224,17 @@ impl Hub {
         lock.try_lock_owned().ok()
     }
 
-    pub fn access(&self, bulb: LocalBulb) -> Option<Access> {
-        let did = bulb.did.parse::<u32>().ok()?;
-        if did == 0 || did == u32::MAX || did.to_string() != bulb.did {
+    pub fn access(&self, device: LocalDevice) -> Option<Access> {
+        let did = device.did.parse::<u32>().ok()?;
+        if did == 0 || did == u32::MAX || did.to_string() != device.did {
             return None;
         }
         Some(Access {
             epoch: self.shared().epoch,
-            revision: bulb.revision,
+            revision: device.revision,
             did,
-            ip: policy::address(&bulb.ip)?,
-            token: packet::token(&bulb.token)?,
+            ip: policy::address(&device.ip)?,
+            token: packet::token(&device.token)?,
         })
     }
     pub fn retire(&self) {
@@ -246,28 +265,38 @@ impl Hub {
         dir.is_some_and(|dir| store::save_lan_only(dir, only).is_ok())
     }
 
+    pub fn forget(&self, did: &str) {
+        if let Ok(did) = did.parse::<u32>() {
+            let mut shared = self.shared();
+            shared.views.remove(&did);
+            shared.properties.remove(&did);
+        }
+    }
+
+    fn begin_read(&self, a: &Access, refresh: bool) -> bool {
+        let mut shared = self.shared();
+        if shared.epoch != a.epoch {
+            return false;
+        }
+        shared.views.remove(&a.did);
+        shared.properties.remove(&a.did);
+        refresh
+            || shared
+                .retry
+                .get(&a.did)
+                .is_none_or(|until| Instant::now() >= *until)
+    }
+
     pub async fn read(
         &self,
         a: &Access,
         refresh: bool,
         current: impl Fn() -> bool,
     ) -> Option<Readings> {
-        {
-            let mut shared = self.shared();
-            if shared.epoch != a.epoch {
-                return None;
-            }
-            shared.views.remove(&a.did);
-            if !refresh
-                && shared
-                    .retry
-                    .get(&a.did)
-                    .is_some_and(|until| Instant::now() < *until)
-            {
-                return None;
-            }
+        if !self.begin_read(a, refresh) {
+            return None;
         }
-        let state = match Peer::open(self.network.as_ref(), a).await {
+        let state = match Peer::open(self.network.as_ref(), a, Protocol::Classic).await {
             Some(p) => p.read(current).await,
             None => None,
         };
@@ -361,7 +390,7 @@ impl Hub {
             }
             shared.views.remove(&a.did).unwrap()
         };
-        let Some(peer) = Peer::open(self.network.as_ref(), a).await else {
+        let Some(peer) = Peer::open(self.network.as_ref(), a, Protocol::Classic).await else {
             self.failed(a);
             return (Unsent, None);
         };
@@ -388,7 +417,7 @@ impl Hub {
             return (Stale, None);
         }
         let valid = || previous.issued.age() < LIFETIME && current();
-        match peer.call(method, &params, valid).await {
+        match peer.call::<Vec<String>>(method, &params, valid).await {
             Ok(Reply::Ok(v)) if v == ["ok"] => (),
             Ok(Reply::Rejected) => return (Rejected, None),
             Err(Unsent) => {

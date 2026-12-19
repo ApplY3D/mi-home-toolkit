@@ -120,12 +120,16 @@ function switchValue(field: Field, row = field.row) {
 // The native inventory decides which devices can be tried locally.
 export const answersAtHome = (device: Device) => device.localControl === true && !isGroup(device)
 
+// Only the classic protocol names rows instead of using published IIDs.
+const classic = new Set(['yeelink.light.color3', 'yeelink.light.color4', 'yeelink.light.color5'])
+export const localBulb = (device: Device) => answersAtHome(device) && classic.has(device.model)
+
 // Such a bulb reports its settings through MIoT in the cloud and by name at
 // home. The spec hints verify which is which, so one key serves both. An
 // ambiguous or unknown setting keeps its published key.
 const named = new Set(['Power', 'Brightness', 'Temperature', 'Rgb'])
 export function rowKey(device: Device, snapshot: Snapshot, siid: number, { piid, hint }: Reading) {
-  return (answersAtHome(device) || device.model === 'yeelink.light.color5') &&
+  return (localBulb(device) || device.model === 'yeelink.light.color5') &&
     hint &&
     named.has(hint) &&
     !snapshot.lights?.some((light) => light.field === hint) &&
@@ -342,7 +346,8 @@ function sectionsFor(device: Device, snapshot: Snapshot, painted: Painted) {
       if (choice === 'white') mode.text = 'White'
     }
     // Either report says which of the two the light shows.
-    const modal = mode?.panelOnly !== undefined || snapshot.local === 'Active'
+    const modal =
+      mode?.panelOnly !== undefined || (snapshot.local === 'Active' && localBulb(device))
     // The last pending color or warmth decides what the light will show.
     const last = [...painted.keys()]
       .map((row) => section.fields.find((f) => f.reported === row)?.hint)

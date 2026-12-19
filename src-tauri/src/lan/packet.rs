@@ -43,13 +43,19 @@ pub struct Codec {
     iv: [u8; 16],
 }
 #[derive(Deserialize)]
-struct Response {
+struct Response<T> {
+    #[serde(flatten)]
+    _extra: serde::de::IgnoredAny,
+    #[serde(default)]
+    code: Value,
+    #[serde(default)]
+    message: Value,
     id: u32,
-    result: Option<Vec<String>>,
+    result: Option<T>,
     error: Option<Value>,
 }
-pub enum Reply {
-    Ok(Vec<String>),
+pub enum Reply<T> {
+    Ok(T),
     Rejected,
 }
 impl Codec {
@@ -104,11 +110,20 @@ impl Codec {
             .ok()?;
         Some(data)
     }
-    pub fn decode(&self, b: &[u8], id: u32, stamp: u32) -> Option<Reply> {
+    pub fn decode<T: serde::de::DeserializeOwned>(
+        &self,
+        b: &[u8],
+        id: u32,
+        stamp: u32,
+    ) -> Option<Reply<T>> {
         let data = self.payload(b, stamp)?;
-        let resp: Response =
+        let resp: Response<T> =
             serde_json::from_slice(data.strip_suffix(&[0]).unwrap_or(&data)).ok()?;
-        if resp.id != id {
+        if resp.id != id
+            || !(resp.message.is_null()
+                || matches!(resp.message.as_str(), Some("" | "ok" | "OK" | "success")))
+            || !(resp.code.is_null() || resp.code.as_i64() == Some(0))
+        {
             return None;
         }
         match (resp.result, resp.error) {

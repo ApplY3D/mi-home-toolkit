@@ -71,7 +71,7 @@ fn only_private_ipv4() {
 fn status_requires_matching_token_device_request_timestamp_and_integrity() {
     let codec = Codec::new(1, [1; 16]);
     let signed = codec.encode(100, &json!({"id":7,"result":["on"]}));
-    let decode = |data: &[u8]| codec.decode(data, 7, 100);
+    let decode = |data: &[u8]| codec.decode::<Vec<String>>(data, 7, 100);
     assert!(matches!(decode(&signed), Some(Reply::Ok(_))));
     for n in 0..signed.len() {
         assert!(decode(&signed[..n]).is_none())
@@ -81,14 +81,20 @@ fn status_requires_matching_token_device_request_timestamp_and_integrity() {
         bad[index] ^= 1;
         assert!(decode(&bad).is_none());
     }
-    assert!(codec.decode(&signed, 8, 100).is_none());
-    assert!(codec.decode(&signed, 7, 110).is_none());
-    assert!(Codec::new(2, [1; 16]).decode(&signed, 7, 100).is_none());
-    assert!(Codec::new(1, [2; 16]).decode(&signed, 7, 100).is_none());
+    assert!(codec.decode::<Vec<String>>(&signed, 8, 100).is_none());
+    assert!(codec.decode::<Vec<String>>(&signed, 7, 110).is_none());
+    assert!(Codec::new(2, [1; 16])
+        .decode::<Vec<String>>(&signed, 7, 100)
+        .is_none());
+    assert!(Codec::new(1, [2; 16])
+        .decode::<Vec<String>>(&signed, 7, 100)
+        .is_none());
     for invalid in [
         json!({}),
         json!({"id":7,"result":["ok"],"error":{"code":-1}}),
         json!({"id":7,"result":1}),
+        json!({"id":7,"result":["ok"],"message":"error"}),
+        json!({"id":7,"result":["ok"],"code":-1}),
     ] {
         assert!(decode(&codec.encode(100, &invalid)).is_none());
     }

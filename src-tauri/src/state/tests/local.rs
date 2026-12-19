@@ -5,6 +5,8 @@ use miio::miot::{LightChange, LightField};
 use miio::transport::HttpBody;
 use std::path::PathBuf;
 
+mod properties;
+
 const DID: &str = "100000001";
 const BULB: &str = "yeelink.light.color5";
 const USER: u64 = 123456;
@@ -56,6 +58,13 @@ impl Cloud {
             return None;
         }
         if request.url.contains("miot-spec.org") {
+            if self
+                .inventory
+                .first()
+                .is_some_and(|d| d["model"] == properties::MODEL)
+            {
+                return Some(response(&properties::catalog(request).to_string()));
+            }
             return Some(response(
                 r#"{"instances":[{"model":"a.b.c","version":1,"type":"urn:miot-spec-v2:device:light:0000A001:a-b:1"}]}"#,
             ));
@@ -67,6 +76,9 @@ impl Cloud {
         let data: Value = serde_json::from_str(&decode(data.unwrap())).unwrap();
         let result = if request.url.ends_with("/home/device_list") {
             json!({"list":self.inventory})
+        } else if request.url.ends_with("/miotspec/prop/get") {
+            self.calls += 1;
+            properties::rows(1)
         } else {
             assert!(request.url.ends_with(&format!("/home/rpc/{DID}")));
             self.calls += 1;

@@ -203,7 +203,7 @@ async fn set_property(
     state: State<'_, AppState>,
     session_id: u64,
     change: miio::miot::Change,
-) -> Result<DeviceReply<miio::miot::WriteResult>, CommandError> {
+) -> Result<DeviceReply<Written>, CommandError> {
     let result = state.change_property(session_id, &change).await;
     device_reply(&state, session_id, result).await
 }

@@ -1524,3 +1524,76 @@ async fn unrelated_registry_failure_leaves_a_sibling_spec_outage_read_only() {
         mi.transport.finish();
     }
 }
+
+#[tokio::test]
+async fn local_light_batches_preserve_property_ids_and_expire_without_reloading() {
+    use crate::miot::{local::Rows, Change, ReadTarget};
+    let mut doc: Value = serde_json::from_str(SPEC).unwrap();
+    doc["services"].as_array_mut().unwrap().truncate(1);
+    let properties = doc["services"][0]["properties"].as_array_mut().unwrap();
+    for iid in 5..=9 {
+        properties.push(json!({"iid":iid,"type":format!("urn:dummy-spec:property:counter-{iid}:00000022:dummy-demo:1"),
+            "format":"uint8","access":["read"]}));
+    }
+    let transport =
+        ScriptedTransport::new(vec![response(200, INDEX), response(200, &doc.to_string())]);
+    let mut catalog = FakeStore::default().open(0);
+    let target = ReadTarget {
+        did: "100000001".into(),
+        model: MODEL.into(),
+        spec_type: Some(URN.into()),
+    };
+    let plan = catalog
+        .local_plan(&transport, &target, false, false)
+        .await
+        .unwrap();
+    let batches = plan.batches(&target);
+    assert_eq!(
+        batches
+            .iter()
+            .map(|b| b.as_array().unwrap().len())
+            .collect::<Vec<_>>(),
+        [6, 2]
+    );
+    let replies: Vec<Rows> = batches
+        .into_iter()
+        .map(|mut batch| {
+            for item in batch.as_array_mut().unwrap() {
+                item["code"] = json!(0);
+                item["value"] = match item["piid"].as_u64().unwrap() {
+                    1 => json!(true),
+                    3 => json!(70),
+                    _ => json!(0),
+                };
+            }
+            serde_json::from_value(batch).unwrap()
+        })
+        .collect();
+    let services = plan.decode(&target, replies).unwrap();
+    assert_eq!(services.len(), 1);
+    assert_eq!(services[0].properties.len(), 8);
+    let (report, view) = plan.issue(&catalog, &target, services).unwrap();
+    let report = serde_json::to_value(report).unwrap();
+    let service = &report["services"][0];
+    assert!(service.get("actions").is_none());
+    assert!(service["properties"][2].get("control").is_none());
+    let mut change = Change {
+        target,
+        siid: 2,
+        piid: 3,
+        value: json!(42),
+        ticket: service["properties"][1]["control"]["ticket"]
+            .as_str()
+            .unwrap()
+            .to_owned(),
+    };
+    assert!(view.validate(&catalog, &change).is_ok());
+    change.value = json!(101);
+    assert!(matches!(
+        view.validate(&catalog, &change),
+        Err(crate::miot::WriteResult::Invalid)
+    ));
+    catalog.clock = Some(START + 300);
+    assert!(!view.current(&catalog, &change.target));
+    assert_eq!(transport.finish().len(), 2);
+}

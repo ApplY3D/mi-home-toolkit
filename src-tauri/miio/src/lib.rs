@@ -164,7 +164,7 @@ pub struct Device {
 /// Native inventory credential. Never serialize, log or persist it.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, PartialEq)]
-pub struct LocalBulb {
+pub struct LocalDevice {
     owner: String,
     pub did: String,
     pub ip: String,
@@ -204,11 +204,11 @@ impl Device {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn local(&mut self, revision: u64) -> LocalBulb {
+    fn local(&mut self, revision: u64) -> LocalDevice {
         // Only accepted, unambiguous inventory rows get a reference. It
         // expires on refresh even if the same DID and model come back.
         self.token_ref = (!self.token.is_empty()).then(Uuid::new_v4);
-        LocalBulb {
+        LocalDevice {
             owner: self.uid.to_string(),
             did: self.did.clone(),
             ip: self.localip.clone(),
@@ -301,7 +301,7 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
         #[cfg(not(target_arch = "wasm32"))]
         for device in &mut devices.list {
             device.local_control = self
-                .local_bulb(
+                .local_device(
                     country,
                     &miot::ReadTarget {
                         did: device.did.clone(),

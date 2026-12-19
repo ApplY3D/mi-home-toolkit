@@ -38,6 +38,9 @@ pub enum Behavior {
 pub struct Bulb {
     pub props: [String; 5],
     pub changes: Vec<String>,
+    pub calls: Vec<(String, Value)>,
+    pub miot: bool,
+    pub replies: std::collections::VecDeque<Value>,
     pub behavior: Behavior,
 }
 #[derive(Default)]
@@ -90,6 +93,10 @@ impl Datagram for Endpoint {
             } else {
                 DID
             };
+            // Classic bulbs can leave the reserved word at ff.
+            if b.miot {
+                h[4..8].fill(0);
+            }
             h[8..12].copy_from_slice(&did.to_be_bytes());
             h[12..16].copy_from_slice(&100_u32.to_be_bytes());
             *out = Some(h.to_vec());
@@ -103,7 +110,14 @@ impl Datagram for Endpoint {
         let id = &request["id"];
         let params = &request["params"];
         let method = request["method"].as_str().unwrap();
-        let response = if method == "get_prop" {
+        let response = if matches!(method, "get_properties" | "set_properties") {
+            b.calls.push((method.to_owned(), params.clone()));
+            let result = b.replies.pop_front().expect("unexpected MIoT request");
+            if result.is_null() {
+                return true;
+            }
+            json!({"id":id,"result":result})
+        } else if method == "get_prop" {
             assert_eq!(params, &json!(PROPS));
             match b.behavior {
                 WrongToken => {

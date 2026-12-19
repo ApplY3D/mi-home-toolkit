@@ -1,6 +1,6 @@
 import { DestroyRef, Injectable, inject } from '@angular/core'
 import type { Device, Readings } from '../types'
-import { answersAtHome } from './device-view'
+import { localBulb } from './device-view'
 
 // User confirmations first, then first reads of visible cards, then renewals
 // and optional LAN status.
@@ -61,7 +61,7 @@ export class ReadQueue {
     const current = new Map<string, Device | null>()
     for (const device of devices) current.set(device.did, current.has(device.did) ? null : device)
     for (const did of this.last.keys()) this.replace(did, current.get(did))
-    const local = new Set(devices.filter(answersAtHome).map((d) => d.did))
+    const local = new Set(devices.filter(localBulb).map((d) => d.did))
     this.opening = local.size ? { local } : undefined
   }
 
