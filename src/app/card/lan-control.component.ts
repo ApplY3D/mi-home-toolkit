@@ -1,45 +1,45 @@
 import { Component, input } from '@angular/core'
+import { HelpTipComponent } from '../dialogs/help-tip.component'
 import type { DeviceControls } from './device-controls'
 
 @Component({
   selector: 'app-lan-control',
   host: { class: 'block border-t border-base-content/10' },
+  imports: [HelpTipComponent],
   template: `
     @let card = controls();
     @let lan = card.lan();
-    @if (
-      lan &&
-      lan.kind === 'Available' &&
-      lan.ticket &&
-      (lan.enabled === true || lan.enabled === false)
-    ) {
-      <button
-        type="button"
-        class="lan-row"
-        role="switch"
-        [attr.aria-label]="'LAN control · ' + card.device.name"
-        aria-description="Allows Yeelight apps on your local network to control this light. Xiaomi miIO works independently."
-        [attr.aria-checked]="lan.enabled"
-        [attr.aria-disabled]="card.busy() || card.checkingLan()"
-        [attr.aria-busy]="card.changingLan()"
-        (click)="card.setLan(lan)"
-      >
-        <span class="min-w-0 grow"
-          >LAN control
-          <small [class.sr-only]="!info()"
-            >Allows Yeelight apps on your local network to control this light. Xiaomi miIO works
-            independently.</small
-          >
-        </span>
-        @if (card.changingLan()) {
-          <small>{{ lan.enabled ? 'Turning off…' : 'Turning on…' }}</small>
-        }
-        <span class="device-switch" [class.enabled]="lan.enabled" aria-hidden="true"></span>
-      </button>
-    } @else {
-      <div class="lan-row">
-        <span class="grow">LAN control</span>
-        <small role="status">
+    <div class="lan-row relative">
+      <span>LAN control</span>
+      @if (info()) {
+        <app-help-tip class="z-10 -mx-2" label="About LAN control" tipId="device-lan-tip">
+          {{ explanation }}
+        </app-help-tip>
+      }
+      @if (
+        lan &&
+        lan.kind === 'Available' &&
+        lan.ticket &&
+        (lan.enabled === true || lan.enabled === false)
+      ) {
+        <button
+          type="button"
+          class="flex min-h-[44px] grow items-center justify-end gap-2 before:absolute before:inset-0"
+          role="switch"
+          [attr.aria-label]="'LAN control · ' + card.device.name"
+          [attr.aria-description]="explanation"
+          [attr.aria-checked]="lan.enabled"
+          [attr.aria-disabled]="card.busy() || card.checkingLan()"
+          [attr.aria-busy]="card.changingLan()"
+          (click)="card.setLan(lan)"
+        >
+          @if (card.changingLan()) {
+            <small>{{ lan.enabled ? 'Turning off…' : 'Turning on…' }}</small>
+          }
+          <span class="device-switch" [class.enabled]="lan.enabled" aria-hidden="true"></span>
+        </button>
+      } @else {
+        <small class="ms-auto" role="status">
           @if (!card.device.isOnline || card.readings()?.kind === 'Offline') {
             Offline
           } @else if (card.readings()?.kind === 'Renewed' || lan?.kind === 'Stale') {
@@ -52,11 +52,13 @@ import type { DeviceControls } from './device-controls'
             Unavailable
           }
         </small>
-      </div>
-    }
+      }
+    </div>
   `,
 })
 export class LanControlComponent {
   controls = input.required<DeviceControls>()
   info = input(false)
+  readonly explanation =
+    'Lets Yeelight apps on your local network control this light without a password. This switch doesn’t affect miIO.'
 }

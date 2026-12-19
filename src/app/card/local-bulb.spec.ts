@@ -76,7 +76,7 @@ class House {
       piid,
       hint,
       label: hint,
-      unit: null,
+      unit: hint === 'Brightness' ? 'percentage' : null,
       state: { kind: 'Value', value: this.state[hint], choice: null },
       control: { ticket: this.ticket('cloud', hint), domain },
     })
@@ -283,8 +283,9 @@ describe('a bulb that answers at home', () => {
   }
   const stored = () => TestBed.inject(Layouts).get(scope)
 
-  it('changes every setting at home from the answer alone, without the cloud', async () => {
+  it('changes every setting at home in LAN only, without the cloud', async () => {
     house.wan = false
+    house.lanOnly.set(true)
     const { write, advance, card, field } = await render()
     expect(card().view()!.summary).toBe('On')
     write('Brightness', 20)
@@ -334,6 +335,45 @@ describe('a bulb that answers at home', () => {
       'local Temperature 3000',
     ])
     expect(field('Brightness').row.state).toMatchObject({ value: 40 })
+  })
+
+  it('delays both refresh spinners without delaying a change or flashing after a fast reply', async () => {
+    const send = house.setLight.getMockImplementation()!
+    let delay = 120
+    house.setLight.mockImplementation(async (...args) => {
+      const result = send(...args)
+      await new Promise((resolve) => setTimeout(resolve, delay))
+      return result
+    })
+    const { host, open, write, advance } = await render()
+    await open()
+    const buttons = host.querySelectorAll(
+      '[aria-label="Refresh device"], [aria-label="Refresh status"]'
+    )
+    expect(buttons).toHaveLength(2)
+    function check(busy: boolean, spinning: boolean) {
+      for (const button of buttons) {
+        expect(button.getAttribute('aria-busy')).toBe(String(busy))
+        expect(!!button.querySelector('.loading-spinner')).toBe(spinning)
+      }
+    }
+
+    write('Brightness', 20)
+    await advance()
+    expect(house.sent).toEqual(['local Brightness 20'])
+    check(true, false)
+    await advance(120)
+    check(false, false)
+
+    delay = 400
+    write('Brightness', 30)
+    await advance()
+    await advance(299)
+    check(true, false)
+    await advance(1)
+    check(true, true)
+    await advance(100)
+    check(false, false)
   })
 
   it('makes one cloud change when the connection fails before anything is sent', async () => {
@@ -495,12 +535,46 @@ describe('a bulb that answers at home', () => {
     expect(card().local()).toBe('Active')
   })
 
-  it('reads the LAN setting at home only while Device info is open', async () => {
+  it('sends the first local gesture before a slow optional cloud check', async () => {
+    house.readLanControl.mockImplementationOnce(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 3200))
+      return { kind: 'Available', enabled: false, ticket: 'lan' }
+    })
+    const { advance, write, host } = await render()
+    await advance(100)
+    write('Brightness', 22)
+    await advance()
+    expect(house.sent).toEqual(['local Brightness 22'])
+    expect(house.readLanControl).not.toHaveBeenCalled()
+    await advance(5000)
+    expect(house.readLanControl).toHaveBeenCalledOnce()
+    expect(host.querySelector('article app-lan-control')).not.toBeNull()
+  })
+
+  it('keeps the latest gesture while a running LAN setting read times out', async () => {
+    house.readLanControl.mockImplementationOnce(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 2000))
+      throw Error('setting timed out')
+    })
+    const { advance, write, card } = await render()
+    await advance(1500)
+    expect(card().checkingLan()).toBe(true)
+    write('Brightness', 23)
+    write('Brightness', 22)
+    await advance(2000)
+    expect(house.sent).toEqual(['local Brightness 22'])
+    expect(house.setProperty).not.toHaveBeenCalled()
+    expect(card().pending()).toBe(false)
+    expect(card().message()).toBe('')
+  })
+
+  it('checks once in Auto and leaves an enabled switch in Device info', async () => {
     const { host, open, button, advance } = await render()
-    expect(host.querySelector('article')!.textContent).toContain('Local · miIO')
+    await advance(1500)
+    expect(host.querySelector('article')!.textContent).not.toContain('miIO')
     expect(host.querySelector('article app-lan-control')).toBeNull()
     await open()
-    expect(house.readLanControl).not.toHaveBeenCalled()
+    expect(house.readLanControl).toHaveBeenCalledTimes(1)
     button('Device info')!.click()
     await advance()
     expect(house.readLanControl).toHaveBeenCalledTimes(1)
@@ -508,17 +582,133 @@ describe('a bulb that answers at home', () => {
     button('Back')!.click()
     await advance(300_000)
     expect(house.readLanControl).toHaveBeenCalledTimes(1)
+    // The switch in Device info needs a fresh ticket after the old one expired.
+    house.lanSetting = false
+    button('Device info')!.click()
+    await advance()
+    expect(house.readLanControl).toHaveBeenCalledTimes(2)
+    expect(host.querySelector('dialog [role=switch]')?.getAttribute('aria-checked')).toBe('false')
+    expect(host.querySelector('article app-lan-control')).not.toBeNull()
+    expect(house.sent).toEqual([])
   })
 
-  it('uses miIO without enabling the separate Yeelight protocol', async () => {
+  it('still controls the bulb in Auto when the cloud setting is unavailable', async () => {
+    house.wan = false
+    const { host, write, advance } = await render()
+    write('Brightness', 20)
+    await advance()
+    expect(house.sent).toEqual(['local Brightness 20'])
+    await advance(1500)
+    expect(house.readLanControl).toHaveBeenCalledTimes(1)
+    expect(host.querySelector('article app-lan-control')).toBeNull()
+    expect(host.textContent).not.toContain('Retry status')
+  })
+
+  it.each([false, true])(
+    'matches the shortcut preview to LAN control enabled=%s',
+    async (enabled) => {
+      house.lanSetting = enabled
+      const { host, edit, advance } = await render()
+      await advance(1500)
+      await edit()
+      expect(host.querySelector('app-shortcut-order')).not.toBeNull()
+      expect(!!host.querySelector('article app-lan-control')).toBe(!enabled)
+      expect(!!host.querySelector('app-shortcut-order .lan-row')).toBe(!enabled)
+    }
+  )
+
+  it('keeps a late Yeelight setting error off the card after leaving Device info', async () => {
+    house.readLanControl.mockImplementationOnce(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 500))
+      throw Error('Cloud unavailable')
+    })
+    const { open, button, advance, card } = await render()
+    await open()
+    button('Device info')!.click()
+    await advance()
+    expect(house.readLanControl).toHaveBeenCalledTimes(1)
+    button('Back')!.click()
+    await advance()
+    await advance(500)
+    expect(card().local()).toBe('Active')
+    expect(card().lan()?.kind).toBe('Unavailable')
+    expect(button('Retry status')).toBeUndefined()
+  })
+
+  it('explains the Yeelight switch without toggling it or leaving Device info on Escape', async () => {
     house.lanSetting = false
     const { open, button, advance, card, host } = await render()
+    await advance(1500)
+    expect(
+      host.querySelector('article app-lan-control [role=switch]')?.getAttribute('aria-checked')
+    ).toBe('false')
     await open()
     expect(card().local()).toBe('Active')
     expect(button('Allow direct')).toBeUndefined()
     button('Device info')!.click()
     await advance()
-    expect(host.querySelector('dialog [role=switch]')?.getAttribute('aria-checked')).toBe('false')
+    const help = host.querySelector<HTMLButtonElement>('[aria-label="About LAN control"]')!
+    const tip = host.querySelector('[role=tooltip]')!
+    expect(tip.classList.contains('invisible')).toBe(true)
+    help.click()
+    await advance()
+    expect(tip.classList.contains('invisible')).toBe(false)
+    expect(tip.textContent).toContain('doesn’t affect miIO')
+    help.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+    )
+    await advance()
+    expect(tip.classList.contains('invisible')).toBe(true)
+    const toggle = host.querySelector<HTMLButtonElement>('dialog [role=switch]')!
+    expect(toggle.getAttribute('aria-checked')).toBe('false')
+    expect(house.sent).toEqual([])
+    house.setLight.mockResolvedValueOnce({
+      kind: 'Acknowledged',
+      pending: false,
+      check: {
+        kind: 'Matched',
+        ticket: 'next',
+        state: { kind: 'Value', value: true, choice: null },
+      },
+    })
+    toggle.click()
+    await advance()
+    expect(house.setLight).toHaveBeenCalledExactlyOnceWith(bulb, 'Lan', 'lan', true)
+    expect(toggle.getAttribute('aria-checked')).toBe('true')
+    expect(host.querySelector('article app-lan-control')).toBeNull()
+    expect(card().local()).toBe('Active')
+  })
+
+  it('refreshes the reported values and connection in place as the route changes', async () => {
+    house.home = false
+    const { host, open, button, advance } = await render()
+    expect(host.querySelector('article app-lan-control')).toBeNull()
+    expect(house.readLanControl).toHaveBeenCalledTimes(1)
+    await open()
+    button('Device info')!.click()
+    await advance()
+    const data = host.querySelector('.device-data')!
+    const details = host.querySelector('details')!
+    const refresh = host.querySelector<HTMLButtonElement>('[aria-label="Refresh reported values"]')!
+    expect(data.textContent).toContain('Xiaomi Cloud')
+    expect(details.open).toBe(false)
+    house.home = true
+    house.set({ Brightness: 32 })
+    refresh.click()
+    refresh.click()
+    await advance()
+    expect(details.open).toBe(false)
+    expect(data.textContent).toContain('Local (miIO)')
+    expect(details.textContent).toContain('32%')
+    details.open = true
+    house.home = false
+    house.set({ Brightness: 56 })
+    refresh.click()
+    await advance()
+    expect(details.open).toBe(true)
+    expect(data.textContent).toContain('Xiaomi Cloud')
+    expect(details.textContent).toContain('56%')
+    expect(house.reads).toEqual(['cloud', 'home', 'cloud'])
     expect(house.sent).toEqual([])
   })
 
@@ -546,12 +736,13 @@ describe('a bulb that answers at home', () => {
       await advance()
       expect(house.sent).toEqual(['local Brightness 20'])
       await open()
+      expect(host.querySelectorAll('app-device-thumbnail img')).toHaveLength(0)
       button('Device info')!.click()
       await advance(1000)
       expect(house.readLanControl).not.toHaveBeenCalled()
       const panel = host.querySelector('dialog')!
       expect(panel.querySelector('app-lan-control')).toBeNull()
-      expect(panel.textContent).toContain('This light answers on this network')
+      expect(panel.querySelector('.device-data')!.textContent).toContain('Local (miIO)')
       expect(button('Send raw command')).toBeUndefined()
       host.querySelector<HTMLElement>('[aria-label="Refresh device"]')!.click()
       await advance()
@@ -578,6 +769,24 @@ describe('a bulb that answers at home', () => {
       await advance(300)
       expect(card().local()).toBe('Active')
       expect(text()).not.toContain('Unavailable')
+      expect(house.sent).toEqual([])
+    })
+
+    it('refreshes an unreachable bulb in Device info without falling back to the cloud', async () => {
+      house.home = false
+      const { host, open, button, advance } = await start()
+      await open()
+      button('Device info')!.click()
+      await advance()
+      const data = host.querySelector('.device-data')!
+      expect(data.textContent).toContain('Unavailable')
+      expect(data.textContent).not.toContain('Xiaomi Cloud')
+      house.home = true
+      host.querySelector<HTMLButtonElement>('[aria-label="Refresh reported values"]')!.click()
+      await advance()
+      expect(data.textContent).toContain('Local (miIO)')
+      expect(house.getReadings).toHaveBeenLastCalledWith(bulb, true)
+      expect(house.readLanControl).not.toHaveBeenCalled()
       expect(house.sent).toEqual([])
     })
 

@@ -166,6 +166,18 @@ describe('device cards', () => {
     }
   }
 
+  it('reads again when cache clearing invalidates a read in flight', async () => {
+    const slow = pending()
+    mi.getReadings.mockReturnValueOnce(slow.promise)
+    const { fixture, settle, host } = await render()
+    fixture.componentInstance.controls()!.reload()
+    slow.resolve({ kind: 'Stale' })
+    await settle()
+    await expect.poll(() => mi.getReadings.mock.calls.length).toBe(2)
+    await settle()
+    expect(host.querySelector('article input[type=range]')).not.toBeNull()
+  })
+
   for (const summary of [false, true]) {
     it('names both channels on read-only cards and details, summary=' + summary, async () => {
       const services = ['Left', 'Right'].map((label, i) => ({
@@ -323,6 +335,34 @@ describe('device cards', () => {
     expect(mi.getReadings.mock.calls.map(([, force]) => force)).toEqual([false])
     find('article app-lan-control button').click()
     expect(mi.setLight).toHaveBeenCalledExactlyOnceWith(bulb, 'Lan', 'lan', true)
+  })
+
+  it('restarts a property read interrupted by a sibling renewing the session', async () => {
+    const { fixture, settle, host } = await render({ ...bulb, lanControl: false })
+    const old = pending()
+    mi.getReadings.mockReturnValueOnce(old.promise)
+    fixture.componentInstance.controls()!.refresh('manual')
+    session.set({ id: 1, revision: 1 })
+    await settle()
+    old.resolve({ kind: 'Stale' })
+    await expect.poll(() => mi.getReadings.mock.calls.length).toBe(3)
+    await settle()
+    expect(host.querySelector('article input[type=range]')).not.toBeNull()
+  })
+
+  it('settles a LAN change while hidden without leaving a sending notice', async () => {
+    const { show, find, settle, host } = await render()
+    const first = pending()
+    mi.setLight.mockReturnValueOnce(first.promise)
+    find('article app-lan-control button').click()
+    expect(mi.setLight).toHaveBeenCalledOnce()
+    show(false)
+    first.resolve(matched(true))
+    await settle()
+    show()
+    await settle()
+    expect(host.textContent).not.toContain('Sending…')
+    expect(mi.setLight).toHaveBeenCalledOnce()
   })
 
   it('refreshes already visible controls once when a sibling replaces the client', async () => {
@@ -609,6 +649,8 @@ describe('device cards', () => {
 
   it('ties each native selection to one activation including an assistive click', async () => {
     mockModeChoices()
+    // Keep Normal selected so a second deliberate choice of Auto is meaningful.
+    mi.setProperty.mockResolvedValueOnce({ kind: 'Rejected' })
     const { open, settle, find } = await render()
     const select = (await open()).querySelector('select')!
     // Arrowing past the last choice produces no native change. That key
@@ -756,7 +798,8 @@ describe('device cards', () => {
     await advance(360000)
     expect(mi.getReadings).toHaveBeenCalledTimes(2)
     expect(mi.readLanControl).toHaveBeenCalledTimes(1)
-    expect(host.textContent).toContain('Retry status')
+    expect(host.textContent).not.toContain('Retry status')
+    expect(host.querySelector('article app-lan-control')).toBeNull()
     find('article app-property-control button').click()
     expect(mi.setProperty).toHaveBeenCalledTimes(1)
   })
@@ -768,20 +811,22 @@ describe('device cards', () => {
       .mockResolvedValueOnce({ kind: 'Busy' })
       .mockResolvedValueOnce({ kind: 'Busy' })
       .mockResolvedValue({ kind: 'Unavailable' })
-    const { host, advance } = await clockCard(true)
-    const lanState = () => host.querySelector('article app-lan-control')!.textContent
-    expect(lanState()).toContain('Busy')
+    const { host, advance, fixture } = await clockCard(true)
+    const lanState = () => fixture.componentInstance.controls()!.lan()?.kind
+    expect(lanState()).toBe('Busy')
+    expect(host.querySelector('article app-lan-control')).toBeNull()
     await advance(271000)
     expect(mi.readLanControl).toHaveBeenCalledTimes(2)
     expect(host.querySelector('article [role=switch]')).not.toBeNull()
     await advance(271000)
-    expect(lanState()).toContain('Busy')
+    expect(lanState()).toBe('Busy')
     await advance(271000)
     await advance(810000)
     expect(mi.getReadings).toHaveBeenCalledTimes(7)
     expect(mi.readLanControl).toHaveBeenCalledTimes(4)
-    expect(lanState()).toContain('Busy')
-    expect(host.textContent).toContain('Retry status')
+    expect(lanState()).toBe('Busy')
+    expect(host.querySelector('article app-lan-control')).toBeNull()
+    expect(host.textContent).not.toContain('Retry status')
     expect(mi.setLight).not.toHaveBeenCalled()
     expect(mi.setProperty).not.toHaveBeenCalled()
   })
@@ -1008,9 +1053,7 @@ describe('device cards', () => {
     // The card is usable now. Other first reads go before its LAN setting.
     expect(mi.getReadings.mock.calls.map(([d]) => d.did)).toEqual(['1', '2', '5'])
     expect(cards[0].host.querySelector('article input[type=range]')).not.toBeNull()
-    expect(cards[0].host.querySelector('article app-lan-control')!.textContent).toContain(
-      'Checking…'
-    )
+    expect(cards[0].host.querySelector('article app-lan-control')).toBeNull()
     await expect.poll(() => mi.readLanControl.mock.calls.map(([d]) => d.did)).toEqual(['1'])
     network.resolve(lan)
     second.resolve(snapshot)
@@ -1021,10 +1064,10 @@ describe('device cards', () => {
     expect(mi.invokeAction).not.toHaveBeenCalled()
   })
 
-  it('enables and disables LAN in one gesture, rotating only on an exact readback', async () => {
-    const { host, find, settle } = await render()
+  it('only enables LAN from the card and keeps the full switch in Device info', async () => {
+    const { find, open, button, settle } = await render()
     const control = find('article app-lan-control [role=switch]')
-    expect(host.textContent).toContain('local network')
+    expect(control.getAttribute('aria-description')).toContain('local network')
     expect(control.getAttribute('aria-checked')).toBe('false')
     const ack = pending()
     mi.setLight.mockReturnValueOnce(ack.promise).mockResolvedValueOnce(matched(false))
@@ -1037,17 +1080,25 @@ describe('device cards', () => {
     expect(control.getAttribute('aria-checked')).toBe('false')
     ack.resolve(matched(true))
     await settle()
-    expect(control.getAttribute('aria-checked')).toBe('true')
-    expect(document.activeElement === control).toBe(true)
+    expect(find('article app-lan-control')).toBeNull()
+    expect(document.activeElement).toBe(find('article [aria-label="Refresh device"]'))
     control.click()
+    expect(mi.setLight).toHaveBeenCalledTimes(1)
+    await open()
+    button('Device info').click()
+    await settle()
+    const full = find('dialog app-lan-control [role=switch]')
+    expect(full.getAttribute('aria-checked')).toBe('true')
+    full.click()
     expect(mi.setLight).toHaveBeenLastCalledWith(bulb, 'Lan', 'rotated', false)
     await settle()
-    expect(control.getAttribute('aria-checked')).toBe('false')
+    expect(full.getAttribute('aria-checked')).toBe('false')
+    expect(find('article app-lan-control [role=switch]').getAttribute('aria-checked')).toBe('false')
     expect(mi.readLanControl).toHaveBeenCalledTimes(1)
   })
 
   it('retains no LAN ticket from pending or unverified replies and never retries a send', async () => {
-    const { find, settle, host } = await render()
+    const { find, settle, host, open, button } = await render()
     const next = pending()
     mi.readLanControl.mockReturnValueOnce(next.promise)
     mi.setLight.mockResolvedValueOnce({ ...matched(true), pending: true })
@@ -1058,6 +1109,7 @@ describe('device cards', () => {
     expect(mi.setLight).toHaveBeenCalledTimes(1)
     next.resolve({ kind: 'Available', enabled: true, ticket: 'confirmed' })
     await settle()
+    expect(find('article app-lan-control')).toBeNull()
     expect(host.textContent).toContain('Pending')
     mi.setLight.mockResolvedValueOnce({
       kind: 'Acknowledged',
@@ -1065,7 +1117,10 @@ describe('device cards', () => {
       check: { kind: 'Unavailable' },
     })
     mi.readLanControl.mockRejectedValueOnce('private')
-    control.click()
+    await open()
+    button('Device info').click()
+    await settle()
+    find('dialog app-lan-control [role=switch]').click()
     await expect.poll(() => mi.readLanControl.mock.calls.length).toBe(3)
     await settle()
     expect(mi.setLight).toHaveBeenLastCalledWith(bulb, 'Lan', 'confirmed', false)
@@ -1090,10 +1145,10 @@ describe('device cards', () => {
     mi.readLanControl.mockResolvedValueOnce({ kind: 'Busy' }).mockRejectedValueOnce('private')
     mi.getReadings.mockResolvedValue({ kind: 'Unsupported' })
     const { host, find, button, settle, replace } = await render()
-    expect(host.textContent).toContain('Busy')
+    expect(find('article app-lan-control')).toBeNull()
     button('Retry status').click()
     await settle()
-    expect(host.textContent).toContain('Unavailable')
+    expect(find('article app-lan-control')).toBeNull()
     expect(host.textContent).not.toMatch(/private|Off/)
     expect(find('[role=switch]')).toBeNull()
     await replace({ ...bulb, model: 'yeelink.light.mbulb3', lanControl: false })
@@ -2738,7 +2793,7 @@ describe('device cards', () => {
     })
     const { host } = await render()
     expect(host.textContent).toContain('Offline')
-    expect(host.querySelector('app-lan-control')?.textContent).toContain('Offline')
+    expect(host.querySelector('app-lan-control')).toBeNull()
     expect(host.querySelector('[role=switch]')).toBeNull()
     expect(mi.readLanControl).not.toHaveBeenCalled()
   })
@@ -2969,9 +3024,12 @@ describe('device cards', () => {
         .mockResolvedValueOnce(snapshot)
         .mockResolvedValueOnce(reading(64))
         .mockResolvedValueOnce(reading(50))
-      const { host, slider, settle } = await choose('pointer', 50)
+      const { host, slider, settle, open } = await choose('pointer', 50)
       await settle()
       expect(mi.getReadings).toHaveBeenCalledTimes(2)
+      await open()
+      window.dispatchEvent(new Event('focus'))
+      await settle()
       expect(slider().value).toBe('50')
       expect(host.textContent).not.toContain('reports')
       await vi.advanceTimersByTimeAsync(confirmations[1])
@@ -3147,6 +3205,27 @@ describe('device cards', () => {
         expect(mi.getReadings).toHaveBeenCalledTimes(2)
       })
 
+      it('bounds confirmation reads if the next choice loses its grant', async () => {
+        const first = pending()
+        mi.setProperty.mockReturnValueOnce(first.promise)
+        const { host, slider, settle } = await choose('pointer', 50)
+        drag(slider(), 40)
+        const unavailable = reading(64)
+        Reflect.deleteProperty(unavailable.services[0].properties[1], 'control')
+        // Cap the mock even if the client regresses to an immediate retry loop.
+        mi.getReadings.mockImplementation(async () =>
+          mi.getReadings.mock.calls.length > 4 ? { kind: 'Stale' } : unavailable
+        )
+        first.resolve(differs(64))
+        await settle()
+        expect(mi.getReadings).toHaveBeenCalledTimes(2)
+        await vi.advanceTimersByTimeAsync(20_000)
+        await settle()
+        expect(mi.getReadings.mock.calls.length).toBeLessThanOrEqual(4)
+        expect(sent()).toEqual([[2, 'level', 50]])
+        expect(host.textContent).toContain('not sent')
+      })
+
       it('sends nothing more after returning to the value in flight', async () => {
         const first = pending()
         mi.setProperty.mockReturnValueOnce(first.promise)
@@ -3281,6 +3360,34 @@ describe('device cards', () => {
         })
       }
 
+      it('drops brightness when an in-flight renewal finds the light off', async () => {
+        const { fixture, host, settle } = await render()
+        const read = pending()
+        mi.getReadings.mockReturnValueOnce(read.promise)
+        fixture.componentInstance.controls()!.refresh('renew')
+        drag(host.querySelector<HTMLInputElement>('article input[type=range]')!, 50)
+        read.resolve(cutoff(false))
+        await settle()
+        expect(sent()).toEqual([])
+        expect(host.textContent).toContain('not sent')
+      })
+
+      it('retires a drag even when a renewal finished while it was active', async () => {
+        const { host, advance } = await clockCard()
+        const read = pending()
+        mi.getReadings.mockReturnValueOnce(read.promise)
+        await advance(270_000)
+        const slider = host.querySelector<HTMLInputElement>('article input[type=range]')!
+        press(slider)
+        move(slider, 35)
+        read.resolve(reading(58))
+        await advance(1)
+        expect(slider.value).toBe('35')
+        await advance(300_001)
+        expect(slider.value).toBe('58')
+        expect(sent()).toEqual([])
+      })
+
       it('holds a finished read until an active drag ends', async () => {
         const read = pending()
         mi.setProperty.mockResolvedValueOnce(matched(50))
@@ -3349,7 +3456,7 @@ describe('device cards', () => {
         mi.readLanControl.mockReturnValueOnce(network.promise)
         const { host, find, settle } = await render()
         await expect.poll(() => mi.readLanControl.mock.calls.length).toBe(1)
-        expect(host.querySelector('app-lan-control')!.textContent).toContain('Checking…')
+        expect(host.querySelector('app-lan-control')).toBeNull()
         find('article [role=switch]').click()
         await settle()
         expect(find('article [role=switch]').getAttribute('aria-checked')).toBe('false')

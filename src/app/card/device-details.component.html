@@ -51,6 +51,14 @@
     }
   </dd>
   @if (!group) {
+    <dt>Connection</dt>
+    <dd>
+      @if (view) {
+        {{ card().local() === 'Active' ? 'Local (miIO)' : 'Xiaomi Cloud' }}
+      } @else {
+        {{ card().busy() ? 'Checking…' : 'Unavailable' }}
+      }
+    </dd>
     <dt>IP address</dt>
     <dd>
       <code class="select-all">{{ item.localip || 'Unavailable' }}</code>
@@ -87,37 +95,11 @@
     }
   }
 </dl>
-@if (card().hasLan || card().local()) {
-  @if (card().hasLan) {
-    <app-lan-control class="pt-2" [controls]="card()" [info]="true" />
-  }
-  @if (card().local() === 'Active' || card().local() === 'Standby') {
-    <div class="lan-row border-t border-base-content/10 pt-2">
-      <span class="min-w-0 grow"
-        >Xiaomi miIO
-        <small>{{
-          card().local() === 'Active'
-            ? 'This light answers on this network.'
-            : card().lanOnly
-              ? 'Can’t reach this light right now.'
-              : 'Using the cloud for now.'
-        }}</small></span
-      >
-    </div>
-  }
-  @if (card().message()) {
-    <p role="status">{{ card().message() }}</p>
-  }
-  @if (card().retry()) {
-    <button
-      type="button"
-      class="btn"
-      [attr.aria-disabled]="card().busy()"
-      (click)="card().refresh('manual')"
-    >
-      Retry status
-    </button>
-  }
+@if (card().hasLan) {
+  <app-lan-control class="pt-2" [controls]="card()" [info]="true" />
+}
+@if (card().message()) {
+  <p role="status">{{ card().message() }}</p>
 }
 @if (card().hasRaw) {
   <div class="device-links">
@@ -133,14 +115,28 @@
     </button>
   </div>
 }
-<div class="device-report">
+<div class="device-report relative">
+  @let canRefresh = card().online && !group;
+  @if (canRefresh) {
+    <button
+      type="button"
+      class="icon-button absolute end-8 top-0.5"
+      aria-label="Refresh reported values"
+      title="Refresh reported values"
+      [attr.aria-disabled]="card().busy()"
+      [attr.aria-busy]="card().busy()"
+      (click)="card().refresh('manual')"
+    >
+      @if (spinning()) {
+        <span class="loading loading-spinner size-[18px]"></span>
+      } @else {
+        <app-icon class="size-[18px]" icon="refresh" />
+      }
+    </button>
+  }
   <details>
     <summary class="disclosure">
-      <span
-        >Reported values<small>{{
-          view ? 'Last values from the device' : 'No values available'
-        }}</small></span
-      >
+      <span [class.pe-11]="canRefresh">Reported values</span>
       <app-chevron />
     </summary>
     <div>

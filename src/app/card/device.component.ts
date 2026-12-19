@@ -13,6 +13,7 @@ import {
   viewChild,
 } from '@angular/core'
 import { DialogDirective } from '../dialogs/dialog.directive'
+import { HelpTipComponent } from '../dialogs/help-tip.component'
 import { ChevronComponent, IconComponent } from '../icon/icon.component'
 import { MiService } from '../mi.service'
 import type { Device } from '../types'
@@ -68,6 +69,7 @@ export class DeviceComponent {
   panel = linkedSignal({ source: this.currentDevice, computation: () => false })
   details = signal(false)
   editing = signal(false)
+  spinning = signal(false)
   private editor = viewChild(ShortcutOrderComponent)
   private title = viewChild<ElementRef<HTMLElement>>('title')
   private infoLink = viewChild<ElementRef<HTMLButtonElement>>('infoLink')
@@ -130,6 +132,15 @@ export class DeviceComponent {
   })
 
   constructor() {
+    // Share one delay across the card and panel. Fast local replies keep the refresh icon.
+    afterRenderEffect((cleanup) => {
+      if (!this.controls()?.busy()) return
+      const timer = setTimeout(() => this.spinning.set(true), 300)
+      cleanup(() => {
+        clearTimeout(timer)
+        this.spinning.set(false)
+      })
+    })
     afterRenderEffect(() => {
       const card = this.controls()
       const revision = this.mi.auth.session()?.revision
@@ -244,7 +255,7 @@ export class DeviceComponent {
   escapeSubview(event: KeyboardEvent) {
     if (event.key !== 'Escape' || (!this.editing() && !this.details())) return
     event.preventDefault()
-    if (!event.repeat) this.dismiss('esc')
+    if (!event.repeat && !HelpTipComponent.dismissActive()) this.dismiss('esc')
   }
 
   dismiss(source: 'esc' | 'backdrop') {

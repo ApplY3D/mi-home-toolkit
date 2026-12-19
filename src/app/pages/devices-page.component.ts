@@ -237,8 +237,8 @@ class DeviceListComponent {
   devicesQuery = injectQuery(() => ({
     queryKey: ['devices', this.miService.sessionId],
     retry: false,
-    refetchOnWindowFocus: !this.lanRequested(),
-    refetchOnReconnect: !this.lanRequested(),
+    refetchOnWindowFocus: !this.authService.lanOnly() && !this.lanRequested(),
+    refetchOnReconnect: !this.authService.lanOnly() && !this.lanRequested(),
     networkMode: 'always',
     queryFn: async () => {
       const devices = await this.miService.getDevices()

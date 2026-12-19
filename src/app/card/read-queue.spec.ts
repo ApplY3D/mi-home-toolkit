@@ -24,6 +24,34 @@ describe('read queue', () => {
   const read = (name: string, priority: Priority = 'visible', ms = 1000) =>
     queue.enqueue(name, task(name, ms), { priority })
 
+  it('lets a visible local bulb finish beside a slow catalog read on startup', async () => {
+    queue.prune([{ did: 'bulb', localControl: true } as Device])
+    read('cloud1', 'visible', 11_000)
+    read('cloud2', 'visible', 11_000)
+    const ready = vi.fn()
+    queue.enqueue('bulb', async () => {
+      await task('bulb', 100)()
+      ready()
+    })
+    read('confirm', 'interactive', 500)
+    await vi.advanceTimersByTimeAsync(250)
+    expect(ready).toHaveBeenCalledOnce()
+    expect(order).toEqual(['cloud1', 'bulb', 'confirm'])
+    await vi.advanceTimersByTimeAsync(250)
+    expect(order.at(-1)).toBe('cloud2')
+  })
+
+  it('leaves no slot idle for an offscreen bulb', async () => {
+    queue.prune([{ did: 'bulb', localControl: true } as Device])
+    read('cloud1')
+    read('cloud2')
+    read('gone')?.()
+    await vi.advanceTimersByTimeAsync(16)
+    expect(order).toEqual(['cloud1', 'cloud2'])
+    await vi.advanceTimersByTimeAsync(1100)
+    expect(order).not.toContain('gone')
+  })
+
   // Modeled, not measured: six cards with the slow status shape seen on a cold start.
   it('starts a confirmation at once beside two slow reads, but only one extra', async () => {
     for (let i = 1; i <= 6; i++) read('card' + i, 'visible', 4700)

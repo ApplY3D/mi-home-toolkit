@@ -20,7 +20,12 @@
       <h2 class="min-w-0 grow">
         <button #opener type="button" class="device-opener" aria-haspopup="dialog" (click)="open()">
           <span class="sr-only">Details for </span>
-          <app-device-thumbnail [powered]="view?.lit" [offline]="offline" [device]="device" />
+          <app-device-thumbnail
+            [iconOnly]="card.lanOnly"
+            [powered]="view?.lit"
+            [offline]="offline"
+            [device]="device"
+          />
           <span class="min-w-0">
             <span class="device-name">
               {{ device.name }} <app-chevron class="shrink-0 -rotate-90" />
@@ -44,7 +49,7 @@
           [attr.aria-busy]="card.busy()"
           (click)="refreshDevice()"
         >
-          @if (card.busy()) {
+          @if (spinning()) {
             <span class="loading loading-spinner size-[18px]"></span>
           } @else {
             <app-icon class="size-[18px]" icon="refresh" />
@@ -105,7 +110,12 @@
             </div>
           } @else {
             <div class="sheet-head">
-              <app-device-thumbnail [device]="device" [powered]="view?.lit" [offline]="offline" />
+              <app-device-thumbnail
+                [iconOnly]="card.lanOnly"
+                [device]="device"
+                [powered]="view?.lit"
+                [offline]="offline"
+              />
               <h2 #title tabindex="-1">
                 {{ device.name }}<small>{{ summary }}</small>
               </h2>
@@ -119,7 +129,7 @@
                   [attr.aria-busy]="card.busy()"
                   (click)="card.refresh('manual')"
                 >
-                  @if (card.busy()) {
+                  @if (spinning()) {
                     <span class="loading loading-spinner size-[18px]"></span>
                   } @else {
                     <app-icon class="size-[18px]" icon="refresh" />
@@ -142,7 +152,7 @@
             </div>
           }
           @if (details() || card.group) {
-            <app-device-details [card]="card" (raw)="command(card)" />
+            <app-device-details [card]="card" [spinning]="spinning()" (raw)="command(card)" />
           } @else {
             <app-device-readings [controls]="card" [expanded]="true" />
             <nav class="device-links" aria-label="More">

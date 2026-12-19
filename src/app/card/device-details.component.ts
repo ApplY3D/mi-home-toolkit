@@ -36,6 +36,7 @@ export function accessKey(access: string[] | undefined) {
 })
 export class DeviceDetailsComponent {
   card = input.required<DeviceControls>()
+  spinning = input(false)
   raw = output()
   device = computed(() => this.card().device)
   url = computed(() => specUrl(this.device().model))
