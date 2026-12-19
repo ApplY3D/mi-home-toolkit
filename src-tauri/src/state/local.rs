@@ -172,14 +172,14 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
     pub async fn run_command(
         &self,
         id: u64,
-        did: &str,
+        raw: &miio::RawTarget,
         method: &str,
         params: Option<&str>,
     ) -> Result<Value> {
+        let did = &raw.target.did;
         let Some(_guard) = self.lan.exclusive(did) else {
             return Err(CommandError::RequestFailed);
         };
-        self.lan.forget(did);
-        self.call_device(id, did, method, params).await
+        self.call_device(id, raw, method, params).await
     }
 }

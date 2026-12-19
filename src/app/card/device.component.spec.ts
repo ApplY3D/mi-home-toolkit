@@ -365,6 +365,56 @@ describe('device cards', () => {
     expect(mi.setLight).toHaveBeenCalledOnce()
   })
 
+  for (const phase of ['sending', 'confirming', 'revision only']) {
+    it('reports interrupted and unsent choices on sibling renewal while ' + phase, async () => {
+      const first = pending()
+      mi.setProperty.mockReturnValueOnce(first.promise)
+      const { host, open, replace, settle, fixture } = await render()
+      const panel = await open()
+      const slider = host.querySelector<HTMLInputElement>('article input[type=range]')!
+      for (const level of [60, 70]) {
+        press(slider)
+        change(slider, String(level))
+        await settle()
+      }
+      if (phase === 'confirming') {
+        first.resolve({ kind: 'Acknowledged', pending: false, check: { kind: 'Different' } })
+        await settle()
+      }
+      const old = fixture.componentInstance.controls()!
+      session.set({ id: 1, revision: 1 })
+      if (phase !== 'revision only') await replace({ ...bulb, name: 'Renamed' })
+      else await settle()
+      first.resolve(matched(60))
+      await settle()
+      expect(panel.open).toBe(true)
+      expect(panel.textContent).toContain('Change unconfirmed')
+      expect(panel.textContent).toContain('Last change not sent')
+      expect(mi.setProperty).toHaveBeenCalledOnce()
+      expect(old.pending()).toBe(false)
+    })
+  }
+
+  for (const change of ['model', 'spec', 'group', 'owner', 'session', 'region']) {
+    it('retires the panel and notice on a changed ' + change, async () => {
+      const { open, fixture, replace } = await render()
+      const panel = await open()
+      fixture.componentInstance.controls()!.message.set('Previous notice')
+      if (change === 'session') session.set({ id: 2, revision: 0 })
+      if (change === 'region') session.set({ id: 1, revision: 1, country: 'us' })
+      const next = {
+        ...bulb,
+        model: change === 'model' ? 'other' : bulb.model,
+        spec_type: change === 'spec' ? 'new' : undefined,
+        uid: change === 'owner' ? 2 : undefined,
+        parent_id: change === 'group' ? 'parent' : undefined,
+      }
+      await replace(next)
+      expect(panel.open).toBe(false)
+      expect(fixture.componentInstance.controls()?.message()).toBe('')
+    })
+  }
+
   it('refreshes already visible controls once when a sibling replaces the client', async () => {
     const { find, settle, host } = await render()
     const slider = host.querySelector<HTMLInputElement>('article input[type=range]')!
@@ -2126,7 +2176,7 @@ describe('device cards', () => {
   it('keeps a choice only for the session when a renewal loses the saved account', async () => {
     TestBed.inject(Layouts).keep(['profile-a'])
     session.set({ id: 1, revision: 0, country: 'de', profile: 'profile-a' })
-    const { open, button, settle, find, fixture } = await render()
+    const { open, button, settle, find, fixture, replace } = await render()
     await open()
     button('Edit card').click()
     await settle()
@@ -2135,7 +2185,7 @@ describe('device cards', () => {
     button('Remove').click()
     await settle()
     session.set({ id: 1, revision: 1, country: 'de', profile: null })
-    await settle()
+    await replace({ ...bulb })
     button('Done').click()
     await settle()
     expect(fixture.componentInstance.order()).toEqual([{ key: 'Rgb' }])

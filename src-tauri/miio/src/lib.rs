@@ -99,6 +99,20 @@ struct DeviceListResponse {
     list: Vec<Device>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RawTarget {
+    pub target: miot::ReadTarget,
+    pub row_ref: Uuid,
+    pub revision: u64,
+}
+
+#[derive(Default, Clone, Serialize)]
+pub struct InventorySnapshot {
+    pub version: u64,
+    pub devices: Vec<Device>,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Device {
     #[serde(rename = "adminFlag")]
@@ -151,6 +165,15 @@ pub struct Device {
     ssid: String,
     #[serde(default)]
     token: String,
+    // Opaque identity of this inventory observation, independent of Reveal.
+    #[serde(
+        skip_deserializing,
+        rename = "rowRef",
+        skip_serializing_if = "Option::is_none"
+    )]
+    row_ref: Option<Uuid>,
+    #[serde(skip)]
+    order: u64,
     #[cfg(not(target_arch = "wasm32"))]
     #[serde(
         skip_deserializing,
@@ -330,7 +353,34 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
         params: Option<Value>,
         country: Option<&str>,
     ) -> Result<Value> {
-        let _operation = self.inventory.manual_command(device_id)?;
+        let _operation = self.inventory.manual_command(device_id, None)?;
+        self.send_command(device_id, method, params, country).await
+    }
+
+    /// UI commands must name the exact row that opened the draft.
+    pub async fn call_listed_device(
+        &self,
+        country: &str,
+        raw: &RawTarget,
+        method: &str,
+        params: Option<Value>,
+        current: impl FnOnce() -> bool,
+    ) -> Result<Value> {
+        let did = &raw.target.did;
+        let _operation = self.inventory.manual_command(did, Some((country, raw)))?;
+        if !current() {
+            anyhow::bail!("Device unavailable");
+        }
+        self.send_command(did, method, params, Some(country)).await
+    }
+
+    async fn send_command(
+        &self,
+        device_id: &str,
+        method: &str,
+        params: Option<Value>,
+        country: Option<&str>,
+    ) -> Result<Value> {
         let data = json!({ "method": method, "params": params });
         self.request(
             &format!("/home/rpc/{device_id}"),

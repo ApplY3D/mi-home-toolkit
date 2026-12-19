@@ -1,4 +1,4 @@
-import { computed, signal } from '@angular/core'
+import { computed, signal, type WritableSignal } from '@angular/core'
 import type {
   ActionRequest,
   ActionResult,
@@ -187,7 +187,6 @@ export class DeviceControls {
   rawBlocked = computed(
     () => this.lanOnly || this.working() || this.checkingLan() || this.pending()
   )
-  message = signal('')
   stale = signal(false)
   view = computed(() => {
     const read = this.readings()
@@ -294,6 +293,7 @@ export class DeviceControls {
     private queue: ReadQueue,
     readonly order: () => Layout | null,
     private manual: () => boolean,
+    readonly message: WritableSignal<string>,
     private current: () => boolean
   ) {}
 
@@ -309,7 +309,10 @@ export class DeviceControls {
 
   dispose() {
     clearTimeout(this.gathering)
+    this.giveUp(true)
     this.hidden()
+    this.retire()
+    this.lanStamp = undefined
   }
 
   private retire() {
@@ -332,14 +335,14 @@ export class DeviceControls {
     clearTimeout(this.limit)
   }
 
-  invalidate() {
+  invalidate(notice = '') {
     this.localVerified = false
     this.stop()
     this.stale.set(false)
     this.queue.forget(this.device.did)
     this.readings.set(undefined)
     this.lan.set(null)
-    this.message.set('')
+    this.message.set(notice)
     this.retire()
     this.lanStamp = undefined
   }
@@ -357,7 +360,8 @@ export class DeviceControls {
   revisionChanged(revision?: number) {
     if (this.revision === undefined || this.revision === revision || !this.current()) return
     this.revision = undefined
-    this.invalidate()
+    this.giveUp(true)
+    this.invalidate(this.message())
     this.reload()
   }
 
@@ -877,6 +881,18 @@ export class DeviceControls {
           this.unread = true
           return
         }
+        // A sibling may have renewed before the next render. Never let a
+        // late success or local fallback move a choice to the new client.
+        if (
+          !stamp.current() &&
+          (result?.kind === 'Unsent' ||
+            (result?.kind === 'Acknowledged' && result.check.kind !== 'Renewed'))
+        ) {
+          this.giveUp(true)
+          this.retire()
+          this.unread = true
+          return
+        }
         this.message.set('')
         // Returning to a stored mode depends on what this bulb reported.
         // A cloud reading cannot confirm which value is inactive.
@@ -975,16 +991,19 @@ export class DeviceControls {
         this.exclusive.set(true)
         this.changingLan.set(lan)
         this.message.set(label + ' · Sending…')
+        const stamp = new GrantStamp(this.mi)
         const result = await operation().catch((): WriteResult => ({ kind: 'Unknown' }))
         this.changingLan.set(false)
         this.exclusive.set(false)
         this.operating.set(false)
-        if (!this.current()) return
+        // The outcome belongs to this sign-in and device, even if the
+        // inventory changed during the request. Grants belong to this row.
         const text = writeMessage(result)
         this.message.set(text && label + ' · ' + text)
+        if (!this.current()) return
         // LAN consumes only its own grant and alone receives a rotated view on
         // the original deadline. Property grants stay valid beside it.
-        if (lan && result.kind === 'Acknowledged' && 'check' in result) {
+        if (lan && stamp.current() && result.kind === 'Acknowledged' && 'check' in result) {
           const { check } = result
           if (
             !result.pending &&

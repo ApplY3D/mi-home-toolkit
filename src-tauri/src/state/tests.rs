@@ -10,6 +10,56 @@ use std::{
 };
 use tokio::{sync::mpsc, task::JoinHandle, time::timeout};
 
+impl AppState<Mock> {
+    async fn get_devices(&self, id: u64) -> Result<Vec<Device>> {
+        Ok(self
+            .refresh_inventory(id, None)
+            .await?
+            .inventory
+            .unwrap()
+            .devices)
+    }
+
+    async fn get_device(&self, id: u64, did: &str) -> Result<Vec<Device>> {
+        let mut rows = self
+            .refresh_inventory(id, Some(did))
+            .await?
+            .inventory
+            .unwrap()
+            .devices;
+        rows.retain(|row| row.matches_id(did));
+        Ok(rows)
+    }
+
+    async fn current_raw(&self, id: u64) -> miio::RawTarget {
+        let reply = self.inventory_reply(id).await.unwrap();
+        raw_target(
+            &serde_json::to_value(&reply.inventory.unwrap().devices[0]).unwrap(),
+            reply.session.revision,
+        )
+    }
+}
+
+fn raw_target(row: &Value, revision: u64) -> miio::RawTarget {
+    serde_json::from_value(json!({
+        "target":{"did":row["did"],"model":row["model"],"specType":row["spec_type"]},
+        "rowRef":row["rowRef"],"revision":revision
+    }))
+    .unwrap()
+}
+
+impl TestApp {
+    async fn list_raw_target(&mut self, id: u64) -> miio::RawTarget {
+        let list = self.list(id);
+        self.respond(response(renewal::DEVICES)).await;
+        let rows = serde_json::to_value(bounded(list).await.unwrap().unwrap()).unwrap();
+        raw_target(
+            &rows[0],
+            self.state.session_info(id).await.unwrap().revision,
+        )
+    }
+}
+
 type Gate = (oneshot::Sender<()>, std::sync::mpsc::Receiver<()>);
 
 #[derive(Default)]
@@ -514,13 +564,14 @@ async fn concurrent_reads_and_late_responses_are_isolated_across_region_account_
         assert!(bounded(read).await.unwrap().unwrap().is_empty());
     }
 
+    let raw = app.list_raw_target(first.id).await;
     let read = app.list(first.id);
     let (_, pending) = app.next().await;
     let us = app.state.set_country(first.id, "us".into()).await.unwrap();
     assert!(pending.send(response(EMPTY)).is_ok());
     assert_eq!(bounded(read).await.unwrap().unwrap_err(), StaleSession);
     assert_eq!(
-        app.state.call_device(first.id, "1", "set", None).await,
+        app.state.call_device(first.id, &raw, "set", None).await,
         Err(StaleSession)
     );
 
@@ -551,17 +602,19 @@ async fn exact_expiry_survives_context_but_ordinary_failures_never_log_out_or_re
     for command in ["list", "get", "rpc", "wrapped"] {
         let mut app = TestApp::new().await;
         let id = app.authenticate(attempt(1)).await.id;
+        let raw = Arc::new(app.list_raw_target(id).await);
         assert_eq!(
-            app.state.call_device(id, "1", "set", Some("{")).await,
+            app.state.call_device(id, &raw, "set", Some("{")).await,
             Err(InvalidParams)
         );
         for expired in [false, true] {
+            let raw = raw.clone();
             let state = app.state.clone();
             let task = tokio::spawn(async move {
                 match command {
                     "list" => state.get_devices(id).await.map(drop),
                     "get" => state.get_device(id, "1").await.map(drop),
-                    "rpc" => state.call_device(id, "1", "set", None).await.map(drop),
+                    "rpc" => state.call_device(id, &raw, "set", None).await.map(drop),
                     _ => {
                         state
                             .request(
@@ -1106,7 +1159,8 @@ async fn expiry_of_a_remembered_rpc_disarms_startup_without_replaying_it() {
     let mut app = TestApp::new().await;
     let session = app.remember(1, 123456789).await;
     let state = app.state.clone();
-    let task = tokio::spawn(async move { state.call_device(session.id, "1", "set", None).await });
+    let raw = app.list_raw_target(session.id).await;
+    let task = tokio::spawn(async move { state.call_device(session.id, &raw, "set", None).await });
     app.respond(response(EXPIRED)).await;
     assert_eq!(task.await.unwrap(), Err(CommandError::SessionExpired));
     assert!(app.requests.try_recv().is_err());

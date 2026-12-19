@@ -25,7 +25,7 @@ import { type Layout, isGroup, shareKeys } from './device-view'
 import { Layouts, type Scope } from './layouts'
 import { PropertyControlComponent } from './property-control.component'
 import { ShortcutOrderComponent } from './shortcut-order.component'
-import { ReadQueue } from './read-queue'
+import { identity, ReadQueue } from './read-queue'
 
 @Component({
   selector: 'app-device',
@@ -66,7 +66,18 @@ export class DeviceComponent {
   manual = input(false)
   currentDevice = linkedSignal(() => this.device())
   refreshFailed = linkedSignal({ source: this.device, computation: () => false })
-  panel = linkedSignal({ source: this.currentDevice, computation: () => false })
+  // A renewed client can replace every row, even when the sign-in, region
+  // and device are unchanged. Only presentation survives that replacement.
+  private presentation = computed(() => {
+    const device = this.currentDevice()
+    const session = this.mi.auth.session()
+    return JSON.stringify([session?.id, session?.country, device?.uid, device && identity(device)])
+  })
+  private notice = computed(() => {
+    this.presentation()
+    return signal('')
+  })
+  panel = linkedSignal({ source: this.presentation, computation: () => false })
   details = signal(false)
   editing = signal(false)
   spinning = signal(false)
@@ -117,15 +128,18 @@ export class DeviceComponent {
     // Changing the allowed route replaces the card's state. Nothing queued,
     // granted or still running under the other choice can reach the new one.
     const route = this.mi.auth.lanOnly()
+    const notice = this.notice()
     return new DeviceControls(
       device,
       this.mi,
       this.queue,
       this.order,
       this.manual,
+      notice,
       () =>
         !this.destroy.destroyed &&
         this.currentDevice() === device &&
+        this.notice() === notice &&
         this.mi.auth.session()?.id === this.mi.sessionId &&
         this.mi.auth.lanOnly() === route
     )

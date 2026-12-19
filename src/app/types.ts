@@ -27,6 +27,7 @@ export type Device = {
   show_mode: number
   ssid: string
   token: string
+  rowRef?: string
   tokenRef?: string
   uid: number
 }

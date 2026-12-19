@@ -1,6 +1,7 @@
 import { computed, inject, Injectable, signal } from '@angular/core'
 import { Router } from '@angular/router'
 import { QueryClient } from '@tanstack/angular-query-experimental'
+import type { Device } from './types'
 import { Layouts } from './card/layouts'
 import { command, CommandError } from './command'
 import { platform } from './platform/platform'
@@ -133,10 +134,48 @@ export class AuthService {
     if (this.supportsSavedAccounts) this.layouts.keep(accounts.map((a) => a.profile))
   }
 
+  private inventory?: { revision: number; version: number }
+
+  // A late reply from a detached card can still update the list, but only
+  // within its original session and in the order the signed client accepted it.
+  publishInventory(
+    session: Session,
+    { version, devices }: { version: number; devices: Device[] },
+    single: boolean
+  ) {
+    const active = this.session()
+    if (!active || active.id !== session.id || active.revision > session.revision) return
+    const last = this.inventory
+    if (last && last.revision === session.revision && last.version >= version) return
+    this.inventory = { revision: session.revision, version }
+    const key = ['devices', session.id]
+    // A single-card refresh says nothing about the age of sibling rows.
+    // A renewal, even from a card, verifies the complete inventory.
+    const updatedAt =
+      single && session.revision === active.revision
+        ? (this.queries.getQueryState(key)?.dataUpdatedAt ?? 0)
+        : undefined
+    this.queries.setQueryData<Device[]>(
+      key,
+      (previous) => {
+        if (!previous) return devices
+        const rows = new Map(previous.map((device) => [device.did, device]))
+        return devices.map((device) => {
+          const row = rows.get(device.did)
+          return row?.rowRef && row.rowRef === device.rowRef && row.localControl === device.localControl
+            ? row
+            : device
+        })
+      },
+      { updatedAt }
+    )
+  }
+
   private replaceSession(session: Session | null, sameSignIn = false) {
     this.setupSession = undefined
     if (!sameSignIn) this.layouts.begin(session?.profile ?? null)
     this.session.set(session)
+    this.inventory = undefined
     this.queries.clear()
     if (session?.warning) {
       this.notice.set(saveWarning)
@@ -442,8 +481,7 @@ export class AuthService {
       current.revision <= active.revision
     )
       return
-    // A renewal keeps the account, region, and device cache. Only the protected
-    // record's key and storage warning can change.
+    // Account metadata can also advance during protected-key cleanup.
     this.session.set(current)
     if (current.warning) this.notice.set(saveWarning)
     if (active.account || current.account) await this.refreshAccounts()
