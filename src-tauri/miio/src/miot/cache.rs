@@ -84,6 +84,8 @@ type Attempt<T> = OnceCell<Result<(Arc<T>, bool), Unavailable>>;
 enum Retry {
     None,
     Verify,
+    Refresh,
+    // Failed validation remains binding even if a later retry hits an outage.
     Invalidate,
 }
 
@@ -152,8 +154,25 @@ impl<T> Entry<T> {
     pub fn ready_for(&self, read_only: bool) -> Option<Arc<T>> {
         let state = self.state.lock().unwrap();
         if state.flight.upgrade().is_some()
-            || state.retry == Retry::Invalidate
+            || state.retry >= Retry::Refresh
             || (state.retry == Retry::Verify && !read_only)
+        {
+            return None;
+        }
+        state.value.clone()
+    }
+}
+
+// A registry outage suspends cloud grants. It provides no new evidence
+// against an already verified LAN mapping. Never relax a spec check.
+#[cfg(not(target_arch = "wasm32"))]
+impl Entry<Record<super::Index>> {
+    pub fn local_registry(&self, fallback: bool) -> Option<Arc<Record<super::Index>>> {
+        let state = self.state.lock().unwrap();
+        if state.flight.upgrade().is_some()
+            || state.retry == Retry::Invalidate
+            || ((fallback || state.retry != Retry::None)
+                && !matches!(state.failure, Some(Failure::Outage)))
         {
             return None;
         }
@@ -163,7 +182,7 @@ impl<T> Entry<T> {
 
 impl<T> Entry<Record<T>> {
     pub fn invalidates(&self, error: Failure) -> bool {
-        self.state.lock().unwrap().on_failure(error) == Retry::Invalidate
+        self.state.lock().unwrap().on_failure(error) >= Retry::Refresh
     }
 
     // Share a single refresh, including failures. A cancelled initializer
@@ -178,7 +197,7 @@ impl<T> Entry<Record<T>> {
         let flight = {
             let mut state = self.state.lock().unwrap();
             let policy = match mode {
-                Lookup::Refresh => Retry::Invalidate,
+                Lookup::Refresh => Retry::Refresh,
                 Lookup::RetryControls | Lookup::RetryLocal => Retry::Verify,
                 _ => Retry::None,
             };

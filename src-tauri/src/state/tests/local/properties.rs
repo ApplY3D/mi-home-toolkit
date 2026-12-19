@@ -6,11 +6,21 @@ use miio::miot::Change;
 pub(super) const MODEL: &str = "example.fan.wifi";
 const URN: &str = "urn:miot-spec-v2:device:fan:0000A005:example-fan:1";
 
+const PEER: &str = "example.fan.peer";
+const PEER_URN: &str = "urn:miot-spec-v2:device:fan:0000A005:example-peer:1";
+
 pub(super) fn catalog(request: &HttpRequest) -> Value {
     if request.url.ends_with("/instances") {
-        return json!({"instances":[{"model":MODEL,"version":1,"type":URN}]});
+        return json!({"instances":[
+            {"model":MODEL,"version":1,"type":URN},
+            {"model":PEER,"version":1,"type":PEER_URN}
+        ]});
     }
     assert!(request.url.ends_with("/instance"));
+    if request.query.iter().any(|(_, value)| value == PEER_URN) {
+        return json!({"type":PEER_URN,"services":[{"iid":2,"type":"urn:miot-spec-v2:service:fan:00007808:example-peer:1",
+            "properties":[{"iid":1,"type":"urn:miot-spec-v2:property:on:00000006:example-peer:1","format":"bool","access":["read"]}]}]});
+    }
     json!({"type":URN,"services":[{"iid":7,"type":"urn:miot-spec-v2:service:fan:00007808:example-fan:1",
     "properties":[
         {"iid":4,"type":"urn:miot-spec-v2:property:on:00000006:example-fan:1",
@@ -278,4 +288,76 @@ async fn property_route_checks_the_full_did_before_asking_for_status() {
     assert_eq!(rig.home.connects(), 1);
     assert!(rig.home.bulb.lock().unwrap().calls.is_empty());
     assert_eq!(rig.cloud.lock().unwrap().calls, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn another_cards_catalog_outage_keeps_verified_lan_reads_and_preflight() {
+    for only in [false, true] {
+        for (model, manual) in [(PEER, true), (PEER, false), ("example.unlisted", false)] {
+            let rig = Rig::fan(only).await;
+            let id = rig.info.id;
+            let mut peer = device("100000002", model);
+            peer["spec_type"] = json!(PEER_URN);
+            peer["localip"] = json!("192.168.1.21");
+            rig.cloud.lock().unwrap().inventory.push(peer);
+            rig.list().await;
+            rig.script([
+                rows(1),
+                rows(1),
+                ack(0),
+                rows(2),
+                rows(2),
+                rows(2),
+                ack(0),
+                rows(3),
+            ]);
+            let before = rig.status().await;
+            assert_eq!(before["local"], "Active");
+            if manual {
+                assert!(rig
+                    .state
+                    .get_spec(id, model, Some(PEER_URN), false)
+                    .await
+                    .unwrap()
+                    .is_some());
+            }
+            rig.cloud.lock().unwrap().catalog_down = true;
+            if manual {
+                assert!(
+                    rig.state
+                        .get_spec(id, model, Some(PEER_URN), true)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .stale
+                );
+            } else {
+                let peer = ReadTarget {
+                    did: "100000002".into(),
+                    model: model.into(),
+                    spec_type: Some(PEER_URN.into()),
+                };
+                let report = rig.state.report(id, &peer, true).await.unwrap();
+                assert_ne!(serde_json::to_value(report).unwrap()["local"], "Active");
+            }
+            // The original ticket and a new one each require their own preflight.
+            assert_eq!(rig.speed(&before, 2).await["check"]["kind"], "Matched");
+            assert_eq!(rig.speed(&before, 2).await["kind"], "Stale");
+            let after = rig.status().await;
+            assert_eq!(after["local"], "Active");
+            assert_eq!(rig.speed(&after, 3).await["check"]["kind"], "Matched");
+            let cloud = rig.cloud.lock().unwrap();
+            assert_eq!(cloud.catalog_calls, if manual { 4 } else { 3 });
+            assert_eq!(cloud.calls, 0);
+            let bulb = rig.home.bulb.lock().unwrap();
+            assert_eq!(bulb.calls.len(), 8);
+            assert_eq!(
+                bulb.calls
+                    .iter()
+                    .filter(|(method, _)| method == "set_properties")
+                    .count(),
+                2
+            );
+        }
+    }
 }

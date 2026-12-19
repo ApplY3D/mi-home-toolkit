@@ -17,6 +17,8 @@ struct Cloud {
     props: Value,
     inventory: Vec<Value>,
     down: bool,
+    catalog_down: bool,
+    catalog_calls: usize,
     stall_setting: bool,
     lan: String,
     reads: usize,
@@ -58,6 +60,10 @@ impl Cloud {
             return None;
         }
         if request.url.contains("miot-spec.org") {
+            self.catalog_calls += 1;
+            if self.catalog_down {
+                return None;
+            }
             if self
                 .inventory
                 .first()
