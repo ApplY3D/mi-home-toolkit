@@ -148,9 +148,11 @@ struct Published {
 // manual refresh this still shares active requests and respects backoff.
 #[derive(Clone, Copy, PartialEq)]
 enum Lookup {
+    Prepare,
     Inspect,
     Controls,
     RetryControls,
+    RetryLocal,
     Refresh,
 }
 
@@ -304,10 +306,10 @@ impl<S: Store> Catalog<S> {
     pub async fn prepare(&self, transport: &impl HttpTransport) {
         self.initialize_index().await;
         let now = self.now();
-        let ready = self
+        let _ = self
             .index
             .get(
-                Lookup::Controls,
+                Lookup::Prepare,
                 || self.now(),
                 |record, retry| {
                     !retry && !record.retry && record.verified && record.fresh(now, INDEX_TTL)
@@ -315,11 +317,6 @@ impl<S: Store> Catalog<S> {
                 self.load_index(transport),
             )
             .await;
-        // Nobody asked for this check, so its failure must not delay the first
-        // real lookup.
-        if !matches!(ready, Ok((_, false))) {
-            self.index.allow_retry();
-        }
     }
 
     /// Bytes of downloaded catalog data in storage.
@@ -377,7 +374,7 @@ impl<S: Store> Catalog<S> {
         spec_type: Option<&str>,
         mode: Lookup,
     ) -> Result<Option<Selection>, Unavailable> {
-        let verify = mode == Lookup::Controls;
+        let verify = matches!(mode, Lookup::Controls | Lookup::RetryLocal);
         let hint = spec_type.filter(|s| !s.is_empty());
         if !valid_model(model) || hint.is_some_and(|s| device_urn(s).is_err()) {
             return Ok(None);
@@ -400,8 +397,8 @@ impl<S: Store> Catalog<S> {
                         return false;
                     }
                     matches!(record.data.resolve(model, hint), Ok(Some(_)))
-                        || record.fresh(now, HOUR)
-                        || !self.check_miss(now)
+                        || (mode != Lookup::RetryLocal
+                            && (record.fresh(now, HOUR) || !self.check_miss(now)))
                 },
                 self.load_index(transport),
             )

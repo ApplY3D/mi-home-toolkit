@@ -66,7 +66,9 @@ impl<T> Default for Entry<T> {
                 value: None,
                 retry: Retry::None,
                 pending: Retry::None,
+                prepare_only: false,
                 failed_at: None,
+                failure: None,
                 flight: Weak::new(),
             }),
         }
@@ -89,7 +91,9 @@ struct State<T> {
     value: Option<Arc<T>>,
     retry: Retry,
     pending: Retry,
-    failed_at: Option<(u64, Failure)>,
+    prepare_only: bool,
+    failed_at: Option<u64>,
+    failure: Option<Failure>,
     flight: Weak<Attempt<T>>,
 }
 
@@ -124,10 +128,7 @@ impl<T> Entry<T> {
         state.value = None;
         state.retry = Retry::None;
         state.failed_at = None;
-    }
-
-    pub fn allow_retry(&self) {
-        self.state.lock().unwrap().failed_at = None;
+        state.failure = None;
     }
 
     pub fn current(&self) -> Option<Arc<T>> {
@@ -141,11 +142,7 @@ impl<T> Entry<T> {
     // A malformed response or a permanent HTTP error is not evidence
     // of a temporary outage. Keep that distinction during backoff.
     pub fn failure(&self) -> Option<Failure> {
-        self.state
-            .lock()
-            .unwrap()
-            .failed_at
-            .map(|(_, reason)| reason)
+        self.state.lock().unwrap().failure
     }
 
     pub fn ready(&self) -> Option<Arc<T>> {
@@ -182,28 +179,33 @@ impl<T> Entry<Record<T>> {
             let mut state = self.state.lock().unwrap();
             let policy = match mode {
                 Lookup::Refresh => Retry::Invalidate,
-                Lookup::RetryControls => Retry::Verify,
+                Lookup::RetryControls | Lookup::RetryLocal => Retry::Verify,
                 _ => Retry::None,
             };
             let force = policy != Retry::None;
             let retry = state.retry != Retry::None;
             if let Some(active) = state.flight.upgrade() {
                 state.pending = state.pending.max(policy);
+                state.prepare_only &= mode == Lookup::Prepare;
                 active
             } else {
                 if let Some(value) = &state.value {
-                    if !force && reuse(value, retry) {
+                    // A LAN-only retry may just need to reconnect to the device.
+                    // Reuse a verified exact mapping, bypass backoff otherwise.
+                    if (!force || mode == Lookup::RetryLocal) && reuse(value, retry) {
                         return Ok((value.clone(), retry));
                     }
                 }
                 if !force
-                    && state.failed_at.is_some_and(|(at, _)| {
-                        now().checked_sub(at).is_some_and(|age| age < BACKOFF)
-                    })
+                    && (mode == Lookup::Prepare || !state.prepare_only)
+                    && state
+                        .failed_at
+                        .is_some_and(|at| now().checked_sub(at).is_some_and(|age| age < BACKOFF))
                 {
                     return state.value.clone().map(|v| (v, true)).ok_or(Unavailable);
                 }
                 state.pending = state.retry.max(policy);
+                state.prepare_only = mode == Lookup::Prepare;
                 let next = Arc::new(OnceCell::new());
                 state.flight = Arc::downgrade(&next);
                 next
@@ -214,10 +216,13 @@ impl<T> Entry<Record<T>> {
                 let result = load.await.map(Arc::new);
                 let mut state = self.state.lock().unwrap();
                 state.flight = Weak::new();
-                state.failed_at = match result {
+                state.failure = match result {
                     Err(Failure::Superseded) | Ok(_) => None,
-                    Err(reason) => Some((now(), reason)),
+                    Err(reason) => Some(reason),
                 };
+                // Preparation alone must not delay the first real lookup.
+                // Once a card joins, that lookup has already happened.
+                state.failed_at = state.failure.map(|_| now());
                 match result {
                     Ok(value) => {
                         state.retry = Retry::None;

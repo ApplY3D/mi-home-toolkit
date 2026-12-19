@@ -289,8 +289,9 @@ export class AuthService {
     }
     // QR preferences may change during scanning. Only the winning attempt
     // can hand setup to the next device list, never a restore or late approval.
+    const restored = this.restoring() !== null
     this.resetAttempt()
-    this.prepareCatalog()
+    if (!restored) this.prepareCatalog()
     await this.switchSession(session, setupLan?.())
     if (this.sequence === attempt.sequence && this.session()?.id === session.id)
       await this.router.navigateByUrl('/devices')

@@ -85,11 +85,58 @@ async fn preparing_shares_one_registry_check_with_the_first_controls() {
 }
 
 #[tokio::test]
+async fn a_card_joining_preparation_keeps_read_only_values_during_a_registry_outage() {
+    struct DelayedRegistry(ScriptedTransport);
+
+    impl crate::HttpTransport for DelayedRegistry {
+        type Jar = reqwest::cookie::Jar;
+
+        async fn execute(
+            &self,
+            request: crate::HttpRequest,
+        ) -> Result<crate::HttpResponse, TransportError> {
+            let result = self.0.execute(request).await;
+            // Let the card join the in-flight registry request.
+            tokio::task::yield_now().await;
+            result
+        }
+    }
+
+    let (store, mi, target) = restored_lamp().await;
+    let catalog = store.open(1);
+    let registry = DelayedRegistry(mi.transport.clone());
+    mi.transport.append_response(response(503, "unavailable"));
+    mi.transport.append_response(response(200, ON));
+    let ((), view) = tokio::join!(
+        biased;
+        catalog.prepare(&registry),
+        mi.read_properties(&catalog, "ru", &target, false, || true)
+    );
+    assert_read_only(view.unwrap());
+    // Once a card shares the failure, other cards respect the backoff.
+    // A late prepare must not clear it either.
+    for prepare in [false, true] {
+        let before = mi.transport.count();
+        if prepare {
+            catalog.prepare(&registry).await;
+        }
+        mi.transport.append_response(response(200, ON));
+        let next = mi
+            .read_properties(&catalog, "ru", &target, false, || true)
+            .await;
+        assert_read_only(next.unwrap());
+        assert_eq!(mi.transport.count(), before + 1);
+    }
+    mi.transport.finish();
+}
+
+#[tokio::test]
 async fn a_failed_preparation_does_not_hold_back_the_first_lookup() {
     for failure in [response(503, "unavailable"), response(200, "malformed")] {
         let transport =
             ScriptedTransport::new(vec![failure, response(200, INDEX), response(200, SPEC)]);
         let catalog = FakeStore::default().open(0);
+        catalog.prepare(&transport).await;
         catalog.prepare(&transport).await;
         assert_eq!(transport.count(), 1);
         assert!(catalog
@@ -1526,6 +1573,26 @@ async fn unrelated_registry_failure_leaves_a_sibling_spec_outage_read_only() {
 }
 
 #[tokio::test]
+async fn local_retry_bypasses_a_failed_check_but_reuses_a_verified_registry() {
+    let transport = ScriptedTransport::new(vec![
+        response(200, INDEX),
+        response(503, "unavailable"),
+        response(200, SPEC),
+    ]);
+    let catalog = FakeStore::default().open(0);
+    let target = crate::miot::ReadTarget {
+        did: "100000001".into(),
+        model: MODEL.into(),
+        spec_type: Some(URN.into()),
+    };
+    for retry in [false, false, true] {
+        let plan = catalog.local_plan(&transport, &target, retry, true).await;
+        assert_eq!(plan.is_some(), retry);
+    }
+    assert_eq!(transport.finish().len(), 3);
+}
+
+#[tokio::test]
 async fn local_light_batches_preserve_property_ids_and_expire_without_reloading() {
     use crate::miot::{local::Rows, Change, ReadTarget};
     let mut doc: Value = serde_json::from_str(SPEC).unwrap();
@@ -1547,6 +1614,12 @@ async fn local_light_batches_preserve_property_ids_and_expire_without_reloading(
         .local_plan(&transport, &target, false, false)
         .await
         .unwrap();
+    // Retrying a missing LAN peer must not invalidate another card's plan.
+    assert!(catalog
+        .local_plan(&transport, &target, true, true)
+        .await
+        .is_some());
+    assert!(plan.current(&catalog, &target));
     let batches = plan.batches(&target);
     assert_eq!(
         batches
