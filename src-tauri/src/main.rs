@@ -2,10 +2,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod accounts;
+mod instance;
 mod lan;
 mod state;
 
 use accounts::DesktopStore;
+use anyhow::Context;
 use miio::{accounts::Account, Answer, Device, QrProgress, ReqwestTransport};
 use serde_json::Value;
 use state::{AppState, AttemptId, CommandError, Prompt, Report, SessionInfo, Startup, Written};
@@ -265,8 +267,8 @@ fn set_lan_only(state: State<'_, AppState>, only: bool) -> bool {
     state.set_lan_only(only)
 }
 
-fn main() {
-    tauri::Builder::default()
+fn main() -> anyhow::Result<()> {
+    let app = tauri::Builder::default()
         .plugin(
             Builder::new()
                 .filter(|metadata| {
@@ -285,20 +287,6 @@ fn main() {
         )
         .plugin(tauri_plugin_http::init())
         .plugin(tauri_plugin_shell::init())
-        .setup(|app| {
-            let data = app.path().app_local_data_dir().ok();
-            app.manage(tauri::async_runtime::block_on(AppState::new(
-                ReqwestTransport::new()?,
-                Arc::new(DesktopStore(data.clone())),
-                app.path()
-                    .app_cache_dir()
-                    .ok()
-                    .map(|dir| dir.join("public-miot")),
-                Arc::new(lan::System),
-                data,
-            )));
-            Ok(())
-        })
         .invoke_handler(tauri::generate_handler![
             frontend_ready,
             saved_accounts,
@@ -326,6 +314,26 @@ fn main() {
             call_device,
             set_lan_only
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())?;
+
+    // Tauri creates windows before the setup hook. Claim the directory before
+    // opening a webview or consuming the one-shot automatic sign-in choice.
+    let data = app.path().app_local_data_dir()?;
+    let Some(_guard) = instance::acquire(&data).context("Cannot lock the app data directory")?
+    else {
+        eprintln!("Mi Home Toolkit is already running for this data directory.");
+        return Ok(());
+    };
+    app.manage(tauri::async_runtime::block_on(AppState::new(
+        ReqwestTransport::new()?,
+        Arc::new(DesktopStore(Some(data.clone()))),
+        app.path()
+            .app_cache_dir()
+            .ok()
+            .map(|dir| dir.join("public-miot")),
+        Arc::new(lan::System),
+        Some(data),
+    )));
+    app.run(|_, _| {});
+    Ok(())
 }
