@@ -111,9 +111,7 @@ import { PropertyControlComponent } from './property-control.component'
         <p role="alert">Couldn’t get device status.</p>
       }
     }
-    @if (!expanded() && card.local() === 'Active') {
-      <small class="secondary">Local · miIO</small>
-    } @else if (!expanded() && card.hasLan) {
+    @if (!expanded() && card.showLanOnCard) {
       <app-lan-control class="-mt-1 -mb-1.5" [controls]="card" />
     }
     @if (card.message()) {

@@ -70,7 +70,7 @@ export class ShortcutOrderComponent {
   // Freeze the preview and checklist together. A renewal cannot change a
   // drag target. Only layout keys and widths leave this component.
   view!: NonNullable<ReturnType<DeviceControls['view']>>
-  lan?: boolean
+  showLan = false
   draft = signal<Layout | null>(null)
   private loaded = signal<Layout | null>(null)
   private initial: string | null = null
@@ -116,8 +116,7 @@ export class ShortcutOrderComponent {
   ngOnInit() {
     const card = this.card()
     this.view = card.view()!
-    const lan = card.lan()
-    if (lan?.kind === 'Available') this.lan = lan.enabled
+    this.showLan = card.showLanOnCard
     this.rebase(card.order())
   }
 

@@ -50,7 +50,9 @@ export class HelpTipComponent {
   private pinned = false
 
   static dismissActive() {
-    HelpTipComponent.active?.dismiss()
+    if (!HelpTipComponent.active) return false
+    HelpTipComponent.active.dismiss()
+    return true
   }
 
   show() {

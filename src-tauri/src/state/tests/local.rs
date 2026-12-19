@@ -15,6 +15,7 @@ struct Cloud {
     props: Value,
     inventory: Vec<Value>,
     down: bool,
+    stall_setting: bool,
     lan: String,
     reads: usize,
     changes: Vec<String>,
@@ -165,6 +166,11 @@ impl Rig {
         let answers = cloud.clone();
         tokio::spawn(async move {
             while let Some((request, reply)) = requests.recv().await {
+                if answers.lock().unwrap().stall_setting
+                    && request.url.ends_with(&format!("/home/rpc/{DID}"))
+                {
+                    tokio::time::sleep(Duration::from_secs(20)).await;
+                }
                 if let Some(answer) = answers.lock().unwrap().answer(&request) {
                     let _ = reply.send(answer);
                 }
@@ -264,6 +270,25 @@ async fn an_owned_bulb_answers_and_changes_without_the_cloud() {
         ]
     );
     assert_eq!(rig.home.connects(), 5);
+    assert_eq!(rig.cloud.lock().unwrap().reads, reads);
+    assert!(rig.cloud_sent().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn rapid_changes_do_not_block_the_next_write_or_status_read() {
+    let rig = Rig::new(false).await;
+    assert!(rig.state.set_lan_only(true));
+    let reads = rig.cloud.lock().unwrap().reads;
+    let mut view = rig.local().await;
+    for level in 20..50 {
+        let changed = rig.write(&view, Brightness, json!(level)).await;
+        assert_eq!(changed["kind"], "Acknowledged", "brightness {level}");
+        view = changed["view"].clone();
+        assert_eq!(row(&view, Brightness)["state"]["value"], level);
+    }
+    let latest = rig.local().await;
+    assert_eq!(row(&latest, Brightness)["state"]["value"], 49);
+    assert_eq!(rig.sent().len(), 30);
     assert_eq!(rig.cloud.lock().unwrap().reads, reads);
     assert!(rig.cloud_sent().is_empty());
 }
@@ -857,4 +882,24 @@ async fn a_small_brightness_change_and_restore_each_need_a_fresh_grant() {
     assert_eq!(row(&rig.local().await, Brightness)["state"]["value"], 64);
     assert_eq!(rig.sent(), ["set_bright 66", "set_bright 64"]);
     assert_eq!(rig.calls(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stalled_optional_setting_releases_the_device_before_a_gesture_expires() {
+    let rig = Rig::new(false).await;
+    let view = rig.local().await;
+    rig.cloud.lock().unwrap().stall_setting = true;
+    let start = tokio::time::Instant::now();
+    let setting = rig
+        .state
+        .read_lan_control(rig.info.id, &target())
+        .await
+        .unwrap();
+    assert!(matches!(setting, miio::miot::LanControl::Unavailable));
+    assert!(start.elapsed() <= Duration::from_secs(3));
+    assert_eq!(
+        rig.write(&view, Brightness, json!(22)).await["check"]["kind"],
+        "Matched"
+    );
+    assert_eq!(rig.sent(), ["set_bright 22"]);
 }

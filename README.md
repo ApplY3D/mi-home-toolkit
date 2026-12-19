@@ -75,9 +75,11 @@ about every 30 seconds while visible. Changes from another app can take
 until the next refresh to appear because miIO does not provide the previous
 push notifications.
 
-**Set up LAN control** and the switch in **Device info** manage the separate
-Yeelight LAN setting through Xiaomi Cloud. Leave it off unless another app
-needs it. This toolkit's local miIO control works independently.
+In **Auto**, the app checks the separate Yeelight **LAN control** setting
+through Xiaomi Cloud, even when miIO controls the bulb locally. The card
+shows the switch only when the setting is off. Use **Device info** to turn
+it off again or **Set up LAN control** to enable it for several lights.
+Leave it off unless another app needs it. Local miIO works independently.
 
 Open **Readings & actions** to see supported lighting controls. Adjust a value
 and choose **Apply**. The toolkit sends one change and checks the reported

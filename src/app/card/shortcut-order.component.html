@@ -90,14 +90,10 @@
         </button>
       }
     </div>
-    @if (card().hasLan) {
+    @if (showLan) {
       <div class="lan-row -mt-1 -mb-1.5 border-t border-base-content/10" aria-hidden="true">
         <span class="grow">LAN control</span>
-        @if (lan !== undefined) {
-          <span class="device-switch" [class.enabled]="lan"></span>
-        } @else {
-          <small>Unavailable</small>
-        }
+        <span class="device-switch"></span>
       </div>
     }
   </div>

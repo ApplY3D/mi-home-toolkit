@@ -1464,7 +1464,11 @@ describe('desktop sign-in and devices', () => {
       expect(dialog()!.querySelector('details')!.open).toBe(false)
       dialog()!.querySelector('details')!.open = true
       button(dialog()!, 'Done').click()
-      await expect.poll(() => !!page.querySelector('article [role=switch]')).toBe(true)
+      await expect
+        .poll(() => ipc.mock.calls.filter(([cmd]) => cmd === 'read_lan_control').length)
+        .toBe(2)
+      await fixture.whenStable()
+      expect(page.querySelector('article app-lan-control')).toBeNull()
       expect(document.activeElement === gear(page)).toBe(true)
       ;(await openSettings(page, fixture)).click()
       await expect.poll(() => dialog()?.textContent).toContain('All set')
@@ -1631,6 +1635,25 @@ describe('desktop sign-in and devices', () => {
     expect(document.activeElement === gear(page)).toBe(true)
     ;(await openSettings(page, fixture)).click()
     await expect.poll(() => !!button(page, 'Turn on for 2 lights')).toBe(true)
+  })
+
+  it('keeps LAN-only cards usable after reconnect until an explicit inventory refresh', async () => {
+    const { page, fixture } = await renderLampList()
+    auth.lanOnly.set(true)
+    await fixture.whenStable()
+    const count = () => ipc.mock.calls.filter(([name]) => name === 'get_devices').length
+    expect(count()).toBe(1)
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 601_000)
+    try {
+      window.dispatchEvent(new Event('offline'))
+      window.dispatchEvent(new Event('online'))
+      await fixture.whenStable()
+      expect(count()).toBe(1)
+      page.querySelector<HTMLButtonElement>('[aria-label="Refresh devices"]')!.click()
+      await expect.poll(count).toBe(2)
+    } finally {
+      clock.mockRestore()
+    }
   })
 
   it('explains that setup needs Auto, and never opens a dropped request later', async () => {

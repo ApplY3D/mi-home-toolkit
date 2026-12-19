@@ -17,7 +17,7 @@ pub use net::{Network, System};
 use packet::{Codec, Reply};
 use serde_json::{json, Value};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::HashMap,
     net::Ipv4Addr,
     path::PathBuf,
     sync::{Arc, Mutex, MutexGuard},
@@ -134,30 +134,12 @@ struct Shared {
     modes: u64,
     views: HashMap<u32, View>,
     retry: HashMap<u32, Instant>,
-    sent: HashMap<u32, VecDeque<Instant>>,
 }
 impl Shared {
     fn retire(&mut self) {
         self.epoch += 1;
         self.views.clear();
         self.retry.clear();
-        self.sent.clear();
-    }
-    // Bound status traffic while keeping capacity for interactive changes.
-    fn spend(&mut self, did: u32, count: usize) -> bool {
-        let times = self.sent.entry(did).or_default();
-        while times
-            .front()
-            .is_some_and(|t| t.elapsed() >= Duration::from_secs(60))
-        {
-            times.pop_front();
-        }
-        let limit = if count == 1 { 24 } else { 54 };
-        if times.len() + count > limit {
-            return false;
-        }
-        times.extend(std::iter::repeat_n(Instant::now(), count));
-        true
     }
 }
 fn value(state: &State, field: LightField) -> Option<Value> {
@@ -284,9 +266,6 @@ impl Hub {
             {
                 return None;
             }
-            if !shared.spend(a.did, 1) {
-                return None;
-            }
         }
         let state = match Peer::open(self.network.as_ref(), a).await {
             Some(p) => p.read(current).await,
@@ -380,11 +359,7 @@ impl Hub {
             if shows(&view.state, field, wanted) {
                 return (Invalid, None);
             }
-            let view = shared.views.remove(&a.did).unwrap();
-            if !shared.spend(a.did, 3) {
-                return (Busy, None);
-            }
-            view
+            shared.views.remove(&a.did).unwrap()
         };
         let Some(peer) = Peer::open(self.network.as_ref(), a).await else {
             self.failed(a);

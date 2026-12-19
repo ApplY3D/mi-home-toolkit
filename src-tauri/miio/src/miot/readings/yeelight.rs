@@ -326,7 +326,16 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
             return Ok(Stale);
         };
         let mut snapshot = Snapshot::lan(now);
-        let reply = self.read_field(country, target, Lan).await;
+        // The optional cloud setting shares the card queue with local
+        // gestures. Bound only this read, never a mutation or its check.
+        let read = self.read_field(country, target, Lan);
+        #[cfg(not(target_arch = "wasm32"))]
+        let Ok(reply) = tokio::time::timeout(Duration::from_secs(2), read).await
+        else {
+            return Ok(Unavailable);
+        };
+        #[cfg(target_arch = "wasm32")]
+        let reply = read.await;
         if !current() || self.inventory.member(country, target) != Some((order, true)) {
             return Ok(Stale);
         }
