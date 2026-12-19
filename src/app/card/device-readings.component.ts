@@ -1,7 +1,7 @@
 import { Component, input } from '@angular/core'
 import type { DeviceControls } from './device-controls'
 import { DeviceActionsComponent } from './device-actions.component'
-import { fixedWidth, format, granted, shortcutLabel } from './device-view'
+import { fixedWidth, format, granted, rgbHex, shortcutLabel } from './device-view'
 import { LanControlComponent } from './lan-control.component'
 import { PropertyControlComponent } from './property-control.component'
 
@@ -30,7 +30,7 @@ import { PropertyControlComponent } from './property-control.component'
                     [section]="field === first ? section.name : ''"
                     [label]="shortcutLabel(field)"
                     [card]="card"
-                    (apply)="card.write(field.row, $event)"
+                    (apply)="card.write(field, $event)"
                   />
                 }
               }
@@ -52,7 +52,7 @@ import { PropertyControlComponent } from './property-control.component'
                 [wide]="!!item.full"
                 [label]="shortcutLabel(field) + ' · ' + card.device.name"
                 [card]="card"
-                (apply)="card.write(field.row, $event)"
+                (apply)="card.write(field, $event)"
               />
             }
           </div>
@@ -62,7 +62,16 @@ import { PropertyControlComponent } from './property-control.component'
             @for (fact of view.facts; track fact.key) {
               <div class="min-w-0">
                 <dt class="secondary">{{ shortcutLabel(fact) }}</dt>
-                <dd class="text-xl font-semibold tabular-nums">{{ format(fact.row) }}</dd>
+                @let hex = fact.row.state.kind === 'Value' ? rgbHex(fact.row.state.value) : '';
+                @if (fact.hint === 'Rgb' && hex) {
+                  <dd class="swatch cursor-auto" role="img" [attr.aria-label]="hex">
+                    <i [style.background-color]="hex"></i>
+                  </dd>
+                } @else {
+                  <dd class="text-xl font-semibold tabular-nums">
+                    {{ fact.text ?? format(fact.row) }}
+                  </dd>
+                }
               </div>
             }
           </dl>
@@ -119,6 +128,7 @@ export class DeviceReadingsComponent {
   controls = input.required<DeviceControls>()
   expanded = input(false)
   format = format
+  rgbHex = rgbHex
   granted = granted
   fixedWidth = fixedWidth
   shortcutLabel = shortcutLabel

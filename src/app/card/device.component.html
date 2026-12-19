@@ -14,7 +14,7 @@
       <h2 class="min-w-0 grow">
         <button #opener type="button" class="device-opener" aria-haspopup="dialog" (click)="open()">
           <span class="sr-only">Details for </span>
-          <app-device-thumbnail [powered]="view?.lit" [device]="device" />
+          <app-device-thumbnail [powered]="view?.lit" [offline]="offline" [device]="device" />
           <span class="min-w-0">
             <span class="device-name">
               {{ device.name }} <app-chevron class="shrink-0 -rotate-90" />
@@ -52,7 +52,7 @@
           "
           [powerStyle]="true"
           [card]="card"
-          (apply)="card.write(power.row, $event)"
+          (apply)="card.write(power, $event)"
         />
       }
     </div>
@@ -77,8 +77,10 @@
           <app-shortcut-order
             [card]="card"
             [lifetime]="lifetime()"
+            [savable]="savable()"
             (cancelled)="back()"
             (saved)="save($event)"
+            (closed)="close()"
           />
         } @else {
           @if (details()) {
@@ -95,7 +97,7 @@
             </div>
           } @else {
             <div class="sheet-head">
-              <app-device-thumbnail [device]="device" [powered]="view?.lit" />
+              <app-device-thumbnail [device]="device" [powered]="view?.lit" [offline]="offline" />
               <h2 #title tabindex="-1">
                 {{ device.name }}<small>{{ summary }}</small>
               </h2>
@@ -123,7 +125,7 @@
                   [label]="'Power · ' + device.name"
                   [powerStyle]="true"
                   [card]="card"
-                  (apply)="card.write(power.row, $event)"
+                  (apply)="card.write(power, $event)"
                 />
               }
               <button type="button" class="icon-button" aria-label="Close" (click)="close()">
@@ -137,7 +139,12 @@
             <app-device-readings [controls]="card" [expanded]="true" />
             <nav class="device-links" aria-label="More">
               @if (view?.shortcuts?.length) {
-                <button #editLink type="button" (click)="card.cancelEdit(); editing.set(true)">
+                <button
+                  #editLink
+                  type="button"
+                  [attr.aria-disabled]="!card.reported()"
+                  (click)="edit(card)"
+                >
                   <svg
                     aria-hidden="true"
                     width="20"

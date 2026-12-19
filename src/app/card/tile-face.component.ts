@@ -1,9 +1,9 @@
 import { Component, computed, input } from '@angular/core'
-import { type Field, format, rgbHex, shortcutLabel } from './device-view'
+import { type Field, format, rgbHex, shortcutLabel, sleeping } from './device-view'
 
 export const colors = [
   { name: 'Amber', rgb: 0xffac44 },
-  { name: 'Warm white', rgb: 0xffebce },
+  { name: 'Cream', rgb: 0xffebce },
   { name: 'Sky blue', rgb: 0x70caff },
   { name: 'Rose', rgb: 0xff719d },
 ]
@@ -41,8 +41,8 @@ export function choiceButtons(field: Field, shortcut: boolean) {
     @let item = field();
     @let domain = item.row.control?.domain;
     @let state = item.row.state;
-    @if (state.kind === 'Value' && domain) {
-      @switch (domain.kind) {
+    @if (state.kind === 'Value' && (domain || sleeping(item))) {
+      @switch (domain?.kind ?? (item.hint === 'Rgb' ? 'Rgb' : 'Range')) {
         @case ('Toggle') {
           <span class="device-tile" [class.power-on]="state.value" [class.power-disc]="disc()">
             <svg
@@ -69,7 +69,7 @@ export function choiceButtons(field: Field, shortcut: boolean) {
             class="device-tile level-track"
             [class.channel-off]="item.off"
             [class.warm-track]="warm"
-            [style.--level]="(number(value) - domain.min) / (domain.max - domain.min)"
+            [style.--level]="level(item, value)"
           >
             @if (warm) {
               <svg
@@ -114,12 +114,11 @@ export function choiceButtons(field: Field, shortcut: boolean) {
             @if (item.channel) {
               <span>{{ item.channel }}</span>
             }
-            @if (item.off) {
-              <span>Off</span>
-            }
-            <span class="swatch wheel"><i [style.background-color]="rgbHex(state.value)"></i></span>
+            <span class="swatch wheel"
+              ><i [style.background-color]="item.idle ? null : rgbHex(state.value)"></i
+            ></span>
             @for (color of colors; track color.rgb) {
-              <span class="swatch" [class.chosen]="color.rgb === state.value">
+              <span class="swatch" [class.chosen]="!item.idle && color.rgb === state.value">
                 <i [style.background-color]="rgbHex(color.rgb)"></i>
               </span>
             }
@@ -154,8 +153,15 @@ export class TileFaceComponent {
   disc = input(false)
   buttons = computed(() => choiceButtons(this.field(), true))
   colors = colors
-  number = Number
   label = shortcutLabel
   rgbHex = rgbHex
   format = format
+  sleeping = sleeping
+
+  level(field: Field, value: number | string | boolean) {
+    if (field.off) return 0
+    const domain = field.row.control?.domain
+    const range = domain?.kind === 'Range' ? domain : field.sleepRange
+    return range ? (Number(value) - range.min) / (range.max - range.min) : 0
+  }
 }

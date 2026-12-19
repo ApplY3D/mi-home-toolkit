@@ -1,6 +1,7 @@
 import type { MiService } from '../mi.service'
 
 export const renewBefore = 30_000
+const lifetime = 5 * 60_000
 
 // Stamp before dispatch. Sleep, clock rollback and session renewal must never
 // extend a grant's five-minute lifetime. A rotated ticket keeps the same age.
@@ -16,10 +17,14 @@ export class GrantStamp {
     return session?.id === this.mi.sessionId && session?.revision === this.revision
   }
 
-  remaining() {
-    if (!this.current()) return 0
+  // Infinite after a session change or a clock rollback.
+  age() {
     const wall = Date.now() - this.wall
     const elapsed = performance.now() - this.monotonic
-    return wall < 0 || elapsed < 0 ? 0 : 5 * 60_000 - Math.max(wall, elapsed)
+    return !this.current() || wall < 0 || elapsed < 0 ? Infinity : Math.max(wall, elapsed)
+  }
+
+  remaining() {
+    return Math.max(0, lifetime - this.age())
   }
 }

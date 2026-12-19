@@ -7,8 +7,8 @@ import { direct, image, inventory, key, lamp, response, sign, sts, token } from 
 
 const build = new URL('../../dist/mi-home-toolkit-web/browser/', import.meta.url)
 
-async function waitFor(condition) {
-  for (let i = 0; i < 100; i++) {
+async function waitFor(condition, ms = 2000) {
+  for (let i = 0; i < ms / 20; i++) {
     if (condition()) return
     await delay(20)
   }
@@ -192,9 +192,28 @@ test('the production browser bundle starts, signs in and signs out without persi
   )
   power().click()
   power().click()
-  await waitFor(() => power()?.getAttribute('aria-checked') === 'true')
-  assert.match(document.body.textContent, /Reported value matches/)
+  await waitFor(() =>
+    requests.length === 20 && power()?.getAttribute('aria-disabled') === 'false')
+  assert.equal(power().getAttribute('aria-checked'), 'true')
+  assert.doesNotMatch(document.body.textContent, /Reported value|matches|differs/)
   assert.deepEqual(requests.slice(17), [
+    '/app/miotspec/prop/set', '/app/miotspec/prop/get', '/app/miotspec/prop/get',
+  ])
+  // A lagging check keeps the choice, and the control ready for another one,
+  // until a later read confirms it.
+  replies.push(
+    response({ code: 0, result: [item] }),
+    response({ code: 0, result: [{ ...item, value: true }] }),
+    response({ code: 0, result: [{ ...item, value: false }] })
+  )
+  power().click()
+  await waitFor(() => requests.length === 22)
+  assert.equal(power().getAttribute('aria-checked'), 'false')
+  assert.equal(power().getAttribute('aria-disabled'), 'false')
+  await waitFor(() => requests.length === 23, 5000)
+  assert.equal(power().getAttribute('aria-checked'), 'false')
+  assert.doesNotMatch(document.body.textContent, /Reported value|reports|differs/)
+  assert.deepEqual(requests.slice(20), [
     '/app/miotspec/prop/set', '/app/miotspec/prop/get', '/app/miotspec/prop/get',
   ])
 
@@ -206,7 +225,7 @@ test('the production browser bundle starts, signs in and signs out without persi
   amount.value = '15'
   amount.dispatchEvent(new window.Event('input'))
   await waitFor(() => button('Confirm Brightness Up')?.disabled === false)
-  assert.equal(requests.length, 20)
+  assert.equal(requests.length, 23)
   replies.push(
     response({ code: 0, result: { did: lamp.did, miid: 0, siid: 2, aiid: 2, code: 0, out: [], exe_time: 24 } }),
     response({ code: 0, result: [{ ...item, value: true }] })
@@ -216,9 +235,9 @@ test('the production browser bundle starts, signs in and signs out without persi
   confirm.click()
   confirm.click()
   await waitFor(() => document.body.textContent.includes('Completion unconfirmed') &&
-    requests.length === 22 && power()?.getAttribute('aria-disabled') === 'false')
+    requests.length === 25 && power()?.getAttribute('aria-disabled') === 'false')
   assert.ok(document.activeElement === button('Brightness Up'))
-  assert.deepEqual(requests.slice(20), ['/app/miotspec/action', '/app/miotspec/prop/get'])
+  assert.deepEqual(requests.slice(23), ['/app/miotspec/action', '/app/miotspec/prop/get'])
   assert.doesNotMatch(document.body.textContent, /dummy-token|dummy.light.demo/)
   document.querySelector('dialog[open] [aria-label="Close"]').click()
   button('Sign out').click()

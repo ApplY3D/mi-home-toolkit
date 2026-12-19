@@ -15,8 +15,8 @@ export function writeMessage(result: WriteResult | ActionResult) {
   if (!('check' in result)) return 'Sent. Completion unconfirmed.'
   if (result.pending) return 'Pending. Check the device for completion.'
   return {
-    Matched: 'Reported value matches.',
-    Different: 'Reported value differs.',
+    Matched: '',
+    Different: 'Device reports a different value.',
     Renewed: 'Session renewed. Change unconfirmed.',
     Unavailable: 'Change unconfirmed. Check the device.',
   }[result.check.kind]

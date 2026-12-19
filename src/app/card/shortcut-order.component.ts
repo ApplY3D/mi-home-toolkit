@@ -50,7 +50,11 @@ type Drag = {
 export class ShortcutOrderComponent {
   card = input.required<DeviceControls>()
   lifetime = input<Lifetime>('session')
+  savable = input(false)
   saved = output<Layout | null>()
+  // Done without a change. Nothing is written, even if a stored choice
+  // arrived while the editor was open.
+  closed = output()
   cancelled = output()
   label = shortcutLabel
   fixed = fixedWidth
@@ -68,17 +72,27 @@ export class ShortcutOrderComponent {
   view!: NonNullable<ReturnType<DeviceControls['view']>>
   lan?: boolean
   draft = signal<Layout | null>(null)
-  private loaded: Layout | null = null
+  private loaded = signal<Layout | null>(null)
   private initial: string | null = null
   // What Done keeps. An unedited layout stays saved, even while missing grants
   // make it match the defaults. An edit back to the defaults follows them.
   choice = computed(() => {
     const draft = this.draft()
-    if (draft === null || arrangement(draft) === this.initial) return draft && this.loaded
+    if (draft === null || arrangement(draft) === this.initial) return draft && this.loaded()
     return arrangement(draft) === arrangement(this.view.defaults) ? null : draft
   })
   // Cancel replaces Back once Done would change the saved choice.
-  changed = computed(() => arrangement(this.choice()) !== arrangement(this.loaded))
+  changed = computed(() => arrangement(this.choice()) !== arrangement(this.loaded()))
+  // This choice, or a reset, could be saved but is not.
+  unsaved = computed(() => this.savable() && !this.changed() && this.lifetime() !== 'saved')
+  status = computed(() => {
+    if (this.unsaved() && this.lifetime() === 'failed')
+      return 'Could not save on this computer. Kept until you sign out'
+    if (!this.savable() || this.unsaved()) return 'Kept until you sign out'
+    return this.changed() || !this.loaded()
+      ? 'Changes are saved for this account on this computer'
+      : 'Saved for this account on this computer'
+  })
   tiles = computed(() => resolveLayout(this.layout, this.view.shortcuts))
   checklist = computed(() =>
     this.view.sections
@@ -104,9 +118,25 @@ export class ShortcutOrderComponent {
     this.view = card.view()!
     const lan = card.lan()
     if (lan?.kind === 'Available') this.lan = lan.enabled
-    this.loaded = card.order()
-    this.draft.set(this.loaded)
+    this.rebase(card.order())
+  }
+
+  private rebase(choice: Layout | null) {
+    this.loaded.set(choice)
+    this.draft.set(choice)
     this.initial = arrangement(this.layout)
+  }
+
+  done() {
+    if (this.changed()) this.save()
+    else this.closed.emit()
+  }
+
+  // The editor stays open only if saving failed.
+  save() {
+    const choice = this.choice()
+    this.saved.emit(choice)
+    this.rebase(choice)
   }
 
   get layout() {

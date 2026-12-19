@@ -579,6 +579,37 @@ describe('desktop sign-in and devices', () => {
     expect(ipc.mock.calls.map(([cmd]) => cmd)).toEqual(['login', 'get_devices'])
   })
 
+  it('never replaces a card with another, missing or ambiguous device', async () => {
+    auth.session.set({ ...first, account: null, warning: false })
+    const mi = TestBed.inject(MiService)
+    for (const [reply, expected] of [
+      [[lamp], lamp],
+      [[{ ...lamp, did: 'other' }], null],
+      [[lamp, { ...lamp, name: 'Copy' }], null],
+      [[{ ...lamp, did: 'other' }, lamp], lamp],
+      [[], null],
+    ]) {
+      ipc.mockReturnValueOnce(reply)
+      expect(await mi.getDevice(lamp.did)).toEqual(expected)
+    }
+  })
+
+  it('shows one unavailable card for a repeated identity and counts only known online devices', async () => {
+    const other = { ...lamp, did: '2', name: 'Hall lamp' }
+    ipc
+      .mockReturnValueOnce(first)
+      .mockReturnValueOnce([lamp, other, { ...lamp, name: 'Copy' }, { ...lamp, did: '3', isOnline: false }])
+    await auth.login(credentials)
+    const fixture = TestBed.createComponent(DevicesPageComponent)
+    const page: HTMLElement = fixture.nativeElement
+    await expect.poll(() => page.textContent).toContain('1 of 3 online')
+    const cards = page.querySelectorAll('app-device')
+    expect(cards).toHaveLength(3)
+    expect(cards[0].textContent).toContain('Device unavailable')
+    expect(cards[0].querySelector('button')).toBeNull()
+    expect(page.textContent).not.toContain('Copy')
+  })
+
   it('keeps the online count and commands in sync with the displayed cards', async () => {
     const other = { ...lamp, did: '2', name: 'Hall lamp', isOnline: false }
     ipc.mockReturnValueOnce(first).mockReturnValueOnce([lamp, other])

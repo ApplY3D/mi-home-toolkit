@@ -20,7 +20,7 @@ import { DeviceControls } from './device-controls'
 import { DeviceDetailsComponent } from './device-details.component'
 import { DeviceReadingsComponent } from './device-readings.component'
 import { DeviceThumbnailComponent } from './device-thumbnail.component'
-import { arrangement, type Layout, isGroup } from './device-view'
+import { type Layout, isGroup } from './device-view'
 import { Layouts, type Scope } from './layouts'
 import { PropertyControlComponent } from './property-control.component'
 import { ShortcutOrderComponent } from './shortcut-order.component'
@@ -105,6 +105,10 @@ export class DeviceComponent {
     const scope = this.scope()
     return scope ? this.layouts.lifetime(scope) : 'session'
   })
+  savable = computed(() => {
+    const scope = this.scope()
+    return !!scope && this.layouts.savable(scope)
+  })
   controls = computed(() => {
     const device = this.currentDevice()
     if (!device) return null
@@ -159,7 +163,8 @@ export class DeviceComponent {
     // detach the draft, so resume the original card when the DID is free
     // even if there is no longer a dialog to receive a result.
     afterRenderEffect(() => {
-      if (this.manual()) this.controls()?.hidden()
+      const card = this.controls()
+      if (this.manual()) untracked(() => card?.hidden())
       else queueMicrotask(() => this.resume())
     })
     afterRenderEffect((cleanup) => {
@@ -204,6 +209,13 @@ export class DeviceComponent {
     this.resume()
   }
 
+  // A placeholder from an earlier read is not a basis for a saved layout.
+  edit(card: DeviceControls) {
+    if (!card.reported()) return
+    card.cancelEdit()
+    this.editing.set(true)
+  }
+
   // A repeated native dialog cancellation may be noncancelable. Handle
   // navigation before the browser starts closing the enclosing dialog.
   escapeSubview(event: KeyboardEvent) {
@@ -220,12 +232,14 @@ export class DeviceComponent {
   }
 
   // A device change closes the editor. If a renewal could not keep the account
-  // saved, the choice applies to this session only. An unchanged Done writes nothing.
+  // saved, the choice applies to this session only. If saving fails, the editor
+  // stays open to say so and offers another try.
   save(layout: Layout | null) {
     const scope = this.scope()
-    if (scope && arrangement(layout) !== arrangement(this.order())) {
+    if (scope && this.mi.auth.session()?.id === this.mi.sessionId) {
       this.layouts.set(scope, layout)
       this.order.set(layout)
+      if (this.lifetime() === 'failed') return
     }
     this.close()
   }
@@ -251,7 +265,7 @@ export class DeviceComponent {
       this.controls() !== card ||
       card.group ||
       !card.device.isOnline ||
-      card.working() ||
+      card.rawBlocked() ||
       !this.panel() ||
       !this.details()
     )
@@ -262,13 +276,14 @@ export class DeviceComponent {
 
   async refreshDevice(afterCommand = false) {
     const card = this.controls()
-    if (!card || card.working() || (this.manual() && !afterCommand)) return
+    if (!card || card.working() || card.pending() || (this.manual() && !afterCommand)) return
     card.cancelEdit()
     card.refreshingDevice.set(true)
     try {
       const updated = await this.mi.getDevice(card.device.did)
       if (this.destroy.destroyed || this.controls() !== card) return
       this.refreshFailed.set(false)
+      this.queue.replace(card.device.did, updated)
       this.currentDevice.set(updated)
     } catch {
       if (!this.destroy.destroyed && this.controls() === card) this.refreshFailed.set(true)

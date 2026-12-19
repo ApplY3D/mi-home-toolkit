@@ -20,7 +20,7 @@ import type { DeviceControls } from './device-controls'
         [attr.aria-label]="'LAN control · ' + card.device.name"
         aria-description="Allows control by apps on the same local network."
         [attr.aria-checked]="lan.enabled"
-        [attr.aria-disabled]="card.busy()"
+        [attr.aria-disabled]="card.busy() || card.checkingLan()"
         [attr.aria-busy]="card.changingLan()"
         (click)="card.setLan(lan)"
       >
@@ -39,12 +39,12 @@ import type { DeviceControls } from './device-controls'
         <small role="status">
           @if (!card.device.isOnline || card.readings()?.kind === 'Offline') {
             Offline
-          } @else if (card.busy() || card.readings() === undefined) {
-            Checking…
-          } @else if (lan?.kind === 'Busy') {
-            Busy
-          } @else if (lan?.kind === 'Renewed' || lan?.kind === 'Stale') {
+          } @else if (card.readings()?.kind === 'Renewed' || lan?.kind === 'Stale') {
             Refresh needed
+          } @else if (!lan || card.checkingLan()) {
+            Checking…
+          } @else if (lan.kind === 'Busy') {
+            Busy
           } @else {
             Unavailable
           }

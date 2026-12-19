@@ -255,7 +255,9 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
     }
 
     pub async fn get_device(&self, device_id: &str, country: Option<&str>) -> Result<Vec<Device>> {
-        self.get_devices(Some(&[device_id]), country).await
+        let mut devices = self.get_devices(Some(&[device_id]), country).await?;
+        devices.retain(|d| d.matches_id(device_id));
+        Ok(devices)
     }
 
     /// Send one signed command. The caller decides how to handle a failure,

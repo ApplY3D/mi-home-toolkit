@@ -88,7 +88,9 @@ export class MiService {
 
   async getDevice(did: string) {
     const devices = await this.request<GetDevicesResponse>('get_device', { did })
-    return devices.at(0) ?? null
+    // An absent or repeated identity must never replace a card with another device.
+    const matches = devices.filter((device) => device.did === did)
+    return matches.length === 1 ? matches[0] : null
   }
 
   callDevice(data: { did: string; method: string; params?: string | null }) {
