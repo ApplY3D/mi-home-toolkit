@@ -464,7 +464,7 @@ test('a failed switch keeps the active account and sign-out cancels a pending sw
     })
   )
   const { id: sessionId } = await login().result
-  await rejects(login(2).result, 'LoginFailed')
+  await rejects(login(2).result, 'InvalidCredentials')
   await rejects(invoke('set_country', { sessionId, country: 'invalid' }), 'InvalidCountry')
   assert.deepEqual(await invoke('get_devices', { sessionId }), [])
   const pending = login(3)
@@ -724,7 +724,7 @@ test('a delayed 502 after a failed account switch is still a request failure', a
   )
   const { id: sessionId } = await login().result
   const read = invoke('get_devices', { sessionId })
-  await rejects(login(2).result, 'LoginFailed')
+  await rejects(login(2).result, 'InvalidCredentials')
   blocked.resolve(new Response('unavailable', { status: 502 }))
   await rejects(read, 'RequestFailed')
   assert.deepEqual(await invoke('get_devices', { sessionId }), [])

@@ -1,13 +1,20 @@
 import {
+  afterNextRender,
   ChangeDetectionStrategy,
   Component,
   computed,
+  effect,
+  ElementRef,
   inject,
+  Injector,
   OnDestroy,
   linkedSignal,
+  viewChild,
 } from '@angular/core'
+import { takeUntilDestroyed } from '@angular/core/rxjs-interop'
 import { FormBuilder, ReactiveFormsModule, Validators } from '@angular/forms'
 import { RouterLink } from '@angular/router'
+import { merge } from 'rxjs'
 import { AuthService } from '../auth.service'
 import { DialogDirective } from '../dialogs/dialog.directive'
 import { HelpTipComponent } from '../dialogs/help-tip.component'
@@ -44,7 +51,7 @@ import { IconComponent } from '../icon/icon.component'
                 (click)="auth.restore(account.id)"
               >
                 <span>
-                  ••••{{ account.suffix }} · {{ auth.countryName(account.country) }}
+                  {{ account.mask }} · {{ auth.countryName(account.country) }}
                 </span>
                 @if (auth.restoring() === account.id) {
                   <span class="loading loading-spinner loading-xs"></span>
@@ -125,6 +132,7 @@ import { IconComponent } from '../icon/icon.component'
           <label class="input">
             <app-icon class="secondary size-4 shrink-0" icon="password" />
             <input
+              #password
               formControlName="password"
               type="password"
               placeholder="Password"
@@ -223,7 +231,7 @@ import { IconComponent } from '../icon/icon.component'
         } @else if (auth.session() && !auth.loading()) {
           <div class="flex flex-wrap gap-2">
             <a routerLink="/devices" class="btn btn-link grow">Return to devices</a>
-            <button type="button" class="btn grow" (click)="auth.logout()">
+            <button type="button" class="btn grow" (click)="signOut()">
               Sign out
             </button>
           </div>
@@ -378,6 +386,49 @@ export class LoginPageComponent implements OnDestroy {
     remember: false,
   })
 
+  private injector = inject(Injector)
+  private password = viewChild<ElementRef<HTMLInputElement>>('password')
+  // What was typed for the current attempt, in memory only. A definite
+  // rejection puts it back in the field. Anything else drops it.
+  private typed = ''
+  private returned = false
+
+  constructor() {
+    const { email, country, password } = this.form.controls
+    effect(() => {
+      if (this.auth.loading()) password.reset()
+      else this.typed = ''
+    })
+    // Never carry a returned password over to another account or server.
+    merge(email.valueChanges, country.valueChanges)
+      .pipe(takeUntilDestroyed())
+      .subscribe(() => {
+        this.typed = ''
+        if (this.returned && password.pristine) password.reset()
+        this.returned = false
+      })
+  }
+
+  private rejected() {
+    const typed = this.typed
+    this.typed = ''
+    if (!typed) return
+    this.returned = true
+    this.form.controls.password.setValue(typed)
+    afterNextRender(
+      () => {
+        this.password()?.nativeElement.focus()
+        this.password()?.nativeElement.select()
+      },
+      { injector: this.injector }
+    )
+  }
+
+  signOut() {
+    this.form.controls.password.reset()
+    return this.auth.logout()
+  }
+
   // Match tab order to the action row, keeping the suggested channel last.
   deliveryOptions = computed(() => {
     const prompt = this.auth.prompt()?.challenge
@@ -428,10 +479,12 @@ export class LoginPageComponent implements OnDestroy {
       return
     const credentials = this.form.getRawValue()
     this.form.controls.password.reset()
-    return this.auth.login(credentials, this.setupLan)
+    this.typed = credentials.password
+    return this.auth.login(credentials, this.setupLan, () => this.rejected())
   }
 
   ngOnDestroy() {
+    this.typed = ''
     this.form.controls.password.reset()
     void this.auth.cancel()
   }

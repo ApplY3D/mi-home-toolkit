@@ -21,7 +21,8 @@ export type Session = {
 }
 type Account = {
   id: string
-  suffix: string
+  // For display only. Use the ID to tell accounts apart.
+  mask: string
   country: string
   status: 'Ready' | 'Expired' | 'Removing'
   profile: string
@@ -178,7 +179,8 @@ export class AuthService {
       country: string
       remember: boolean
     },
-    setupLan?: () => boolean
+    setupLan?: () => boolean,
+    rejected?: () => void
   ) {
     const attempt = this.begin()
     // Keep credentials out of the mutation cache and scope prompts to this login.
@@ -196,7 +198,8 @@ export class AuthService {
     return this.signIn(
       attempt,
       command<Session>('login', { ...credentials, attempt }, prompts),
-      setupLan
+      setupLan,
+      rejected
     )
   }
 
@@ -231,7 +234,8 @@ export class AuthService {
   private async signIn(
     attempt: Attempt,
     result: Promise<Session>,
-    setupLan?: () => boolean
+    setupLan?: () => boolean,
+    rejected?: () => void
   ) {
     let session: Session
     try {
@@ -248,6 +252,7 @@ export class AuthService {
           ? 'Could not verify QR sign-in. Check your connection or use your password.'
           : error.message
       )
+      if (error.kind === 'InvalidCredentials') rejected?.()
       if (accountId && error.kind === 'SessionExpired') {
         this.markExpired(accountId)
       } else if (accountId) {

@@ -16,7 +16,7 @@
         <small>
           {{ country() }} server ·
           @if (auth.currentAccount(); as account) {
-            ••••{{ account.suffix }}
+            {{ account.mask }}
           } @else {
             Current account
           }

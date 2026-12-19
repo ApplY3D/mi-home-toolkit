@@ -27,6 +27,7 @@ pub enum Failure {
     InvalidCountry,
     InvalidParams,
     LoginFailed,
+    InvalidCredentials,
     QrExpired,
     QrRejected,
     VerificationRequired,
@@ -571,6 +572,7 @@ impl Browser {
         state.attempt(id)?;
         state.attempt = None;
         let devices = result.map_err(|err| match err.downcast_ref::<LoginIssue>() {
+            Some(LoginIssue::InvalidCredentials) => InvalidCredentials,
             Some(LoginIssue::QrExpired) => QrExpired,
             Some(LoginIssue::QrRejected) => QrRejected,
             Some(LoginIssue::VerificationRequired) => VerificationRequired,

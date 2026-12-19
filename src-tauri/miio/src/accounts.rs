@@ -1,6 +1,6 @@
 //! Account picker metadata is separate from protected session material.
 //! A store can use local, non-Send futures (for example in a webview).
-use crate::SavedSession;
+use crate::{session::HIDDEN, SavedSession};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, future::Future};
 use uuid::Uuid;
@@ -9,7 +9,8 @@ use uuid::Uuid;
 #[serde(from = "StoredAccount")]
 pub struct Account {
     pub id: Uuid,
-    pub suffix: String,
+    /// The first and last two digits of the Xiaomi ID, for display only.
+    pub mask: String,
     pub country: String,
     pub status: Status,
     /// A random preferences namespace that follows one verified identity
@@ -21,17 +22,37 @@ pub struct Account {
 #[serde(deny_unknown_fields)]
 struct StoredAccount {
     id: Uuid,
-    suffix: String,
+    mask: Option<String>,
+    // Older versions kept the last four digits, or none for a short ID.
+    suffix: Option<String>,
     country: String,
     status: Status,
     profile: Option<Uuid>,
 }
 
+fn digits(text: &str, count: usize) -> bool {
+    text.len() == count && text.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn valid_mask(mask: &str) -> bool {
+    mask.split_once(HIDDEN).is_some_and(|(first, last)| {
+        (first.is_empty() && last.is_empty())
+            || (digits(last, 2) && (first.is_empty() || digits(first, 2)))
+    })
+}
+
 impl From<StoredAccount> for Account {
     fn from(a: StoredAccount) -> Self {
+        let mask = match (a.mask, a.suffix) {
+            (Some(mask), None) => mask,
+            (None, Some(suffix)) if suffix.is_empty() => HIDDEN.into(),
+            (None, Some(suffix)) if digits(&suffix, 4) => format!("{HIDDEN}{}", &suffix[2..]),
+            // Anything else fails validation below.
+            _ => String::new(),
+        };
         Self {
             id: a.id,
-            suffix: a.suffix,
+            mask,
             country: a.country,
             status: a.status,
             profile: a.profile.unwrap_or(a.id),
@@ -66,8 +87,7 @@ impl Index {
                 a.id.get_version_num() == 4
                     && a.profile.get_version_num() == 4
                     && ids.insert(a.id)
-                    && (a.suffix.is_empty()
-                        || (a.suffix.len() == 4 && a.suffix.bytes().all(|b| b.is_ascii_digit())))
+                    && valid_mask(&a.mask)
                     && crate::COUNTRIES
                         .iter()
                         .any(|&(country, _)| country == a.country)

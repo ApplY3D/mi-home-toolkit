@@ -41,7 +41,7 @@ import { supportsLan } from '../card/device-view'
         <nav aria-label="Account" class="flex max-w-full flex-wrap items-center gap-1 sm:ml-auto">
           <a routerLink="/login" class="btn btn-ghost flex-wrap">
             @if (authService.currentAccount(); as account) {
-              <span class="font-normal tabular-nums">••••{{ account.suffix }}</span>
+              <span class="font-normal tabular-nums">{{ account.mask }}</span>
             }
             Switch account
           </a>

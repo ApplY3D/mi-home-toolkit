@@ -263,7 +263,10 @@ async fn test_captcha_solved_but_wrong_password_errors_after_captcha() {
     let err = login(&mut mi, USER, &[(IMAGE, "", Some("USER_CAPTCHA_CODE"))])
         .await
         .unwrap_err();
-    assert!(err.to_string().contains("Please verify your credentials"));
+    assert!(matches!(
+        err.downcast_ref(),
+        Some(crate::LoginIssue::InvalidCredentials)
+    ));
     assert!(mi.session.is_none());
     let sent = mi.transport.finish();
     assert_eq!(sent.len(), 5);

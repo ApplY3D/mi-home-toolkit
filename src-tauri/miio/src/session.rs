@@ -49,13 +49,27 @@ impl SavedSession {
         self.session.user_id == other.session.user_id
     }
 
-    pub fn suffix(&self) -> &str {
-        let id = &self.session.user_id;
-        if id.len() > 4 {
-            id.get(id.len() - 4..).unwrap_or_default()
-        } else {
-            ""
+    /// What the account picker shows. Never proof of identity.
+    pub fn mask(&self) -> String {
+        match self.ends() {
+            Some((first, last)) => format!("{first}{HIDDEN}{last}"),
+            None => HIDDEN.into(),
         }
+    }
+
+    /// Whether a saved label can belong to this user. Labels from older
+    /// versions show only the last digits. Always compare the users as well.
+    pub fn fits(&self, mask: &str) -> bool {
+        mask == self.mask()
+            || self
+                .ends()
+                .is_some_and(|(_, last)| mask.strip_prefix(HIDDEN) == Some(last))
+    }
+
+    // A short ID stays fully hidden, or the label would give all of it away.
+    fn ends(&self) -> Option<(&str, &str)> {
+        let id = &self.session.user_id;
+        (id.len() > 4).then(|| Some((id.get(..2)?, id.get(id.len() - 2..)?)))?
     }
 
     pub fn is_valid(&self) -> bool {
@@ -81,6 +95,7 @@ impl SavedSession {
     }
 }
 
+pub(super) const HIDDEN: &str = "•••••";
 pub(super) const AGENT_PREFIX: &str = "Android-7.1.1-1.0.0-ONEPLUS A3010-136-";
 pub(super) const AGENT_SUFFIX: &str = " APP/xiaomi.smarthome APPV/62830";
 
