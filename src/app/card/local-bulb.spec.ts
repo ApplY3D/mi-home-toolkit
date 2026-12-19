@@ -372,6 +372,60 @@ describe('a bulb that answers at home', () => {
     expect(button('Use previous color')).toBe(action)
   })
 
+  it.each(['warmth', 'color', 'different'])(
+    'loses the local route during a %s preset',
+    async (kind) => {
+      if (kind === 'color') house.set({ Rgb: 0xffac44, white: true })
+      const { open, button, host, advance, card } = await render()
+      await open()
+      house.home = false
+      if (kind === 'color') host.querySelector<HTMLElement>('dialog [aria-label*="Amber"]')!.click()
+      else button(kind === 'warmth' ? '4000 K' : '5000 K')!.click()
+      await advance(5000)
+      expect(house.setLight).toHaveBeenCalledTimes(1)
+      expect(house.sent).toEqual(kind === 'different' ? ['cloud Temperature 5000'] : [])
+      if (kind !== 'different') expect(card().message()).toContain('Nothing sent')
+    }
+  )
+
+  it.each([
+    ['Temperature', 2700, 'Rgb', 0xffac44, ['cloud Rgb 16755780']],
+    ['Brightness', 50, 'Power', false, ['cloud Power false']],
+    ['Temperature', 4000, 'Power', false, ['cloud Power false']],
+    ['Brightness', 50, 'Temperature', 5000, ['cloud Brightness 50', 'cloud Temperature 5000']],
+  ] as const)(
+    'rechecks %s %s followed by %s during a failed local send',
+    async (key, first, next, last, sent) => {
+      const { write, advance } = await render()
+      house.home = false
+      house.during = () => write(next, last)
+      write(key, first)
+      await advance(20_000)
+      expect(house.sent).toEqual(sent)
+    }
+  )
+
+  it.each([true, false])('keeps a queued stored preset local, home=%s', async (home) => {
+    const { write, advance, card } = await render()
+    house.home = home
+    house.during = () => write('Temperature', 4000)
+    write('Rgb', 0xffac44)
+    await advance(5000)
+    expect(house.sent).toEqual(home ? ['local Rgb 16755780', 'local Temperature 4000'] : [])
+    if (!home) expect(card().message()).toContain('Last change not sent')
+  })
+
+  it('does not send a later Off after uncertain delivery', async () => {
+    const { write, advance, card } = await render()
+    house.fail = 'Unknown'
+    house.during = () => write('Power', false)
+    write('Brightness', 50)
+    await advance(20_000)
+    expect(house.sent).toEqual(['local Brightness 50'])
+    expect(card().message()).toContain('Delivery uncertain')
+    expect(card().message()).toContain('Later changes were not sent')
+  })
+
   it('does not transfer a remembered mode to a different route', async () => {
     const { open, button, advance } = await render()
     await open()

@@ -53,8 +53,10 @@ type Choice = {
   checking?: { later: boolean }
   // The bulb's own connection already failed once before this value was sent.
   retried?: boolean
-  // A previous mode belongs to one local report. Never replay it on a new view.
-  recall?: boolean
+  // A newer mode or Off cancels fallback, but we still need the send result.
+  superseded?: boolean
+  // The recall button needs the original view. A preset still needs local control.
+  recall?: 'button' | 'preset'
   // Made at the gesture. An old or foreign choice is never sent.
   stamp: GrantStamp
 }
@@ -118,37 +120,98 @@ function sameSettings(
     data.services.flatMap(({ siid, label, properties }) =>
       properties
         .filter((row) => settings.includes(row.hint) || row.control)
-        .map((row) => [siid + '-' + row.piid, { label, row }] as const)
+        .map((row) => [siid + '-' + row.piid, { siid, label, row }] as const)
     )
   const route = (data: Snapshot) => (data.local && data.local !== 'Active' ? 'Standby' : data.local)
   const old = controls(before)
-  const current = new Map(controls(after))
-  if (before.truncated !== after.truncated || !old.length || old.length !== current.size)
+  const fresh = controls(after)
+  const current = new Map(fresh)
+  if (
+    before.truncated !== after.truncated ||
+    !old.length ||
+    old.length !== current.size ||
+    fresh.length !== current.size ||
+    new Set(old.map(([key]) => key)).size !== old.length
+  )
     return false
-  for (const [key, { label, row }] of old) {
+  const sameRoute = route(before) === route(after)
+  const peers = fresh.filter(([, item]) => item.siid === field.service)
+  const only = (hint: Reading['hint']) => {
+    const matching = peers.filter(([, item]) => item.row.hint === hint)
+    return matching.length === 1 ? matching[0][1].row : undefined
+  }
+  const sameContext =
+    sameRoute &&
+    !after.truncated &&
+    !before.verifySpec &&
+    !after.verifySpec &&
+    only(field.hint) === field.reported
+  const power = only('Power')?.state
+  const on = power?.kind === 'Value' && power.value === true
+  const mode = only('Mode')
+  let switchedToWhite = false
+  let warmthConfirmed = false
+
+  for (const [key, { siid, label, row }] of old) {
     const next = current.get(key)
-    const state = next?.row.state
     if (
-      row.state.kind !== 'Value' ||
-      state?.kind !== 'Value' ||
-      label !== next?.label ||
+      !next ||
+      label !== next.label ||
       row.hint !== next.row.hint ||
       row.label !== next.row.label ||
       row.unit !== next.row.unit ||
       row.format !== next.row.format
     )
       return false
+    const state = next.row.state
+    if (row.state.kind !== 'Value' || state.kind !== 'Value') {
+      // An unreadable channel can only be ignored if it was already
+      // unavailable, has no grant and isn't a prerequisite of this setting.
+      if (
+        sameContext &&
+        after.local !== 'Active' &&
+        siid !== field.service &&
+        (row.state.kind === 'Unavailable' || row.state.kind === 'Unsupported') &&
+        row.state.kind === state.kind &&
+        !row.control &&
+        !next.row.control &&
+        !choices.has(key) &&
+        ((field.hint === 'Relay' && row.hint === 'Relay') ||
+          (field.hint === 'Speed' && row.hint === 'Indicator' && on && mode))
+      )
+        continue
+      return false
+    }
     if (key === field.key) {
       if (JSON.stringify(row.control?.domain) !== JSON.stringify(next.row.control?.domain))
         return false
       // A fan's absolute speed may change during a drag on this route.
-      if (field.hint === 'Speed' && route(before) === route(after) && !choices.get(key)?.retried)
-        continue
+      if (field.hint === 'Speed' && sameRoute && !choices.get(key)?.retried) continue
     }
     // Accept the device's readback of our previous choice, e.g. a mode change.
-    if (row.state.value !== state.value && choices.get(key)?.sent !== state.value) return false
+    if (row.state.value === state.value) continue
+    if (choices.get(key)?.sent === state.value) {
+      if (next.row === only('Temperature')) warmthConfirmed = true
+      continue
+    }
+    // The only indirect change we accept is leaving color or night mode
+    // alongside the exact warmth we sent to this same, powered light.
+    if (
+      sameContext &&
+      on &&
+      (field.hint === 'Temperature' || field.hint === 'Brightness') &&
+      next.row === mode &&
+      typeof row.state.value === 'number' &&
+      typeof state.value === 'number' &&
+      !row.control &&
+      !next.row.control &&
+      (row.state.choice === 'Color' || row.state.choice === 'Night') &&
+      (state.choice === 'Day' || state.choice === 'White')
+    )
+      switchedToWhite = true
+    else return false
   }
-  return true
+  return !switchedToWhite || warmthConfirmed
 }
 
 // Classic bulbs switch from named local fields to a mix of MIoT and named
@@ -892,7 +955,10 @@ export class DeviceControls {
     for (const [key, choice] of next) {
       const field = fields.get(key)
       const state = field?.reported.state
-      if (!field || state?.kind !== 'Value' || (choice.recall && choice.sent === undefined)) {
+      const lostRecall =
+        choice.recall === 'button' ||
+        (choice.recall === 'preset' && view.snapshot.local !== 'Active')
+      if (!field || state?.kind !== 'Value' || (lostRecall && choice.sent === undefined)) {
         next.delete(key)
         dropped.push(choice)
         continue
@@ -927,9 +993,13 @@ export class DeviceControls {
       if (choice.sent === undefined) return []
       const field = fields?.find((f) => f.key === choice.key)
       const state = field?.reported.state
-      const known = !timeout && field && state?.kind === 'Value'
-      // A newer choice that equals the report needed nothing more.
-      if (known && state.value === choice.value && !unshown(field)) return []
+      // A lagging report may still show the value we wanted to return to.
+      // It cannot confirm the intervening write or the unsent return.
+      const known =
+        !timeout &&
+        field &&
+        state?.kind === 'Value' &&
+        !(state.value === choice.value && choice.sent !== choice.value)
       const text = !known
         ? 'Change unconfirmed. Check the device.'
         : field.idle
@@ -1080,14 +1150,21 @@ export class DeviceControls {
           return
         }
         this.message.set('')
-        // Returning to a stored mode depends on what this bulb reported.
-        // A cloud reading cannot confirm which value is inactive.
-        if (result?.kind === 'Unsent' && !((choice.retried || choice.recall) && wanted())) {
-          // Nothing left this computer. Read again, which picks the route that
-          // works now, and send what is still wanted there. Once per choice.
+        if (result?.kind === 'Unsent') {
           const now = this.choices().get(key)
-          if (now) this.set({ ...now, sent: choice.sent, retried: now.value === value })
-          return this.retire()
+          if (now?.superseded) {
+            const next = new Map(this.choices())
+            next.delete(key)
+            this.choices.set(next)
+            return this.retire()
+          }
+          // Nothing left this computer. Retry only the current choice, once.
+          // A cloud reading cannot confirm which stored value is inactive.
+          const stored = grant.stored && grant.value === value
+          if (!wanted() || !(choice.retried || choice.recall || stored)) {
+            if (now) this.set({ ...now, sent: choice.sent, retried: now.value === value })
+            return this.retire()
+          }
         }
         if (!result && !wanted()) {
           const now = this.choices().get(key)
@@ -1273,7 +1350,7 @@ export class DeviceControls {
       const choice = next.get(other.key)
       const replaced =
         (hint === 'Power' && value === false) || (modes.has(hint) && modes.has(other.hint))
-      if (choice && choice.value !== choice.sent && replaced) this.withdraw(next, choice)
+      if (choice && replaced) this.withdraw(next, { ...choice, superseded: true })
     }
     const sent = next.get(key)?.sent
     // The latest choice goes last, which also decides what the light shows.
@@ -1294,7 +1371,11 @@ export class DeviceControls {
             ? [{ key: peer.key, value: state.value }]
             : []
         }),
-        recall,
+        recall: recall
+          ? 'button'
+          : remembered(field) && reported.state.kind === 'Value' && reported.state.value === value
+            ? 'preset'
+            : undefined,
         value,
         sent,
         stamp: new GrantStamp(this.mi),
