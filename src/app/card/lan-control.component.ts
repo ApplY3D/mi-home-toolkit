@@ -10,7 +10,7 @@ import type { DeviceControls } from './device-controls'
     @let card = controls();
     @let lan = card.lan();
     <div class="lan-row relative">
-      <span>LAN control</span>
+      <span>Yeelight LAN control<small class="block">via Xiaomi Cloud</small></span>
       @if (info()) {
         <app-help-tip class="z-10 -mx-2" label="About LAN control" tipId="device-lan-tip">
           {{ explanation }}
@@ -40,7 +40,7 @@ import type { DeviceControls } from './device-controls'
         </button>
       } @else {
         <small class="ms-auto" role="status">
-          @if (!card.device.isOnline || card.readings()?.kind === 'Offline') {
+          @if (!card.device.isOnline || card.cloudOffline()) {
             Offline
           } @else if (card.readings()?.kind === 'Renewed' || lan?.kind === 'Stale') {
             Refresh needed

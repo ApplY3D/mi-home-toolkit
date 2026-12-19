@@ -61,9 +61,9 @@ If a setting can't be verified, it stays read-only or appears only under
 **Device info → Reported values**.
 
 Open a light to pick a color temperature under **Warmth**. The presets match
-the range and step each light supports. **Device info** shows the connection
-used for the last reading, plus firmware and Wi-Fi signal when available.
-Refresh the device list to update those last two values.
+the range and step each light supports. **Device info** separates the device list’s
+online status from the latest status check. A local candidate still needs
+to answer. Refresh the list to update firmware and Wi-Fi signal.
 
 On desktop, choose **Settings → Device control**. The choice applies to every
 account and survives restarts.
@@ -131,13 +131,17 @@ If the result is uncertain, check the device or refresh its status.
 ### 3. Troubleshooting
 
 - **Device info → Reported values** shows the last device report. Use the
-  refresh button there to check whether a change took effect.
+  refresh button there to check whether a change took effect. The last
+  read time records when this card received values. If a cloud batch fails
+  or a field reports offline, completed values stay read-only. **Retry status**
+  checks again. Fields beyond the first 70 are counted separately.
 - **Settings → Clear cache** removes downloaded device specifications and the
   model catalog. The app fetches them again as needed. Saved accounts, card
   layouts and the device control preference stay in place.
-- **Device info → Send raw command** is for advanced use. Selecting an example
-  fills in the method and parameters. Only **Send** runs the command. Check
-  both fields first, as some commands can change device settings.
+- **Device info → Send raw command** uses Xiaomi Cloud, even when the last
+  read was local. Selecting an example fills in the method and parameters.
+  Only **Send** runs the command. Check both fields first, as some commands
+  can change device settings.
 
 ![A read command example for a plug, ready to inspect before sending](.github/images/execute-command.png)
 

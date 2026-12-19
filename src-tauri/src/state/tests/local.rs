@@ -15,6 +15,9 @@ const USER: u64 = 123456;
 struct Cloud {
     /// power, bright, ct, rgb, as the cloud last heard them.
     props: Value,
+    // Extended signed property fixtures, ordered by request.
+    extra_fields: u32,
+    batches: std::collections::VecDeque<Value>,
     inventory: Vec<Value>,
     down: bool,
     catalog_down: bool,
@@ -69,7 +72,9 @@ impl Cloud {
                 .first()
                 .is_some_and(|d| d["model"] == properties::MODEL)
             {
-                return Some(response(&properties::catalog(request).to_string()));
+                return Some(response(
+                    &properties::catalog(request, self.extra_fields).to_string(),
+                ));
             }
             return Some(response(
                 r#"{"instances":[{"model":"a.b.c","version":1,"type":"urn:miot-spec-v2:device:light:0000A001:a-b:1"}]}"#,
@@ -84,7 +89,9 @@ impl Cloud {
             json!({"list":self.inventory})
         } else if request.url.ends_with("/miotspec/prop/get") {
             self.calls += 1;
-            properties::rows(1)
+            self.batches
+                .pop_front()
+                .unwrap_or_else(|| properties::rows(1))
         } else {
             assert!(request.url.ends_with(&format!("/home/rpc/{DID}")));
             self.calls += 1;
@@ -356,7 +363,7 @@ async fn recall_requires_the_same_opposite_mode_at_preflight() {
 async fn retry_once(rig: &Rig, first: Value, field: LightField, value: Value) -> Value {
     assert_eq!(first["kind"], "Unsent");
     let view = rig.read().await;
-    assert_eq!(view["local"], "Standby");
+    assert_eq!(view["local"], "Cooldown");
     rig.write(&view, field, value).await
 }
 
@@ -373,7 +380,7 @@ async fn an_unavailable_bulb_takes_exactly_one_cloud_change() {
     // Later reads go straight to the cloud instead of waiting again.
     let connects = rig.home.connects();
     let started = tokio::time::Instant::now();
-    assert_eq!(rig.read().await["local"], "Standby");
+    assert_eq!(rig.read().await["local"], "Cooldown");
     assert!(started.elapsed() < Duration::from_millis(50));
     assert_eq!(rig.home.connects(), connects);
 }
@@ -770,7 +777,7 @@ async fn lan_only_controls_the_bulb_and_never_asks_the_cloud_about_a_device() {
     let lost = rig.write(&changed["view"], Brightness, json!(60)).await;
     assert_eq!(lost["kind"], "Unsent");
     let away = rig.read().await;
-    assert_eq!(away, json!({"kind":"LanOnly","local":"Standby"}));
+    assert_eq!(away, json!({"kind":"LanOnly","local":"Cooldown"}));
     let setting = rig.state.read_lan_control(id, &target()).await.unwrap();
     assert!(matches!(setting, miio::miot::LanControl::Unavailable));
     let raw = rig.state.current_raw(id).await;

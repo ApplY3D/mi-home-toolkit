@@ -619,15 +619,19 @@ describe('device cards', () => {
         label,
         properties: [{ ...power, control: { ...toggle, ticket: label } }],
       }))
-      mi.getReadings
-        .mockResolvedValueOnce({ ...available, services: channels })
-        .mockResolvedValue({ ...available, services: channels.slice(0, 1), truncated: true })
+      mi.getReadings.mockResolvedValueOnce({ ...available, services: channels }).mockResolvedValue({
+        ...available,
+        services: channels.slice(0, 1),
+        truncated: true,
+        omitted: 1,
+      })
       const { host, find, fixture, settle, open } = await render(device)
       const card = fixture.componentInstance.controls()!
       expect(card.view()?.summary).toBe('Left off, Right off')
       card.refresh('renew')
       await settle()
       expect(host.querySelector('.power-button')).toBeNull()
+      expect(host.textContent).not.toContain('Retry status')
       expect(card.view()?.summary).toBe('Left off')
       expect(card.view()?.lit).toBeUndefined()
       expect(find('article [aria-label="Left power · Office"]').textContent).toContain('Left')
@@ -3726,16 +3730,200 @@ describe('device cards', () => {
     expect(host.textContent).not.toContain('55000%')
   })
 
+  it('ends checking on a measurement alone, even when the list says offline', async () => {
+    mi.auth.lanOnly.set(true)
+    try {
+      mi.getReadings.mockResolvedValue({
+        ...available,
+        local: 'Active',
+        services: [
+          { ...light, properties: [{ ...brightness, control: undefined, hint: 'Measurement' }] },
+        ],
+      })
+      const sensor = { ...bulb, model: 'example.sensor.demo', localControl: true, isOnline: false }
+      const { host, open, button, settle } = await render(sensor)
+      expect(host.textContent).toContain('Local')
+      expect(host.textContent).not.toMatch(/Checking|Online/)
+      const panel = await open()
+      button('Device info').click()
+      await settle()
+      expect(panel.textContent).toContain('Offline')
+      expect(panel.textContent).toContain('Last read')
+      expect(panel.textContent).toContain('Read-only')
+    } finally {
+      mi.auth.lanOnly.set(false)
+    }
+  })
+
+  it('never calls a candidate online before a reply or after a failed local read', async () => {
+    const reply = pending()
+    mi.getReadings.mockReturnValueOnce(reply.promise)
+    const device = { ...bulb, localControl: true, isOnline: false }
+    const { host, settle, button, open } = await render(device)
+    expect(host.textContent).not.toContain('Online')
+    reply.resolve({ kind: 'Offline', local: 'Standby' })
+    await expect.poll(() => host.textContent).toContain('Offline')
+    await settle()
+    expect(host.textContent).not.toMatch(/Online|Checking/)
+    const panel = await open()
+    button('Device info').click()
+    await settle()
+    expect(panel.textContent).toContain('Local read failed')
+    expect(button('Send raw command')).toBeUndefined()
+  })
+
+  it.each([
+    ['NoSpec', 'No matching specification'],
+    ['Unsupported', 'No supported readings or actions'],
+    ['SpecUnavailable', 'Couldn’t load the specification'],
+  ])('keeps inventory and raw eligibility separate from %s', async (kind, message) => {
+    mi.getReadings.mockResolvedValue({ kind })
+    const { open, button, settle, host } = await render({ ...bulb, lanControl: false })
+    expect(host.querySelector('article')!.textContent).toContain(message)
+    const panel = await open()
+    button('Device info').click()
+    await settle()
+    expect(panel.textContent).toContain('Device list')
+    expect(panel.textContent).toContain('Online')
+    expect(panel.textContent).toContain(message)
+    expect(panel.textContent).not.toMatch(/Connection|Last read/)
+    expect(button('Send raw command').getAttribute('aria-disabled')).toBe('false')
+  })
+
+  it('keeps the last successful read after a failure but retires it with the row', async () => {
+    const device = { ...bulb, localControl: true, lanControl: false }
+    const next = pending()
+    mi.getReadings
+      .mockResolvedValueOnce({
+        ...snapshot,
+        local: { Skipped: 'CloudActions' },
+        unavailableActions: 3,
+      })
+      .mockRejectedValueOnce('private')
+      .mockReturnValueOnce(next.promise)
+    const { open, button, settle, replace, fixture } = await render(device)
+    const panel = await open()
+    button('Device info').click()
+    await settle()
+    expect(panel.textContent).toContain('Local read skipped')
+    expect(panel.textContent).toContain('3 published actions unavailable')
+    const preview = () => panel.querySelector('textarea')!.value
+    expect(preview()).toContain('Local read skipped')
+    const card = fixture.componentInstance.controls()!
+    const time = card.lastRead()
+    expect(time).toBeTruthy()
+    card.refresh('manual')
+    await settle()
+    expect(card.lastRead()).toBe(time)
+    expect(panel.textContent).not.toContain('Local read skipped')
+    expect(preview()).not.toMatch(/Last route|private|actions/)
+    const replacement = { ...device, rowRef: 'new' }
+    await replace(replacement)
+    expect(panel.textContent).not.toContain('Last read')
+    expect(preview()).not.toMatch(/Last route|skipped|private/)
+    next.resolve({ kind: 'Busy' })
+    await settle()
+  })
+
+  it('retires partial diagnostics while a renewed client waits for its first reply', async () => {
+    const next = pending()
+    mi.getReadings
+      .mockResolvedValueOnce({
+        ...snapshot,
+        batchFailed: true,
+        omitted: 7,
+        local: { Skipped: 'Text' },
+      })
+      .mockReturnValueOnce(next.promise)
+    const { open, button, settle } = await render({ ...bulb, lanControl: false })
+    const panel = await open()
+    button('Device info').click()
+    await settle()
+    expect(panel.textContent).toContain('7 fields omitted')
+    session.set({ id: 1, revision: 1 })
+    await settle()
+    expect(panel.textContent).not.toMatch(/Last read|omitted|skipped|interrupted/)
+    expect(panel.querySelector('textarea')!.value).not.toMatch(/Cloud|skipped|Omitted|Available/)
+    next.resolve({ kind: 'Busy' })
+    await settle()
+  })
+
+  for (const reason of ['offline', 'batch']) {
+    it('keeps read-only values, separates omissions and retries a partial ' + reason, async () => {
+      mi.getReadings.mockResolvedValueOnce({
+        ...available,
+        truncated: true,
+        omitted: 7,
+        batchFailed: reason === 'batch',
+        // Even an inconsistent adapter reply cannot retain a control or action.
+        services: [
+          {
+            ...light,
+            actions: [command('Identify', 'Locate', 1)],
+            properties: [
+              brightness,
+              {
+                ...power,
+                state: { kind: reason === 'offline' ? 'Offline' : 'Unavailable' },
+                control: undefined,
+              },
+            ],
+          },
+        ],
+      })
+      const { host, fixture, button, open, settle } = await render()
+      expect(host.querySelector('article')!.textContent).toContain('64%')
+      expect(button('Retry status')).toBeTruthy()
+      expect(fixture.componentInstance.controls()!.onCard()).toHaveLength(0)
+      expect(host.querySelector('article input')).toBeNull()
+      if (reason === 'offline') expect(mi.readLanControl).not.toHaveBeenCalled()
+      const panel = await open()
+      expect(button('Edit card')).toBeUndefined()
+      expect(button('Locate')).toBeUndefined()
+      button('Device info').click()
+      await settle()
+      expect(panel.textContent).toContain('7 fields omitted')
+      expect(panel.textContent).toContain('Read-only')
+      expect(panel.textContent).toContain('64%')
+      expect(button('Send raw command').textContent).toContain('Xiaomi Cloud')
+      panel.querySelector<HTMLButtonElement>('.device-data button.btn')!.click()
+      await settle()
+      expect(panel.textContent).not.toContain('omitted')
+      expect(fixture.componentInstance.controls()!.onCard().length).toBeGreaterThan(0)
+      expect(mi.setProperty).not.toHaveBeenCalled()
+      expect(mi.invokeAction).not.toHaveBeenCalled()
+    })
+  }
+
+  it('labels cloud actions without inventing a status read', async () => {
+    mi.getReadings.mockResolvedValue(actionView(command('Identify', 'Identify', 1)))
+    const { host, button, open, settle } = await render()
+    expect(host.textContent).toContain('Cloud actions only')
+    const panel = await open()
+    button('Device info').click()
+    await settle()
+    expect(panel.querySelector('textarea')!.value).not.toContain('Last route: Xiaomi Cloud')
+    expect(panel.textContent).not.toContain('Last read')
+  })
+
   it('stops after an offline reading even if the inventory still says online', async () => {
     mi.getReadings.mockResolvedValue({
       ...available,
+      truncated: true,
+      omitted: 1,
       services: [{ ...light, properties: [{ ...power, state: { kind: 'Offline' } }] }],
     })
-    const { host } = await render()
+    const { host, open, button, settle } = await render()
     expect(host.textContent).toContain('Offline')
     expect(host.querySelector('app-lan-control')).toBeNull()
     expect(host.querySelector('[role=switch]')).toBeNull()
     expect(mi.readLanControl).not.toHaveBeenCalled()
+    const panel = await open()
+    button('Device info').click()
+    await settle()
+    expect(panel.textContent).toContain('1 field omitted')
+    expect(panel.textContent).not.toContain('Last read')
+    expect(panel.querySelector('textarea')!.value).not.toContain('Last route')
   })
 
   for (const moved of [true, false]) {
@@ -3892,8 +4080,6 @@ describe('device cards', () => {
       await settle()
       expect(preview.closest('dialog')!.textContent).toContain(bulb.token)
       const expected = [
-        'Model: yeelink.light.color5',
-        'Firmware: 2.0.8_0022',
         'Control: Auto',
         'Last route: Local (miIO)',
         'Result: Available',
@@ -3918,19 +4104,20 @@ describe('device cards', () => {
       mi.getReadings.mockResolvedValue({ kind: 'private-error' })
       const device = { ...bulb, model, extra: { fw_version } }
       const { preview, copy, write, settle } = await diagnostics(device)
-      const expected = 'Model: Unknown\nControl: Auto\nLast route: Unknown\nResult: Unknown'
+      const expected = 'Control: Auto\nResult: Unknown'
       expect(preview.value).toBe(expected)
       copy.click()
       await settle()
       expect(write).toHaveBeenCalledExactlyOnceWith(expected)
     })
 
-    it('keeps missing and unsupported reports distinct and recovers after clipboard denial', async () => {
+    it('keeps failed and unsupported reports distinct and recovers after clipboard denial', async () => {
       mi.auth.lanOnly.set(true)
       mi.getReadings.mockResolvedValue(null)
-      const { preview, copy, status, write, card, settle } = await diagnostics(bulb)
-      const prefix = 'Model: yeelink.light.color5\nControl: LAN only\nLast route: Unknown\nResult: '
-      expect(preview.value).toBe(prefix + 'Unknown')
+      const device = { ...bulb, localControl: true }
+      const { preview, copy, status, write, card, settle } = await diagnostics(device)
+      const prefix = 'Control: LAN only\nResult: '
+      expect(preview.value).toBe(prefix + 'ReadFailed')
       write.mockRejectedValueOnce(new Error('Private clipboard error'))
       copy.click()
       await settle()
@@ -3953,8 +4140,8 @@ describe('device cards', () => {
     it('updates a visible browser preview without carrying over a late copy result', async () => {
       platform.supportsLocalLights = false
       const { preview, copy, status, write, card, settle } = await diagnostics()
-      const prefix = 'Model: yeelink.light.color5\nControl: Browser (cloud only)\nLast route: '
-      expect(preview.value).toBe(prefix + 'Xiaomi Cloud\nResult: Available')
+      const prefix = 'Control: Browser (cloud only)\n'
+      expect(preview.value).toBe(prefix + 'Last route: Xiaomi Cloud\nResult: Available')
       const slow = pending()
       write.mockImplementationOnce(async () => {
         await slow.promise
@@ -3962,11 +4149,13 @@ describe('device cards', () => {
       copy.click()
       card.readings.set(undefined)
       await settle()
-      expect(preview.value).toBe(prefix + 'Unknown\nResult: Unknown')
+      expect(preview.value).toBe(prefix + 'Result: Unknown')
       slow.resolve(null)
       await settle()
       expect(status.textContent).toBe('')
-      expect(write).toHaveBeenCalledExactlyOnceWith(prefix + 'Xiaomi Cloud\nResult: Available')
+      expect(write).toHaveBeenCalledExactlyOnceWith(
+        prefix + 'Last route: Xiaomi Cloud\nResult: Available'
+      )
     })
   })
 

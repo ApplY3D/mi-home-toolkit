@@ -192,6 +192,15 @@ fn reading(state: &State, field: LightField) -> ReadingState {
     })
 }
 
+#[derive(serde::Serialize)]
+pub enum Local {
+    Active,
+    /// Attempted a local connection, but got no verified report.
+    Standby,
+    Cooldown,
+    Skipped(miio::miot::local::Skip),
+}
+
 pub struct Hub {
     network: Arc<dyn Network>,
     dir: Option<PathBuf>,
@@ -288,19 +297,19 @@ impl Hub {
         a: &Access,
         refresh: bool,
         current: impl Fn() -> bool,
-    ) -> Option<Readings> {
+    ) -> Result<Readings, Local> {
         if !self.begin_read(a, refresh) {
-            return None;
+            return Err(Local::Cooldown);
         }
         let state = match Peer::open(self.network.as_ref(), a, Protocol::Classic).await {
             Some(p) => p.read(current).await,
             None => None,
         };
         match state {
-            Some(state) => self.publish(a, state),
+            Some(state) => self.publish(a, state).ok_or(Local::Standby),
             None => {
                 self.failed(a);
-                None
+                Err(Local::Standby)
             }
         }
     }
@@ -348,6 +357,9 @@ impl Hub {
             services: vec![],
             lights,
             truncated: false,
+            omitted: 0,
+            batch_failed: false,
+            unavailable_actions: 0,
             verify_spec: false,
         })
     }

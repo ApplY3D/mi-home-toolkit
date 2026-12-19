@@ -94,7 +94,7 @@ export function formatBytes(bytes: number) {
                     ? 'Uses Xiaomi Cloud. Choose Auto first.'
                     : setupBlocked()()
                       ? 'Available once devices finish updating.'
-                      : 'Enable Yeelight LAN control for other apps.'
+                      : 'Yeelight LAN control via Xiaomi Cloud.'
                 }}</small></span
               >
               <app-chevron class="-rotate-90" />

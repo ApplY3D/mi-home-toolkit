@@ -347,6 +347,7 @@ async fn bounded_sequential_batches_ignore_values_from_other_batches() {
     }
     let output = read(&mi, &catalog).await.unwrap();
     assert_eq!(output["truncated"], true);
+    assert_eq!(output["omitted"], 130);
     let properties = output["services"][0]["properties"].as_array().unwrap();
     assert_eq!(properties.len(), 70);
     let requests = mi.transport.finish();
@@ -559,6 +560,8 @@ async fn batch_timeout_keeps_the_first_batch_and_stops_before_the_third() {
         "inventory, two public GETs, two signed batches"
     );
     let props = output["services"][0]["properties"].as_array().unwrap();
+    assert_eq!(output["batchFailed"], true);
+    assert!(props.iter().all(|p| p.get("control").is_none()));
     assert_eq!(props.len(), 42);
     assert_eq!(props[0]["state"]["value"], false);
     assert!(props[14..]

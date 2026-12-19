@@ -50,20 +50,62 @@
       }
     }
   </dd>
-  @if (!group) {
-    <dt>Connection</dt>
+  <dt>Device list</dt>
+  <dd>{{ item.isOnline ? 'Online' : 'Offline' }}</dd>
+  <dt>Status read</dt>
+  <dd>
+    <span role="status">
+      {{ card().local() === 'Active' ? 'Local (miIO)' : card().status() }}
+      @if (card().incomplete()) {
+        <span class="block">{{ card().incomplete() }}</span>
+      } @else if (view?.snapshot?.verifySpec) {
+        <span>Read-only. Refresh to verify controls.</span>
+      } @else if (card().stale()) {
+        <span>Settings may be out of date.</span>
+      }
+    </span>
+    @if (card().incomplete()) {
+      <button
+        type="button"
+        class="btn btn-sm"
+        [attr.aria-disabled]="card().busy()"
+        (click)="card().refresh('manual')"
+      >
+        Retry status
+      </button>
+    }
+  </dd>
+  @if (card().lastRead(); as time) {
+    <dt>Last read</dt>
+    <dd>{{ time }}</dd>
+  }
+  @if (localNote(); as note) {
+    <dt>Local access</dt>
+    <dd role="status">{{ note }}</dd>
+  }
+  @if (omitted() || unavailable()) {
+    <dt>Coverage</dt>
     <dd>
-      @if (view && card().local() === 'Active') {
-        Local (miIO)
-      } @else if (view && !card().lanOnly) {
-        {{ card().local() === 'Standby' ? 'Xiaomi Cloud (local unavailable)' : 'Xiaomi Cloud' }}
-      } @else {
-        {{ card().busy() ? 'Checking…' : 'Unavailable' }}
+      @if (omitted()) {
+        <span
+          >{{ omitted() }} {{ omitted() === 1 ? 'field' : 'fields' }} omitted at the 70-field
+          limit.</span
+        >
+      }
+      @if (unavailable()) {
+        <span
+          >{{ unavailable() }} published
+          {{ unavailable() === 1 ? 'action' : 'actions' }} unavailable.</span
+        >
       }
     </dd>
+  }
+  @if (!group) {
     @if (firmware(); as version) {
       <dt>Firmware</dt>
-      <dd><code>{{ version }}</code></dd>
+      <dd>
+        <code>{{ version }}</code>
+      </dd>
     }
     @if (signalStrength(); as rssi) {
       <dt>Wi-Fi signal</dt>
@@ -120,13 +162,13 @@
       (click)="raw.emit()"
     >
       <app-icon class="size-[20px]" icon="terminal" />
-      <span>Send raw command<small>For advanced users</small></span>
+      <span>Send raw command<small>Via Xiaomi Cloud</small></span>
       <app-chevron class="-rotate-90" />
     </button>
   </div>
 }
 <div class="device-report relative">
-  @let canRefresh = card().online && !group;
+  @let canRefresh = card().canRead && !group && !card().incomplete();
   @if (canRefresh) {
     <button
       type="button"
@@ -150,9 +192,6 @@
       <app-chevron />
     </summary>
     <div>
-      @if (view?.snapshot?.truncated) {
-        <p>Only the first group of values is available.</p>
-      }
       @let values = report();
       @for (service of values.services; track service.siid) {
         <section>
@@ -162,8 +201,11 @@
           @for (row of service.properties; track row.piid) {
             <div>
               <span
-                >{{ row.label }} <small>PIID {{ row.piid }}</small></span
-              >
+                >{{ row.label }} <small>PIID {{ row.piid }}</small>
+                @if (!row.control?.ticket && row.state.kind === 'Value') {
+                  <small class="block">Read-only</small>
+                }
+              </span>
               <span>{{ format(row, true) }}</span>
             </div>
           }
@@ -174,7 +216,11 @@
           <h3>{{ section.name || 'Light' }}</h3>
           @for (field of section.fields; track field.key) {
             <div>
-              <span>{{ field.label }}</span
+              <span
+                >{{ field.label }}
+                @if (!field.row.control?.ticket && field.row.state.kind === 'Value') {
+                  <small class="block">Read-only</small>
+                }</span
               ><span>{{ format(field.row) }}</span>
             </div>
           }

@@ -145,7 +145,7 @@ import { supportsLan } from '../card/device-view'
           </button>
         </div>
       }
-      @if (devicesQuery.isError()) {
+      @if (devicesQuery.isError() || authService.listRefreshFailed()) {
         <div role="alert" class="alert alert-error">
           Unable to load devices. Check your connection and refresh.
         </div>
@@ -165,13 +165,13 @@ import { supportsLan } from '../card/device-view'
             [inert]="devicesQuery.isFetching() || lanOpen()"
             [device]="entry.device"
             [manual]="lanOpen() || commands.pendingDevices().includes(entry.did)"
-            (executeCommand)="executeCommandForDevice.set($event)"
+            (executeCommand)="commands.open($event)"
           />
         } @empty {
           <div role="status" class="col-span-full py-12 text-center">
             @if (devicesQuery.isFetching()) {
               Loading devices…
-            } @else if (devicesQuery.isSuccess()) {
+            } @else if (listReady()) {
               No devices found for {{ country() }}.
             }
           </div>
@@ -197,7 +197,7 @@ import { supportsLan } from '../card/device-view'
       [blocked]="
         devicesQuery.isFetching() || !commandCard() || !!commandCard()?.controls()?.rawBlocked()
       "
-      [(device)]="executeCommandForDevice"
+      [device]="commandCard()?.currentDevice()"
       (started)="commandCard()?.controls()?.invalidate()"
       (completed)="commandCard()?.refreshDevice(true)"
     />
@@ -216,7 +216,6 @@ import { supportsLan } from '../card/device-view'
   ],
 })
 class DeviceListComponent {
-  executeCommandForDevice = signal<Device | null>(null)
   changeCountryDialogVisible = signal(false)
   settingsVisible = signal(false)
 
@@ -264,9 +263,7 @@ class DeviceListComponent {
     return this.deviceComponents().flatMap((card) => {
       const device = card.currentDevice()
       if (!device) return []
-      // Respect known offline status on entry.
-      const offline = untracked(() => card.controls()?.readings()?.kind === 'Offline')
-      return offline ? { ...device, isOnline: false } : device
+      return { device, offline: untracked(() => !!card.controls()?.cloudOffline()) }
     })
   })
 
@@ -315,6 +312,8 @@ class DeviceListComponent {
     structuralSharing: false,
   }))
 
+  listReady = computed(() => this.devicesQuery.isSuccess() && !this.authService.listRefreshFailed())
+
   // A repeated identity is ambiguous. Show one unavailable card for it.
   devices = computed(() => {
     const devices = new Map<string, Device | null>()
@@ -331,10 +330,10 @@ class DeviceListComponent {
 
   lanBlocked = computed(
     () =>
-      !this.devicesQuery.isSuccess() ||
+      !this.listReady() ||
       this.devicesQuery.isFetching() ||
       this.changeCountryDialogVisible() ||
-      !!this.executeCommandForDevice() ||
+      !!this.commands()?.draft() ||
       !!this.commands()?.pendingDevices().length ||
       this.refreshingDevice() ||
       this.deviceComponents().some((card) => card.panel())
@@ -343,7 +342,7 @@ class DeviceListComponent {
   lanOpen = computed(
     () =>
       this.lanRequested() &&
-      this.devicesQuery.isSuccess() &&
+      this.listReady() &&
       !this.changeCountryDialogVisible() &&
       !this.settingsVisible() &&
       !this.refreshingDevice()
@@ -354,10 +353,10 @@ class DeviceListComponent {
     return this.authService.countryName(country ?? '')
   })
 
-  // Only the card that opened this draft may receive its refresh.
+  // The dialog checks the identity and exact opening row before dispatch.
   commandCard = computed(() => {
-    const device = this.executeCommandForDevice()
-    return device && this.deviceComponents().find((card) => card.currentDevice() === device)
+    const draft = this.commands()?.draft()
+    return draft && this.deviceComponents().find((card) => card.currentDevice()?.did === draft.did)
   })
 }
 

@@ -3,18 +3,7 @@
   @let view = card.view();
   @let power = view?.power;
   @let offline = card.offline();
-  @let summary =
-    card.lanOnly
-      ? !card.online
-        ? 'Unavailable with LAN only'
-        : offline
-          ? 'Unavailable'
-          : view?.summary || 'Checking…'
-      : card.group
-        ? view?.summary || 'State unavailable'
-        : offline
-          ? 'Offline'
-          : view?.summary || 'Online';
+  @let summary = (card.reported() && view?.summary) || card.status();
   <article class="device-card" [attr.aria-label]="device.name">
     <div class="flex items-center gap-1">
       <h2 class="min-w-0 grow">
@@ -30,7 +19,7 @@
             <span class="device-name">
               {{ device.name }} <app-chevron class="shrink-0 -rotate-90" />
             </span>
-            <span class="secondary">{{ summary }}</span>
+            <span class="secondary" aria-live="polite">{{ summary }}</span>
           </span>
         </button>
       </h2>
@@ -39,7 +28,7 @@
           >Group</span
         >
       }
-      @if (card.online || !card.lanOnly) {
+      @if (card.canRead || !card.lanOnly) {
         <button
           #refreshCard
           class="icon-button"
@@ -117,9 +106,9 @@
                 [offline]="offline"
               />
               <h2 #title tabindex="-1">
-                {{ device.name }}<small>{{ summary }}</small>
+                {{ device.name }}<small aria-live="polite">{{ summary }}</small>
               </h2>
-              @if (card.online && !card.group) {
+              @if (card.canRead && !card.group) {
                 <button
                   #refreshPanel
                   type="button"

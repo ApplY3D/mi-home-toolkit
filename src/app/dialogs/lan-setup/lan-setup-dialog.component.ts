@@ -21,6 +21,8 @@ import { DialogDirective } from '../dialog.directive'
 import { HelpTipComponent } from '../help-tip.component'
 import { LanSetup } from './lan-setup'
 
+type Entry = { device: Device; offline: boolean }
+
 @Component({
   selector: 'app-lan-setup',
   imports: [ChevronComponent, IconComponent, DialogDirective, HelpTipComponent],
@@ -86,7 +88,7 @@ export class LanSetupDialogComponent {
   private status = viewChild<ElementRef<HTMLElement>>('status')
   auth = inject(AuthService)
   country = computed(() => this.auth.countryName(this.auth.session()?.country ?? ''))
-  inventory = input.required<() => Device[]>()
+  inventory = input.required<() => Entry[]>()
   closed = output<boolean>()
   setup = signal<LanSetup | null>(null)
 
@@ -98,14 +100,18 @@ export class LanSetupDialogComponent {
       // Sample the revision when the cards receive their new rows.
       revision: untracked(() => this.auth.session()?.revision),
     }),
-    computation: ({ devices, revision }, previous): Device[] => {
+    computation: ({ devices, revision }, previous): Entry[] => {
       if (!previous || previous.source.revision === revision) return devices
       const original = previous.value
       if (original.length !== devices.length) return devices
       const fields: (keyof Device)[] = [
         'did', 'model', 'spec_type', 'pid', 'parent_id', 'uid', 'mac', 'name', 'isOnline', 'lanControl',
       ]
-      const same = original.every((old, i) => fields.every((key) => old[key] === devices[i][key]))
+      // A new card temporarily has no reading. Compare the actual inventory,
+      // keeping the original offline exclusions for this opening.
+      const same = original.every(({ device }, i) =>
+        fields.every((key) => device[key] === devices[i].device[key])
+      )
       return same ? original : devices
     },
   })
@@ -119,8 +125,11 @@ export class LanSetupDialogComponent {
       const dialog = this.dialog().nativeElement
       untracked(() => {
         if (this.setup()) return this.close(false, true)
+        const lights = devices.map(({ device, offline }) =>
+          offline ? { ...device, isOnline: false } : device
+        )
         this.setup.set(
-          new LanSetup(devices, this.mi, this.queue, () => dialog.open && this.selection() === devices)
+          new LanSetup(lights, this.mi, this.queue, () => dialog.open && this.selection() === devices)
         )
       })
     })

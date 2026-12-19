@@ -6,6 +6,7 @@ import type {
   Device,
   LanControl,
   LightReading,
+  LocalSkip,
   Reading,
   ReadingService,
   Readings,
@@ -119,6 +120,7 @@ function sameSettings(
         .filter((row) => settings.includes(row.hint) || row.control)
         .map((row) => [siid + '-' + row.piid, { label, row }] as const)
     )
+  const route = (data: Snapshot) => (data.local && data.local !== 'Active' ? 'Standby' : data.local)
   const old = controls(before)
   const current = new Map(controls(after))
   if (before.truncated !== after.truncated || !old.length || old.length !== current.size)
@@ -140,7 +142,7 @@ function sameSettings(
       if (JSON.stringify(row.control?.domain) !== JSON.stringify(next.row.control?.domain))
         return false
       // A fan's absolute speed may change during a drag on this route.
-      if (field.hint === 'Speed' && before.local === after.local && !choices.get(key)?.retried)
+      if (field.hint === 'Speed' && route(before) === route(after) && !choices.get(key)?.retried)
         continue
     }
     // Accept the device's readback of our previous choice, e.g. a mode change.
@@ -187,6 +189,29 @@ function showing(device: Device, data: Snapshot, choices: ReadonlyMap<string, Ch
 // The light stores this value but shows another mode.
 const unshown = (field: Field) => field.idle || remembered(field)
 
+const skipped: Record<LocalSkip, string> = {
+  NoSpec: 'No matching local specification.',
+  SpecUnavailable: 'Couldn’t load the specification. Retry status.',
+  Unverified: 'Couldn’t verify the specification. Retry status.',
+  CloudActions: 'Auto keeps actions on Xiaomi Cloud.',
+  CloudLight: 'Auto keeps Yeelight controls on Xiaomi Cloud.',
+  NoProperties: 'No supported local readings.',
+  TooManyProperties: 'The report exceeds 18 fields.',
+  Text: 'Local reads don’t support text fields.',
+  NoDisplay: 'No recognized local readings.',
+}
+
+function hasValue(data: Snapshot) {
+  return (
+    data.services.some((s) => s.properties.some((p) => p.state.kind === 'Value')) ||
+    !!data.lights?.some((p) => p.state.kind === 'Value')
+  )
+}
+
+function offlineRow(data: Snapshot) {
+  return data.services.some((s) => s.properties.some((p) => p.state.kind === 'Offline'))
+}
+
 export class DeviceControls {
   readings = signal<Readings | null | undefined>(undefined)
   lan = signal<LanControl | null>(null)
@@ -206,7 +231,7 @@ export class DeviceControls {
   locked = computed(
     () =>
       this.group ||
-      !this.online ||
+      !this.canRead ||
       this.manual() ||
       this.refreshingDevice() ||
       this.exclusive() ||
@@ -222,7 +247,7 @@ export class DeviceControls {
   view = computed(() => {
     const read = this.readings()
     if (read && !this.pending()) return this.reported()
-    const data = read === undefined && this.online ? this.recall() : read
+    const data = read === undefined && this.canRead ? this.recall() : read
     return data?.kind === 'Available'
       ? present(this.device, data, showing(this.device, data, this.choices()))
       : null
@@ -232,16 +257,84 @@ export class DeviceControls {
     const data = this.readings()
     return data?.kind === 'Available' ? present(this.device, data) : null
   })
-  // How this bulb was last reached at home, if it can be.
-  local = computed(() => {
+  local = computed(() => this.readings()?.local)
+  localIssue = computed(() => {
+    const local = this.local()
+    if (local === 'Standby') return 'Local read failed. Check the home network.'
+    if (local === 'Cooldown') return 'Local read paused after a failure. Retry shortly.'
+    if (
+      local &&
+      typeof local === 'object' &&
+      typeof local.Skipped === 'string' &&
+      Object.hasOwn(skipped, local.Skipped)
+    )
+      return 'Local read skipped. ' + skipped[local.Skipped]
+    return ''
+  })
+  // A single offline row still rules out a separate Yeelight setup request.
+  cloudOffline = computed(() => {
     const data = this.readings()
-    return data?.kind === 'Available' || data?.kind === 'LanOnly' ? data.local : undefined
+    return data?.kind === 'Offline' || (data?.kind === 'Available' && offlineRow(data))
+  })
+  incomplete = computed(() => {
+    const data = this.readings()
+    if (data?.kind !== 'Available') return ''
+    if (data.batchFailed) return 'Read interrupted. Values are read-only.'
+    return this.cloudOffline() ? 'Some fields offline. Values are read-only.' : ''
+  })
+  private success = signal<{ time: string; stamp: GrantStamp } | null>(null)
+  lastRead = computed(() => {
+    const last = this.success()
+    return last?.stamp.current() ? last.time : null
+  })
+  answered = computed(() => {
+    const data = this.readings()
+    return data?.kind === 'Available' && hasValue(data)
+  })
+  status = computed(() => {
+    if (!this.canRead) return this.lanOnly ? 'Unavailable with LAN only' : 'Offline in list'
+    const data = this.readings()
+    if (data === undefined) return 'Checking…'
+    if (!data) return 'Couldn’t get device status.'
+    switch (data.kind) {
+      case 'Available':
+        if (!this.answered()) {
+          if (
+            !data.services.some((s) => s.properties.length) &&
+            !data.lights?.length &&
+            this.reported()?.actions.length
+          )
+            return 'Cloud actions only'
+          return 'No values reported'
+        }
+        return data.local === 'Active' ? 'Local' : 'Xiaomi Cloud'
+      case 'Offline':
+        return this.device.isOnline ? 'Offline' : 'Offline in list'
+      case 'LanOnly':
+        return 'Unavailable with LAN only'
+      case 'ReadFailed':
+        return 'Cloud read failed'
+      case 'NoSpec':
+        return 'No matching specification'
+      case 'Unsupported':
+        return 'No supported readings or actions'
+      case 'SpecUnavailable':
+        return 'Couldn’t load the specification'
+      case 'Stale':
+        return 'Refresh needed'
+      case 'Renewed':
+        return 'Session renewed. Refresh to continue.'
+      case 'Busy':
+        return 'Device busy. Try again shortly.'
+      default:
+        return 'Status unavailable'
+    }
   })
   // Nothing to control now, and a read already found that or is pointless.
   offline = computed(() => {
     const data = this.readings()
     return (
-      !this.online ||
+      !this.canRead ||
       data?.kind === 'Offline' ||
       (this.lanOnly && data !== undefined && data?.kind !== 'Available')
     )
@@ -252,8 +345,8 @@ export class DeviceControls {
   get lanOnly() {
     return this.mi.auth.lanOnly()
   }
-  // Whether a read can succeed. With LAN only, the cloud's word does not count.
-  get online() {
+  // Permission to try a read says nothing about whether the device answered.
+  get canRead() {
     return answersAtHome(this.device) || (!this.lanOnly && this.device.isOnline)
   }
   // The setting on the light itself is read and changed through the cloud.
@@ -283,8 +376,9 @@ export class DeviceControls {
     return (
       this.stale() ||
       data === null ||
-      (data?.kind === 'Available' && data.verifySpec) ||
-      ['Busy', 'Renewed', 'SpecUnavailable', 'Stale'].includes(data?.kind ?? '') ||
+      (data?.kind === 'Available' && (data.verifySpec || !!this.incomplete())) ||
+      (data?.kind === 'Offline' && this.device.isOnline) ||
+      ['Busy', 'Renewed', 'SpecUnavailable', 'Stale', 'ReadFailed'].includes(data?.kind ?? '') ||
       data?.kind === 'LanOnly' ||
       (data?.kind !== 'Available' && lan && lan.kind !== 'Available')
     )
@@ -371,6 +465,7 @@ export class DeviceControls {
     this.stop()
     this.stale.set(false)
     this.queue.forget(this.device.did)
+    this.success.set(null)
     this.readings.set(undefined)
     this.lan.set(null)
     this.message.set(notice)
@@ -540,7 +635,7 @@ export class DeviceControls {
     const background = mode === 'renew'
     const confirm = mode === 'confirm'
     if (confirm !== this.pending() || this.working() || this.manual()) return
-    if (!this.online || !this.inView()) return
+    if (!this.canRead || !this.inView()) return
     this.cancel?.()
     this.cancelLan?.()
     if (!confirm) this.dropEdit()
@@ -615,8 +710,9 @@ export class DeviceControls {
   }
 
   private install(result: Readings | null, stamp: GrantStamp, live: () => boolean) {
+    const received = new Date()
     const publish = () => {
-      if (live() && !this.unread) this.publish(result, stamp)
+      if (live() && !this.unread && stamp.current()) this.publish(result, stamp, received)
     }
     if (!this.edit) return publish()
     // Never replace a field under the pointer or an open picker.
@@ -625,14 +721,32 @@ export class DeviceControls {
     this.timer = setTimeout(() => this.cancelEdit(), stamp.remaining())
   }
 
-  private publish(result: Readings | null, stamp: GrantStamp) {
+  private publish(result: Readings | null, stamp: GrantStamp, received: Date) {
     const offline =
-      result?.kind === 'Offline' ||
-      (result?.kind === 'Available' &&
-        result.services.some((service) =>
-          service.properties.some((row) => row.state.kind === 'Offline')
-        ))
-    const data: Readings | null = offline ? { kind: 'Offline' } : result
+      result?.kind === 'Offline' || (result?.kind === 'Available' && offlineRow(result))
+    const answered = result?.kind === 'Available' && hasValue(result)
+    if (answered) this.success.set({ time: received.toLocaleString(), stamp })
+    // Never keep controls from an incomplete view, even if a malformed reply includes them.
+    let data = result
+    if (result?.kind === 'Available' && (offline || result.batchFailed)) {
+      data =
+        offline && !answered
+          ? {
+              kind: 'Offline',
+              local: result.local === 'Active' ? undefined : result.local,
+              omitted: result.omitted,
+              unavailableActions: result.unavailableActions,
+            }
+          : {
+              ...result,
+              services: result.services.map((s) => ({
+                ...s,
+                actions: [],
+                properties: s.properties.map((p) => ({ ...p, control: undefined })),
+              })),
+              lights: result.lights?.map((p) => ({ ...p, control: undefined })),
+            }
+    }
     this.stamp = stamp
     this.revision = stamp.revision
     this.grants.clear()
@@ -670,6 +784,7 @@ export class DeviceControls {
     this.retire()
     this.unread = false
     this.queue.forget(this.device.did)
+    this.success.set(null)
     this.readings.set({ kind: 'Renewed' })
     this.forgetLan()
     this.lanWanted = false
@@ -687,7 +802,7 @@ export class DeviceControls {
       this.checkingLan() ||
       this.edit ||
       this.readings() === undefined ||
-      this.readings()?.kind === 'Offline' ||
+      this.cloudOffline() ||
       !(this.lanWanted || (this.needsLanRenewal() && due))
     )
       return
@@ -715,7 +830,13 @@ export class DeviceControls {
           this.revision = undefined
           this.forgetLan()
           if (this.renewals++) this.expired()
-          else this.retire()
+          else {
+            this.retire()
+            this.queue.forget(this.device.did)
+            this.success.set(null)
+            this.readings.set(undefined)
+            this.unread = true
+          }
           return
         }
         this.renewals = 0
@@ -1039,7 +1160,7 @@ export class DeviceControls {
   }
 
   private send(label: string, operation: () => Promise<WriteResult | ActionResult>, lan = false) {
-    if (this.group || !this.inView() || this.busy() || !this.online) return
+    if (this.group || !this.inView() || this.busy() || !this.canRead) return
     if ((lan ? (this.lanStamp?.remaining() ?? 0) : this.remaining()) <= 0) {
       this.message.set('Updating settings. Choose again when ready.')
       this.refresh()

@@ -877,7 +877,8 @@ describe('a bulb that answers at home', () => {
     const data = host.querySelector('.device-data')!
     const details = host.querySelector('details')!
     const refresh = host.querySelector<HTMLButtonElement>('[aria-label="Refresh reported values"]')!
-    expect(data.textContent).toContain('Xiaomi Cloud (local unavailable)')
+    expect(data.textContent).toContain('Xiaomi Cloud')
+    expect(data.textContent).toContain('Local read failed')
     expect(details.open).toBe(false)
     house.home = true
     house.set({ Brightness: 32 })
@@ -886,7 +887,7 @@ describe('a bulb that answers at home', () => {
     await advance()
     expect(details.open).toBe(false)
     expect(data.textContent).toContain('Local (miIO)')
-    expect(data.textContent).not.toContain('local unavailable')
+    expect(data.textContent).not.toContain('Local read failed')
     expect(details.textContent).toContain('32%')
     details.open = true
     house.home = false
@@ -1195,7 +1196,7 @@ describe('a bulb that answers at home', () => {
       expect(house.sent).toEqual([])
       expect(house.setProperty).not.toHaveBeenCalled()
       expect(text()).toContain('Unavailable')
-      expect(text()).toContain('Can’t read this device on the home network')
+      expect(text()).toContain('Local read failed')
       expect(card().message()).toContain('not sent')
       const reads = house.reads.length
       button('Retry status')!.click()

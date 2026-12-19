@@ -37,10 +37,13 @@ impl Hub {
         plan: &Plan,
         refresh: bool,
         current: impl Fn() -> bool,
-    ) -> Option<Readings> {
+    ) -> Result<Readings, Local> {
         let valid = || current() && plan.current(catalog, target);
-        if !self.begin_read(a, refresh) || !valid() {
-            return None;
+        if !self.begin_read(a, refresh) {
+            return Err(Local::Cooldown);
+        }
+        if !valid() {
+            return Err(Local::Skipped(miio::miot::local::Skip::Unverified));
         }
         let rows = match Peer::open(self.network.as_ref(), a, Protocol::Miot).await {
             Some(peer) => peer.properties(plan, target, valid).await,
@@ -48,12 +51,13 @@ impl Hub {
         };
         let Some(rows) = rows else {
             self.failed(a);
-            return None;
+            return Err(Local::Standby);
         };
         if !valid() {
-            return None;
+            return Err(Local::Standby);
         }
         self.publish_properties(a, target, catalog, plan, rows)
+            .ok_or(Local::Standby)
     }
 
     fn publish_properties(

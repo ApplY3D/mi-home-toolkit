@@ -27,6 +27,11 @@ import { IconComponent } from '../icon/icon.component'
       (ngSubmit)="login()"
       [formGroup]="form"
     >
+      @if (!auth.supportsSavedAccounts) {
+        <p class="secondary">
+          Browser sign-in requires a trusted proxy at <code>http://localhost:1304</code>.
+        </p>
+      }
       @if (!auth.qr() && auth.supportsSavedAccounts && auth.accounts().length) {
         <fieldset
           class="flex min-w-0 flex-col gap-2"
@@ -177,7 +182,7 @@ import { IconComponent } from '../icon/icon.component'
                 "
                 (change)="setupLan.set(setup.checked)"
               />
-              Set up LAN control after sign-in
+              Set up Yeelight LAN control via Xiaomi Cloud
             </label>
             <app-help-tip label="About LAN control setup" tipId="setup-tip">
               After sign-in, pick the lights to turn it on for. Nothing changes until

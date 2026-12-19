@@ -102,31 +102,20 @@ import { PropertyControlComponent } from './property-control.component'
           (run)="card.invoke(service, $event)"
         />
       }
-      @if (view.snapshot.verifySpec) {
+      @if (view.snapshot.verifySpec && !card.incomplete()) {
         <p>Read-only. Refresh to verify controls.</p>
       }
       @if (expanded() && !view.sections.length && !view.actions.length) {
         <p>See Device info for reported values.</p>
       }
-    } @else if (card.online && !view) {
-      @if (card.busy() || data === undefined) {
-        <p role="status" class="secondary">Checking…</p>
-      } @else if (data?.kind === 'LanOnly') {
-        <p role="status">
-          {{
-            data.local === 'Standby'
-              ? 'Can’t read this device on the home network.'
-              : 'Local control is unavailable for this device.'
-          }}
-        </p>
-      } @else if (data && data.kind !== 'Available') {
-        @if (
-          !card.group && (!card.hasLan || (data.kind !== 'NoSpec' && data.kind !== 'Unsupported'))
-        ) {
-          <p role="status">{{ messages[data.kind] }}</p>
-        }
-      } @else {
-        <p role="alert">Couldn’t get device status.</p>
+    }
+    @if (card.incomplete()) {
+      <p role="status">{{ card.incomplete() }}</p>
+    } @else if (
+      data?.kind === 'LanOnly' || data?.kind === 'Offline' || data?.kind === 'ReadFailed'
+    ) {
+      @if (card.localIssue()) {
+        <p role="status">{{ card.localIssue() }}</p>
       }
     }
     @if (!expanded() && card.showLanOnCard) {
@@ -177,13 +166,4 @@ export class DeviceReadingsComponent {
   granted = granted
   fixedWidth = fixedWidth
   shortcutLabel = shortcutLabel
-  messages = {
-    Stale: 'Settings unavailable. Refresh to check again.',
-    SpecUnavailable: 'Couldn’t load controls.',
-    Renewed: 'Session renewed. Refresh to continue.',
-    Busy: 'Device busy. Try again shortly.',
-    Offline: 'Device offline.',
-    NoSpec: 'No matching controls.',
-    Unsupported: 'No supported controls.',
-  }
 }
