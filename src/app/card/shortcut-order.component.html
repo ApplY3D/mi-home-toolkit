@@ -18,7 +18,7 @@
   <h2 tabindex="-1">
     Edit card<small>{{ device.name }}</small>
   </h2>
-  <button type="button" class="btn btn-primary" (click)="saved.emit(choice())">Done</button>
+  <button type="button" class="btn btn-primary" (click)="done()">Done</button>
 </div>
 <div class="shortcut-preview">
   <p class="secondary mb-1.5">Preview</p>
@@ -116,16 +116,18 @@
           }
           @for (field of section.fields; track field.key) {
             @let at = position(field);
+            @let power = field.hint === 'Power';
+            @let text = power ? 'On/off' : field.label;
             <button
               class="flex min-h-[48px] w-full items-center gap-2.5 px-3 text-start hover:bg-base-200"
               type="button"
               role="checkbox"
-              [attr.aria-label]="label(field)"
+              [attr.aria-label]="power ? text + ' · ' + label(field) : label(field)"
               [attr.aria-checked]="at >= 0"
               (click)="toggle(field)"
             >
               <span class="checkbox" aria-hidden="true" [attr.aria-checked]="at >= 0"></span>
-              {{ field.hint === 'Power' ? 'On/off' : field.label }}
+              {{ text }}
               @if (at >= 0) {
                 <small class="ml-auto">{{ at + 1 }}</small>
               }
@@ -222,19 +224,12 @@
   @if (choice() !== null) {
     <button type="button" class="btn btn-ghost" (click)="reset()">Reset to default</button>
   }
-  <span class="secondary">
-    @switch (lifetime()) {
-      @case ('saved') {
-        Saved for this account on this computer
-      }
-      @case ('failed') {
-        Could not save on this computer. Kept until you sign out
-      }
-      @default {
-        Kept until you sign out
-      }
-    }
-  </span>
+  <span class="secondary" aria-live="polite">{{ status() }}</span>
+  @if (unsaved()) {
+    <button type="button" class="btn btn-sm" (click)="save()">
+      {{ lifetime() === 'failed' ? 'Try again' : 'Save' }}
+    </button>
+  }
 </div>
 <p class="sr-only">Select a shortcut, then use the arrow keys to move it or Delete to remove it.</p>
 <p role="status" class="sr-only">{{ announcement }}</p>

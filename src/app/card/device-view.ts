@@ -3,12 +3,25 @@ import type { ActionControl, Device, LightReading, Reading, Readings } from '../
 export type Field = {
   key: string
   label: string
+  // The row to paint, which can carry a pending choice.
   row: Reading | LightReading
+  // The row as reported. Layout and grants follow this one.
+  reported: Reading | LightReading
   unit: string
   hint?: Reading['hint']
   channel?: string
   service?: number
+  // Painted as off.
   off?: boolean
+  // Its light is off or changing to or from off, so it has no live control.
+  passive?: boolean
+  // A stored color the light is not showing, e.g. in white light mode.
+  idle?: boolean
+  // A Yeelight setting that is granted again once its light is on.
+  asleep?: boolean
+  sleepRange?: { min: number; max: number }
+  text?: string
+  panelOnly?: boolean
 }
 
 const names = {
@@ -97,8 +110,8 @@ export function supportsLan(device: Device) {
   return device.lanControl === true && !isGroup(device)
 }
 
-function switchValue(field: Field) {
-  const state = field.row.state
+function switchValue(field: Field, row = field.row) {
+  const state = row.state
   return state?.kind === 'Value' && typeof state.value === 'boolean' ? state.value : undefined
 }
 
@@ -111,8 +124,14 @@ export function granted(field: Field) {
   )
 }
 
+// Yeelight grants its light settings only while that light is on. Keep each
+// row in place, without a control, until the light reports on again.
+export function sleeping(field: Field) {
+  return !!field.asleep
+}
+
 export function fixedWidth(field: Field) {
-  const kind = field.row.control?.domain.kind
+  const kind = sleeping(field) && field.hint === 'Rgb' ? 'Rgb' : field.row.control?.domain.kind
   return kind === 'Rgb' || kind === 'Choice'
 }
 
@@ -140,6 +159,13 @@ export function resolveLayout(layout: Layout, candidates: Field[]) {
 }
 
 type Snapshot = Extract<Readings, { kind: 'Available' }>
+
+// Mode labels with recorded evidence, per model. Extend only with evidence.
+const modeModels = new Set(['yeelink.light.color5'])
+const lightModes = new Map([
+  ['Day', 'white'],
+  ['Color', 'color'],
+])
 
 // Keep group views independent of the presence of any stray grants or private rows.
 function groupReport(data: Snapshot): Snapshot {
@@ -182,7 +208,7 @@ function switchSummary(switches: Field[]) {
     .join(', ')
 }
 
-function sectionsFor(device: Device, snapshot: Snapshot) {
+function sectionsFor(device: Device, snapshot: Snapshot, painted: Painted) {
   const lamp = device.model === 'yeelink.light.lamp15'
   const ambient = snapshot.lights?.some((row) => row.field.startsWith('Background'))
   const sections: { id: number | 'main' | 'ambient'; name: string; fields: Field[] }[] = []
@@ -224,7 +250,8 @@ function sectionsFor(device: Device, snapshot: Snapshot) {
               : undefined,
         unit: suffix(row.unit),
         hint,
-        row,
+        row: painted.get(row) ?? row,
+        reported: row,
       })
     }
     if (fields.length)
@@ -255,32 +282,73 @@ function sectionsFor(device: Device, snapshot: Snapshot) {
       key: row.field,
       label: names[hint],
       hint,
-      row,
+      row: painted.get(row) ?? row,
+      reported: row,
       unit: lightUnit(row),
       channel,
     })
   }
   for (const section of sections) {
     section.fields.sort((a, b) => rank(a) - rank(b))
+    // Verified Yeelight color bulbs report a white (spec "Day") or color
+    // light mode beside both of its controls. The controls already show it.
+    // Any other model or mode value, e.g. Night, stays visible verbatim.
+    const mode = section.fields.find((f) => f.hint === 'Mode' && !f.reported.control)
+    const state = mode?.reported.state
+    const choice = state?.kind === 'Value' ? lightModes.get(state.choice?.trim() ?? '') : undefined
+    const one = (hint: Field['hint']) => section.fields.filter((f) => f.hint === hint).length === 1
+    if (mode && choice && modeModels.has(device.model) && one('Rgb') && one('Temperature')) {
+      // Without controls, the mode is the only explanation left.
+      mode.panelOnly = !snapshot.verifySpec
+      if (choice === 'white') mode.text = 'White'
+      // The last pending color or warmth decides what the light will show.
+      const last = [...painted.keys()]
+        .map((row) => section.fields.find((f) => f.reported === row)?.hint)
+        .filter((hint) => hint === 'Rgb' || hint === 'Temperature')
+        .at(-1)
+      for (const field of section.fields)
+        if (field.hint === 'Rgb') field.idle = last ? last !== 'Rgb' : choice === 'white'
+    }
     // Only the same service (or the same explicit Yeelight channel) can
     // put an adjustment to sleep. An aggregate switch is not evidence.
+    // A main Yeelight field shares a sole MIoT switch.
     const power = section.fields.filter((f) => f.hint === 'Power')
-    if (power.length !== 1 || switchValue(power[0]) !== false) continue
+    if (power.length !== 1) continue
+    const off = switchValue(power[0]) === false
+    const asleep = switchValue(power[0], power[0].reported) === false
+    if (!off && !asleep) continue
     for (const field of section.fields) {
+      const main = 'field' in field.reported && !field.key.startsWith('Background') && !lamp
       if (
-        field.service === power[0].service &&
+        (field.service === power[0].service || (main && field.service === undefined)) &&
         (field.hint === 'Brightness' || field.hint === 'Temperature' || field.hint === 'Rgb')
-      )
-        field.off = true
+      ) {
+        field.off = off
+        field.passive = true
+        field.asleep =
+          asleep &&
+          'field' in field.reported &&
+          !field.reported.control &&
+          field.reported.state.kind === 'Value' &&
+          !snapshot.verifySpec &&
+          granted(power[0])
+        // Sleeping Yeelight rows keep the value but have no write grant.
+        // Mirror LightField::domain for display while power is pending.
+        if (field.asleep && field.hint === 'Brightness') field.sleepRange = { min: 1, max: 100 }
+        if (field.asleep && field.hint === 'Temperature')
+          field.sleepRange = { min: lamp ? 2700 : 1700, max: 6500 }
+      }
     }
   }
   return { sections, multiple }
 }
 
-export function present(device: Device, data: Snapshot) {
+type Painted = Map<Reading | LightReading, Reading | LightReading>
+
+export function present(device: Device, data: Snapshot, painted: Painted = new Map()) {
   const group = isGroup(device)
   const snapshot = group ? groupReport(data) : data
-  const { sections, multiple } = sectionsFor(device, snapshot)
+  const { sections, multiple } = sectionsFor(device, snapshot, painted)
   const fields = sections.flatMap((section) => section.fields)
   const switches = fields.filter(
     (f) => f.hint === 'Power' || f.row.control?.domain.kind === 'Toggle'
@@ -295,14 +363,16 @@ export function present(device: Device, data: Snapshot) {
     primary[0].row.control?.domain.kind === 'Toggle'
       ? primary[0]
       : undefined
-  const shortcuts = fields.filter((f) => f !== power && granted(f))
+  const shortcuts = fields.filter((f) => f !== power && (granted(f) || (!group && sleeping(f))))
   const paired = shortcuts.filter((f) => f.hint === 'Brightness' || f.hint === 'Power')
   const defaults: Layout = (
     (multiple || switches.length > 1) && paired.length
       ? paired
       : [...shortcuts].sort((a, b) => Number(b.hint === 'Rgb') - Number(a.hint === 'Rgb'))
   ).map(({ key }) => ({ key }))
-  const facts = fields.filter((f) => !granted(f) && !switches.includes(f))
+  const facts = fields.filter(
+    (f) => !shortcuts.includes(f) && f !== power && !switches.includes(f) && !f.panelOnly
+  )
   const actions = snapshot.services.filter((s) => s.actions?.some((a) => a.ticket))
   const direct = actions.filter((s) => s.actions?.every(immediate))
   let summary = switchSummary(switches)

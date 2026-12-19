@@ -110,12 +110,12 @@ import { supportsLan } from '../card/device-view'
         </div>
       }
       <div class="device-grid" [attr.aria-busy]="devicesQuery.isFetching()">
-        @for (device of devicesQuery.data(); track device.did) {
+        @for (entry of devices(); track entry.did) {
           <app-device
             class="min-w-0"
             [inert]="devicesQuery.isFetching() || lanOpen()"
-            [device]="device"
-            [manual]="lanOpen() || commands.pendingDevices().includes(device.did)"
+            [device]="entry.device"
+            [manual]="lanOpen() || commands.pendingDevices().includes(entry.did)"
             (executeCommand)="executeCommandForDevice.set($event)"
           />
         } @empty {
@@ -139,7 +139,7 @@ import { supportsLan } from '../card/device-view'
       #commands
       [services]="commandCard()?.controls()?.view()?.snapshot?.services"
       [blocked]="
-        devicesQuery.isFetching() || !commandCard() || !!commandCard()?.controls()?.working()
+        devicesQuery.isFetching() || !commandCard() || !!commandCard()?.controls()?.rawBlocked()
       "
       [(device)]="executeCommandForDevice"
       (started)="commandCard()?.controls()?.invalidate()"
@@ -164,6 +164,7 @@ class DeviceListComponent {
 
   miService = inject(MiService)
   authService = inject(AuthService)
+  private queue = inject(ReadQueue)
 
   deviceComponents = viewChildren(DeviceComponent)
 
@@ -201,8 +202,12 @@ class DeviceListComponent {
     else this.lanButton()?.nativeElement.focus()
   }
 
+  // A card's own read can find a device offline after the list was made.
   onlineCount = computed(
-    () => this.deviceComponents().filter((card) => card.currentDevice()?.isOnline).length
+    () =>
+      this.deviceComponents().filter(
+        (card) => card.currentDevice()?.isOnline && card.controls()?.readings()?.kind !== 'Offline'
+      ).length
   )
 
   devicesQuery = injectQuery(() => ({
@@ -211,10 +216,22 @@ class DeviceListComponent {
     refetchOnWindowFocus: !this.lanRequested(),
     refetchOnReconnect: !this.lanRequested(),
     networkMode: 'always',
-    queryFn: () => this.miService.getDevices(),
+    queryFn: async () => {
+      const devices = await this.miService.getDevices()
+      this.queue.prune(devices)
+      return devices
+    },
     staleTime: 1000 * 60 * 10,
     structuralSharing: false,
   }))
+
+  // A repeated identity is ambiguous. Show one unavailable card for it.
+  devices = computed(() => {
+    const devices = new Map<string, Device | null>()
+    for (const device of this.devicesQuery.data() ?? [])
+      devices.set(device.did, devices.has(device.did) ? null : device)
+    return Array.from(devices, ([did, device]) => ({ did, device }))
+  })
 
   // Only inventory refreshes replace the devices held by setup. Status
   // reads share its queue and can finish without changing the selection.

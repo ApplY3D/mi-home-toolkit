@@ -48,6 +48,10 @@ app-device-list {
   background: var(--device-fill);
   color: var(--device-ink);
 }
+.device-offline {
+  opacity: 0.45;
+  filter: grayscale(1);
+}
 .device-name {
   display: flex;
   gap: 2px;
@@ -413,6 +417,7 @@ app-shortcut-order > .shortcut-preview {
 .channel-off::before,
 .channel-off .swatch {
   opacity: 0.35;
+  cursor: auto;
 }
 .channel-off.warm-track {
   background: var(--color-base-200);

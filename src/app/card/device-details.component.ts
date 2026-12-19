@@ -43,7 +43,7 @@ export class DeviceDetailsComponent {
   private slow?: ReturnType<typeof setTimeout>
   private destroy = inject(DestroyRef)
   report = computed(() => {
-    const view = this.card().view()
+    const view = this.card().reported()
     return {
       services: view?.snapshot.services.filter((service) => service.properties.length) ?? [],
       lights:

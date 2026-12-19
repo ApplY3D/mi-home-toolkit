@@ -82,8 +82,11 @@ export class Layouts {
   // Explicit resets are kept as null so they also hide a saved choice.
   private memory = new Map<string, Entry | null>()
   private saved = signal(new Set<string>())
-  // Cards whose last write failed. Their choice lasts for this sign-in only.
-  private failed = signal(new Set<string>())
+  // Choices, including resets, that last for this sign-in only. A later
+  // account list never saves them on its own.
+  private unsaved = signal(new Map<string, 'session' | 'failed'>())
+  // Every card reads the same profile, so parse it again only when it changed.
+  private parsed = { raw: null as string | null, cards: new Map<string, Entry>() }
   // The saved account's profile when this sign-in began. A renewal that cannot
   // keep the account saved drops the session's profile, not its layouts.
   private origin: string | null = null
@@ -109,6 +112,12 @@ export class Layouts {
     return hash(this.identity(scope), scope.model, scope.spec ?? '')
   }
 
+  private read(profile: string) {
+    const raw = this.storage()?.getItem(prefix + profile) ?? null
+    if (raw !== this.parsed.raw) this.parsed = { raw, cards: parse(raw) }
+    return this.parsed.cards
+  }
+
   private durable(profile: string | null): profile is string {
     return !!profile && this.saved().has(profile)
   }
@@ -116,7 +125,7 @@ export class Layouts {
   // Call only for a new sign-in or sign-out, never a renewal or server switch.
   begin(profile: string | null) {
     this.memory.clear()
-    this.failed.set(new Set())
+    this.unsaved.set(new Map())
     this.origin = profile
   }
 
@@ -142,10 +151,15 @@ export class Layouts {
   }
 
   /** New choices persist only while the session itself is saved. */
+  savable(scope: Scope) {
+    return this.durable(scope.profile)
+  }
+
+  /** What happened to the current choice, not what a new one would do. */
   lifetime(scope: Scope): Lifetime {
-    if (!this.durable(scope.profile)) return 'session'
+    if (!this.savable(scope)) return 'session'
     const [namespace, card] = this.card(scope)
-    return this.failed().has(namespace + ':' + card) ? 'failed' : 'saved'
+    return this.unsaved().get(namespace + ':' + card) ?? 'saved'
   }
 
   get(scope: Scope): Layout | null {
@@ -155,7 +169,7 @@ export class Layouts {
     const profile = this.identity(scope)
     if (entry === undefined && this.durable(profile)) {
       try {
-        entry = parse(this.storage()?.getItem(prefix + profile) ?? null).get(card)
+        entry = this.read(profile).get(card)
       } catch {
         entry = undefined
       }
@@ -171,26 +185,29 @@ export class Layouts {
       layout: layout.map(({ key, full }) => (full ? { key, full } : { key })),
     }
     this.memory.set(name, entry)
-    const profile = scope.profile
-    if (!this.durable(profile)) return
+    const outcome = this.write(scope.profile, card, entry)
+    if (outcome !== (this.unsaved().get(name) ?? 'saved'))
+      this.unsaved.update((unsaved) => {
+        const next = new Map(unsaved)
+        if (outcome === 'saved') next.delete(name)
+        else next.set(name, outcome)
+        return next
+      })
+  }
+
+  private write(profile: string | null, card: string, entry: Entry | null): Lifetime {
+    if (!this.durable(profile)) return 'session'
     const storage = this.storage()
-    let ok = true
     try {
-      if (!storage) throw new Error('Storage unavailable')
-      const cards = parse(storage.getItem(prefix + profile))
+      if (!storage) return 'failed'
+      const cards = new Map(this.read(profile))
       if (entry) cards.set(card, entry)
       else cards.delete(card)
       if (cards.size) storage.setItem(prefix + profile, JSON.stringify(Object.fromEntries(cards)))
       else storage.removeItem(prefix + profile)
+      return 'saved'
     } catch {
-      ok = false
+      return 'failed'
     }
-    if (ok === this.failed().has(name))
-      this.failed.update((failed) => {
-        const next = new Set(failed)
-        if (ok) next.delete(name)
-        else next.add(name)
-        return next
-      })
   }
 }

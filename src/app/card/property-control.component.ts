@@ -1,7 +1,16 @@
 import { TileFaceComponent, choiceButtons, colors } from './tile-face.component'
-import { Component, computed, input, linkedSignal, output } from '@angular/core'
+import {
+  afterRenderEffect,
+  Component,
+  computed,
+  ElementRef,
+  input,
+  linkedSignal,
+  output,
+  viewChild,
+} from '@angular/core'
 import type { DeviceControls } from './device-controls'
-import { granted, type Field, format, rgbHex, shortcutLabel } from './device-view'
+import { granted, type Field, format, rgbHex, shortcutLabel, sleeping } from './device-view'
 
 @Component({
   selector: 'app-property-control',
@@ -12,8 +21,8 @@ import { granted, type Field, format, rgbHex, shortcutLabel } from './device-vie
     @let title = shortcutLabel(property);
     @let state = property.row.state;
     @let control = property.row.control;
-    @if (property.off && granted(property)) {
-      <div role="img" [attr.aria-label]="title + ' · Off'">
+    @if (property.passive && (granted(property) || sleeping(property))) {
+      <div role="img" [attr.aria-label]="title + ' · ' + (property.off ? 'Off' : 'Turning on')">
         <app-tile-face [field]="property" [panel]="!shortcut()" [wide]="wide()" />
       </div>
     } @else if (state.kind === 'Value' && control && granted(property)) {
@@ -119,7 +128,7 @@ import { granted, type Field, format, rgbHex, shortcutLabel } from './device-vie
               <span>{{ property.channel }}</span>
             }
             <label class="swatch wheel" [attr.title]="'Choose ' + title.toLowerCase()">
-              <i [style.background-color]="rgbHex(state.value)"></i>
+              <i [style.background-color]="property.idle ? null : rgbHex(state.value)"></i>
               <input
                 #color
                 type="color"
@@ -142,8 +151,8 @@ import { granted, type Field, format, rgbHex, shortcutLabel } from './device-vie
               <button
                 type="button"
                 class="swatch"
-                [class.chosen]="preset.rgb === state.value"
-                [attr.aria-pressed]="preset.rgb === state.value"
+                [class.chosen]="!property.idle && preset.rgb === state.value"
+                [attr.aria-pressed]="!property.idle && preset.rgb === state.value"
                 [attr.title]="preset.name"
                 [attr.aria-label]="preset.name + ' · ' + label()"
                 [attr.aria-disabled]="blocked()"
@@ -160,7 +169,8 @@ import { granted, type Field, format, rgbHex, shortcutLabel } from './device-vie
       }
     } @else {
       <div class="flex flex-wrap justify-between gap-1">
-        {{ property.label }} <span class="font-medium">{{ format(property.row) }}</span>
+        {{ property.label }}
+        <span class="font-medium">{{ property.text ?? format(property.row) }}</span>
       </div>
     }
   `,
@@ -172,26 +182,40 @@ export class PropertyControlComponent {
   section = input<string>()
   shortcut = input(false)
   shortcutLabel = shortcutLabel
+  private title = computed(() => shortcutLabel(this.field()))
   card = input.required<DeviceControls>()
-  blocked = computed(() => !!this.field().off || this.card().busy())
+  blocked = computed(() => !!this.field().passive || this.card().locked())
   apply = output<number | boolean>()
   format = format
   rgbHex = rgbHex
   buttons = computed(() => choiceButtons(this.field(), this.shortcut()))
   colors = colors
   granted = granted
+  sleeping = sleeping
   wide = input(false)
-  private colorPress?: Field
+  private colorPress?: Field['reported']
   private gesture?: {
     field: Field
     key?: string
     slider?: HTMLInputElement
     listeners: AbortController
   }
-  draft = linkedSignal(() => {
-    const state = this.field().row.state
-    return state.kind === 'Value' ? state.value : ''
+  // Another field's pending choice repaints this one. Keep a drag in place.
+  draft = linkedSignal<Field, number | string | boolean>({
+    source: this.field,
+    computation: ({ row: { state } }, previous) =>
+      this.gesture && previous ? previous.value : state.kind === 'Value' ? state.value : '',
   })
+  private slider = viewChild<ElementRef<HTMLInputElement>>('slider')
+
+  constructor() {
+    // A reply can restore the report before the binding saw the released value.
+    afterRenderEffect(() => {
+      const slider = this.slider()?.nativeElement
+      const draft = String(this.draft())
+      if (slider && !this.gesture && slider.value !== draft) slider.value = draft
+    })
+  }
 
   private begin(key?: string) {
     if (!this.card().beginEdit(this.cancel)) return
@@ -240,11 +264,11 @@ export class PropertyControlComponent {
   // A press records identity only. It may end elsewhere or span a refresh.
   // Keyboard and assistive clicks can arrive without a pointer press.
   pressColor(event: PointerEvent) {
-    this.colorPress = event.isPrimary && event.button === 0 ? this.field() : undefined
+    this.colorPress = event.isPrimary && event.button === 0 ? this.field().reported : undefined
   }
 
   activateColor(event: MouseEvent) {
-    const current = event.detail === 0 || this.colorPress === this.field()
+    const current = event.detail === 0 || this.colorPress === this.field().reported
     this.colorPress = undefined
     return current && event.button === 0 && !!this.begin()
   }
@@ -344,11 +368,20 @@ export class PropertyControlComponent {
   }
 
   cancel = () => {
-    this.colorPress = undefined
-    this.gesture?.listeners.abort()
-    const slider = this.gesture?.slider
-    this.gesture = undefined
+    const slider = this.release()
     this.card().endEdit(this.cancel)
+    this.reset(slider)
+  }
+
+  private release() {
+    this.colorPress = undefined
+    const slider = this.gesture?.slider
+    this.gesture?.listeners.abort()
+    this.gesture = undefined
+    return slider
+  }
+
+  private reset(slider?: HTMLInputElement) {
     const state = this.field().row.state
     if (state.kind === 'Value') {
       this.draft.set(state.value)
@@ -361,11 +394,18 @@ export class PropertyControlComponent {
   }
 
   // A native picker can emit several changes, even after a refresh.
-  // Consume the activation once, against the exact field it started on.
+  // Consume the activation once, against the exact report it started on.
+  // Choose before ending the gesture, so a read that finished meanwhile
+  // compares the new value.
   private finish(value: number | boolean | string) {
-    const field = this.gesture?.field
-    this.cancel()
-    if (field === this.field()) this.commit(value)
+    const started = this.gesture?.field.reported
+    const slider = this.release()
+    const same = started === this.field().reported
+    const accepted = same && this.commit(value)
+    this.card().endEdit(this.cancel)
+    // A rejected black color keeps its draft for the alert.
+    const black = this.field().row.control?.domain.kind === 'Rgb' && this.draft() === 0
+    if (!accepted && !(same && black)) this.reset(slider)
   }
 
   select(choice: HTMLSelectElement) {
@@ -376,7 +416,8 @@ export class PropertyControlComponent {
   }
 
   preview(input: HTMLInputElement) {
-    if (this.blocked() || this.gesture?.field !== this.field()) input.value = String(this.draft())
+    if (this.blocked() || this.gesture?.field.reported !== this.field().reported)
+      input.value = String(this.draft())
     else {
       this.gesture.slider = input
       this.draft.set(input.valueAsNumber)
@@ -396,24 +437,35 @@ export class PropertyControlComponent {
     this.finish(value)
   }
 
+  // True when the card accepted the value as its pending choice.
   commit(value: number | boolean | string) {
     const { control, state } = this.field().row
-    if (this.blocked() || !control || state.kind !== 'Value') return
+    if (this.blocked() || !control || state.kind !== 'Value') return false
     const domain = control.domain
     if (domain.kind === 'Rgb') this.draft.set(value)
-    if (value === state.value) return
-    if (domain.kind === 'Toggle') {
-      if (typeof value === 'boolean') this.apply.emit(value)
-      return
+    // Two choices can arrive before the next paint.
+    const shown = this.card().choices().get(this.field().key)?.value ?? state.value
+    if (value === shown) {
+      // The light stores this color but shows white. It ignores the same value.
+      if (this.field().idle)
+        this.card().message.set(this.title() + ' · Already stored. Choose another color to switch.')
+      return false
     }
-    if (typeof value !== 'number' || !Number.isSafeInteger(value)) return
-    if (
-      domain.kind === 'Range' &&
-      (value < domain.min || value > domain.max || (value - domain.min) % domain.step !== 0)
-    )
-      return
-    if (domain.kind === 'Choice' && !domain.options.some((o) => o.value === value)) return
-    if (domain.kind === 'Rgb' && (value < 1 || value > 0xffffff)) return
+    if (domain.kind === 'Toggle') {
+      if (typeof value !== 'boolean') return false
+    } else {
+      if (typeof value !== 'number' || !Number.isSafeInteger(value)) return false
+      if (
+        domain.kind === 'Range' &&
+        (value < domain.min || value > domain.max || (value - domain.min) % domain.step !== 0)
+      )
+        return false
+      if (domain.kind === 'Choice' && !domain.options.some((o) => o.value === value)) return false
+      if (domain.kind === 'Rgb' && (value < 1 || value > 0xffffff)) return false
+    }
     this.apply.emit(value)
+    if (this.card().choices().get(this.field().key)?.value === value) return true
+    this.reset()
+    return false
   }
 }

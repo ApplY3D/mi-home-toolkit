@@ -1,6 +1,6 @@
 @let item = device();
 @let group = card().group;
-@let view = card().view();
+@let view = card().reported();
 @if (group) {
   <p class="secondary">
     Groups are view only. The reported state can differ from individual devices.
@@ -106,7 +106,7 @@
     <button
       type="button"
       aria-haspopup="dialog"
-      [attr.aria-disabled]="card().working()"
+      [attr.aria-disabled]="card().rawBlocked()"
       (click)="raw.emit()"
     >
       <app-icon class="size-[20px]" icon="terminal" />

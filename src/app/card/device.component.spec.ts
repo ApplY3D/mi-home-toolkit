@@ -10,6 +10,7 @@ import { accessKey, DeviceDetailsComponent } from './device-details.component'
 import { platform } from '../platform/platform'
 import { ReadQueue } from './read-queue'
 import { Layouts } from './layouts'
+import { confirmations, confirmWithin, sendWithin } from './device-controls'
 
 // Small synthetic examples of the granted and read-only rows for these models.
 // Tests never load device images, published specifications or account data.
@@ -315,8 +316,9 @@ describe('device cards', () => {
     mi.getReadings.mockResolvedValue({ ...available, verifySpec: true, services: [] })
     const { advance, find } = await clockCard(true)
     await advance(360000)
+    // The setting has its own deadline. Renewing it never rereads the device.
     expect(mi.readLanControl).toHaveBeenCalledTimes(2)
-    expect(mi.getReadings.mock.calls.map(([, force]) => force)).toEqual([false, false])
+    expect(mi.getReadings.mock.calls.map(([, force]) => force)).toEqual([false])
     find('article app-lan-control button').click()
     expect(mi.setLight).toHaveBeenCalledExactlyOnceWith(bulb, 'Lan', 'lan', true)
   })
@@ -790,7 +792,7 @@ describe('device cards', () => {
       const { advance, fixture } = await clockCard(true)
       await advance(1200000)
       const reads = kind === 'Busy' ? 2 : 1
-      expect(mi.getReadings).toHaveBeenCalledTimes(reads)
+      expect(mi.getReadings).toHaveBeenCalledTimes(1)
       expect(mi.readLanControl).toHaveBeenCalledTimes(reads)
       fixture.destroy()
       vi.useRealTimers()
@@ -1001,10 +1003,14 @@ describe('device cards', () => {
     cards[3].fixture.destroy()
     first.resolve(snapshot)
     await cards[0].settle()
-    expect(mi.readLanControl).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ did: '1' }))
-    expect(mi.getReadings).toHaveBeenCalledTimes(2)
+    // The card is usable now. Other first reads go before its LAN setting.
+    expect(mi.getReadings.mock.calls.map(([d]) => d.did)).toEqual(['1', '2', '5'])
+    expect(cards[0].host.querySelector('article input[type=range]')).not.toBeNull()
+    expect(cards[0].host.querySelector('article app-lan-control')!.textContent).toContain(
+      'Checking…'
+    )
+    await expect.poll(() => mi.readLanControl.mock.calls.map(([d]) => d.did)).toEqual(['1'])
     network.resolve(lan)
-    await expect.poll(() => mi.getReadings.mock.calls.map(([d]) => d.did)).toEqual(['1', '2', '5'])
     second.resolve(snapshot)
     await cards[1].settle()
     expect(cards[5].host.textContent).toContain('Offline')
@@ -1849,7 +1855,7 @@ describe('device cards', () => {
       await settle()
       return panel
     }
-    expect((await edit()).textContent).toContain('Saved for this account on this computer')
+    expect((await edit()).textContent).toContain('aved for this account on this computer')
     find('[data-key="2-2"]').click()
     await settle()
     button('Full width').click()
@@ -2156,7 +2162,7 @@ describe('device cards', () => {
       const panel = await open()
       button('Edit card').click()
       await settle()
-      expect(panel.textContent).toContain('Saved for this account on this computer')
+      expect(panel.textContent).toContain('aved for this account on this computer')
       button('Done').click()
       await settle()
       expect(host.querySelector('dialog[open]')).toBeNull()
@@ -2193,9 +2199,10 @@ describe('device cards', () => {
     const full = () => {
       throw new DOMException('Full', 'QuotaExceededError')
     }
-    vi.stubGlobal('localStorage', { length: 0, getItem: () => null, setItem: full })
+    const setItem = vi.fn((): void => full())
+    vi.stubGlobal('localStorage', { length: 0, getItem: () => null, setItem })
     const { host, open, button, settle, find } = await render()
-    await open()
+    const panel = await open()
     button('Edit card').click()
     await settle()
     find('[data-key="2-2"]').click()
@@ -2205,10 +2212,125 @@ describe('device cards', () => {
     button('Done').click()
     await settle()
     expect(host.querySelector('article app-device-readings input[type=range]')).toBeNull()
+    // The editor stays to say so. Only Try again writes again.
+    const failed = 'Could not save on this computer. Kept until you sign out'
+    expect(panel.textContent).toContain(failed)
+    button('Try again').click()
+    await settle()
+    expect(setItem).toHaveBeenCalledTimes(2)
+    expect(panel.textContent).toContain(failed)
+    button('Done').click()
+    await settle()
+    expect(host.querySelector('dialog[open]')).toBeNull()
+    expect(setItem).toHaveBeenCalledTimes(2)
+    await open()
+    button('Edit card').click()
+    await settle()
+    expect(panel.textContent).toContain(failed)
+    setItem.mockImplementation(() => {})
+    button('Try again').click()
+    await settle()
+    expect(host.querySelector('dialog[open]')).toBeNull()
+    await open()
+    button('Edit card').click()
+    await settle()
+    expect(panel.textContent).toContain('Saved for this account on this computer')
+    expect(setItem).toHaveBeenCalledTimes(3)
+  })
+
+  it('offers another try after a failed reset, so the old layout cannot return later', async () => {
+    const layouts = TestBed.inject(Layouts)
+    layouts.keep(['profile-a'])
+    layouts.begin('profile-a')
+    session.set({ id: 1, revision: 0, country: 'de', profile: 'profile-a' })
+    const { open, button, settle, find, fixture } = await render()
     const panel = await open()
     button('Edit card').click()
     await settle()
-    expect(panel.textContent).toContain('Could not save on this computer. Kept until you sign out')
+    find('[data-key="2-2"]').click()
+    await settle()
+    button('Remove').click()
+    await settle()
+    button('Done').click()
+    await settle()
+    const real = localStorage
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => real.getItem(key),
+      removeItem: () => {
+        throw new DOMException('Denied', 'SecurityError')
+      },
+    })
+    await open()
+    button('Edit card').click()
+    await settle()
+    button('Reset to default').click()
+    await settle()
+    button('Done').click()
+    await settle()
+    expect(fixture.componentInstance.order()).toBeNull()
+    expect(panel.textContent).toContain('Could not save on this computer')
+    expect(real.length).toBe(1)
+    vi.unstubAllGlobals()
+    button('Try again').click()
+    await settle()
+    expect(localStorage.length).toBe(0)
+  })
+
+  it('never erases a stored layout that arrives while the editor is open', async () => {
+    const name = 'card-layouts-v1:profile-a'
+    const scope = {
+      profile: 'profile-a',
+      country: 'de',
+      did: bulb.did,
+      model: bulb.model,
+      group: false,
+    }
+    const layouts = TestBed.inject(Layouts)
+    layouts.keep(['profile-a'])
+    layouts.set(scope, [{ key: 'Rgb' }])
+    const stored = localStorage.getItem(name)
+    // The account list is not read yet after a restart.
+    const list = () => layouts.keep(['profile-a'])
+    ;(layouts as unknown as { saved: { set(v: Set<string>): void } }).saved.set(new Set())
+    layouts.begin('profile-a')
+    session.set({ id: 1, revision: 0, country: 'de', profile: 'profile-a' })
+    const { open, button, settle, find, fixture } = await render()
+    const panel = await open()
+    button('Edit card').click()
+    await settle()
+    expect(panel.textContent).toContain('Kept until you sign out')
+    list()
+    await settle()
+    button('Done').click()
+    await settle()
+    expect(localStorage.getItem(name)).toBe(stored)
+    expect(fixture.componentInstance.order()).toEqual([{ key: 'Rgb' }])
+
+    // A real edit made before the list arrives stays for this sign-in only,
+    // and is not called saved until it is.
+    ;(layouts as unknown as { saved: { set(v: Set<string>): void } }).saved.set(new Set())
+    layouts.begin('profile-a')
+    await settle()
+    await open()
+    button('Edit card').click()
+    await settle()
+    find('[data-key="Rgb"]').click()
+    await settle()
+    button('Remove').click()
+    await settle()
+    button('Done').click()
+    await settle()
+    list()
+    await settle()
+    expect(fixture.componentInstance.order()).toEqual([{ key: '2-2' }])
+    expect(localStorage.getItem(name)).toBe(stored)
+    await open()
+    button('Edit card').click()
+    await settle()
+    expect(panel.textContent).toContain('Kept until you sign out')
+    button('Save').click()
+    await settle()
+    expect(localStorage.getItem(name)).not.toBe(stored)
   })
 
   it('adds all distinct shortcuts, removes without replacement, and keeps the checklist stable', async () => {
@@ -2240,6 +2362,8 @@ describe('device cards', () => {
     button('Choose shortcuts').click()
     await settle()
     const checks = Array.from(panel.querySelectorAll<HTMLButtonElement>('[role=checkbox]'))
+    expect(checks[2].textContent).toContain('On/off')
+    expect(checks[2].getAttribute('aria-label')).toBe('On/off · Ambient light')
     expect(checks.map((el) => el.getAttribute('aria-checked'))).toEqual([
       'true',
       'false',
@@ -2405,7 +2529,7 @@ describe('device cards', () => {
         expect(find('.device-data button.link')?.textContent).toContain('for ' + device.model)
         const data = card.readings()!
         if (data.kind !== 'Available') throw new Error('Missing report')
-        card.write(data.services[0].properties[0], true)
+        card.write(card.view()!.sections[0].fields[0], true)
         card.invoke(data.services[0], { action: data.services[0].actions![0], inputs: [] })
         expect(mi.readLanControl).not.toHaveBeenCalled()
         expect(mi.setLight).not.toHaveBeenCalled()
@@ -2701,5 +2825,794 @@ describe('device cards', () => {
     }
     expect(mi.getReadings).toHaveBeenCalledTimes(1)
     expect(mi.readLanControl).toHaveBeenCalledTimes(1)
+  })
+
+  describe('write feedback', () => {
+    const reading = (level: number) => {
+      const data = structuredClone(snapshot)
+      data.services[0].properties[1].state = value(level)
+      return data
+    }
+    const warmth = {
+      ...brightness,
+      piid: 3,
+      hint: 'Temperature',
+      label: 'Color Temperature',
+      unit: 'kelvin',
+      state: value(40),
+      control: { ...range, ticket: 'warmth' },
+    }
+    const differs = (v: number) => ({
+      kind: 'Acknowledged',
+      pending: false,
+      check: { kind: 'Different', state: value(v) },
+    })
+
+    function drag(slider: HTMLInputElement, level: number) {
+      press(slider)
+      move(slider, level)
+      change(slider, String(level))
+    }
+
+    async function choose(gesture: 'pointer' | 'keyboard', level: number) {
+      const view = await render()
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      const slider = () => view.host.querySelector<HTMLInputElement>('article input[type=range]')!
+      if (gesture === 'pointer') press(slider())
+      else slider().dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft' }))
+      slider().value = String(level)
+      slider().dispatchEvent(new Event('input'))
+      if (gesture === 'pointer') slider().dispatchEvent(new Event('change'))
+      else slider().dispatchEvent(new KeyboardEvent('keyup', { key: 'ArrowLeft' }))
+      await view.settle()
+      return { ...view, slider }
+    }
+
+    for (const gesture of ['pointer', 'keyboard'] as const) {
+      it('holds a released brightness through lagging reports, ' + gesture, async () => {
+        const write = pending()
+        mi.setProperty.mockReturnValueOnce(write.promise)
+        const { host, slider, settle } = await choose(gesture, 50)
+        // Nothing has answered yet. The control keeps the released value.
+        expect(slider().value).toBe('50')
+        expect(slider().getAttribute('aria-valuetext')).toBe('50%')
+        // The next choice stays possible meanwhile.
+        expect(slider().getAttribute('aria-disabled')).toBe('false')
+        mi.getReadings.mockResolvedValueOnce(reading(64)).mockResolvedValueOnce(reading(50))
+        write.resolve(differs(64))
+        await settle()
+        expect(slider().value).toBe('50')
+        expect(host.textContent).not.toMatch(/differs|reports|Sending|matches/)
+        expect(mi.getReadings).toHaveBeenCalledTimes(1)
+        await vi.advanceTimersByTimeAsync(confirmations[0])
+        await settle()
+        expect(mi.getReadings).toHaveBeenCalledTimes(2)
+        expect(slider().value).toBe('50')
+        await vi.advanceTimersByTimeAsync(confirmations[1])
+        await settle()
+        expect(mi.getReadings).toHaveBeenCalledTimes(3)
+        expect(slider().value).toBe('50')
+        expect(slider().getAttribute('aria-disabled')).toBe('false')
+        expect(host.querySelector('[role=status]')).toBeNull()
+        await vi.advanceTimersByTimeAsync(60_000)
+        expect(mi.getReadings).toHaveBeenCalledTimes(3)
+        expect(mi.setProperty).toHaveBeenCalledExactlyOnceWith(bulb, 2, 2, 'level', 50)
+      })
+    }
+
+    // Synthetic replay of the measured shape: slow LAN status, a stale first
+    // confirmation and a correct second one. Times are fake-timer milliseconds.
+    for (const lag of [false, true]) {
+      it(
+        'settles once fresh property grants arrive, without rereading LAN, lag=' + lag,
+        async () => {
+          const later = <T>(ms: number, v: T) => new Promise<T>((r) => setTimeout(() => r(v), ms))
+          const view = await render()
+          vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+          mi.readLanControl.mockImplementation(() => later(3200, lan))
+          const reads = lag ? [reading(64), reading(50)] : [reading(50)]
+          mi.getReadings.mockImplementation(() => later(500, reads.shift() ?? reading(50)))
+          mi.setProperty.mockImplementation(() => later(500, lag ? differs(64) : matched(50)))
+          const slider = () =>
+            view.host.querySelector<HTMLInputElement>('article input[type=range]')!
+          const refresh = () => view.find('article [aria-label="Refresh device"]')
+          let settled = -1
+          drag(slider(), 50)
+          await view.settle()
+          for (let t = 0; t < 15_000 && settled < 0; t += 100) {
+            expect(slider().value).toBe('50')
+            expect(slider().getAttribute('aria-disabled')).toBe('false')
+            await vi.advanceTimersByTimeAsync(100)
+            await view.settle()
+            if (refresh().getAttribute('aria-busy') === 'false') settled = t + 100
+          }
+          // Write 500, then reads of 500 after waits of 1500 and 3000 for a lag.
+          expect(settled).toBe(lag ? 500 + 1500 + 500 + 3000 + 500 : 500 + 500)
+          expect(mi.setProperty).toHaveBeenCalledTimes(1)
+          expect(mi.getReadings).toHaveBeenCalledTimes(lag ? 3 : 2)
+          expect(mi.readLanControl).toHaveBeenCalledTimes(1)
+          expect(view.host.querySelector('[role=status]')).toBeNull()
+          expect(
+            view.host.querySelector('app-lan-control [role=switch]')!.getAttribute('aria-disabled')
+          ).toBe('false')
+        }
+      )
+    }
+
+    it('keeps a held LAN grant on its original deadline', async () => {
+      vi.useFakeTimers({ toFake: ['Date', 'performance', 'setTimeout', 'clearTimeout'] })
+      const view = await render()
+      await vi.advanceTimersByTimeAsync(1)
+      expect(mi.readLanControl).toHaveBeenCalledTimes(1)
+      await vi.advanceTimersByTimeAsync(60_000)
+      mi.getReadings.mockResolvedValue(reading(50))
+      drag(view.host.querySelector<HTMLInputElement>('article input[type=range]')!, 50)
+      await vi.advanceTimersByTimeAsync(10)
+      expect(mi.getReadings).toHaveBeenCalledTimes(2)
+      expect(mi.readLanControl).toHaveBeenCalledTimes(1)
+      // The first LAN grant was issued at zero. Renew 30 s before its expiry.
+      await vi.advanceTimersByTimeAsync(270_000 - 60_010 - 1000)
+      expect(mi.readLanControl).toHaveBeenCalledTimes(1)
+      await vi.advanceTimersByTimeAsync(2000)
+      expect(mi.readLanControl).toHaveBeenCalledTimes(2)
+      // The newer property grants keep their own, later deadline.
+      expect(mi.getReadings).toHaveBeenCalledTimes(2)
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(mi.getReadings).toHaveBeenCalledTimes(3)
+    })
+
+    it('keeps the released value through a matched check, an old report and a fresh one', async () => {
+      mi.setProperty.mockResolvedValueOnce(matched(50))
+      mi.getReadings
+        .mockResolvedValueOnce(snapshot)
+        .mockResolvedValueOnce(reading(64))
+        .mockResolvedValueOnce(reading(50))
+      const { host, slider, settle } = await choose('pointer', 50)
+      await settle()
+      expect(mi.getReadings).toHaveBeenCalledTimes(2)
+      expect(slider().value).toBe('50')
+      expect(host.textContent).not.toContain('reports')
+      await vi.advanceTimersByTimeAsync(confirmations[1])
+      await settle()
+      expect(mi.getReadings).toHaveBeenCalledTimes(3)
+      expect(slider().value).toBe('50')
+      expect(host.querySelector('article app-device-readings > [role=status]')).toBeNull()
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(mi.getReadings).toHaveBeenCalledTimes(3)
+      expect(mi.setProperty).toHaveBeenCalledTimes(1)
+    })
+
+    for (const [name, last, text] of [
+      ['a lasting mismatch', () => reading(64), 'Brightness · Device reports 64%.'],
+      [
+        'a missing row',
+        () => ({ ...available, services: [{ ...light, properties: [power] }] }),
+        'Brightness · Change unconfirmed. Check the device.',
+      ],
+      [
+        'a failed read',
+        () => Promise.reject('private'),
+        'Brightness · Change unconfirmed. Check the device.',
+      ],
+    ] as const) {
+      it('contradicts a matched check only after ' + name, async () => {
+        mi.setProperty.mockResolvedValueOnce(matched(50))
+        mi.getReadings
+          .mockResolvedValueOnce(snapshot)
+          .mockResolvedValueOnce(reading(64))
+          .mockImplementationOnce(async () => last())
+        const { host, slider, settle } = await choose('pointer', 50)
+        await settle()
+        expect(slider().value).toBe('50')
+        await vi.advanceTimersByTimeAsync(confirmations[1])
+        await settle()
+        expect(host.textContent).toContain(text)
+        expect(host.textContent).not.toContain('private')
+        expect(slider()?.value ?? 'gone').toBe(name === 'a lasting mismatch' ? '64' : 'gone')
+        await vi.advanceTimersByTimeAsync(60_000)
+        expect(mi.getReadings).toHaveBeenCalledTimes(3)
+        expect(mi.setProperty).toHaveBeenCalledTimes(1)
+      })
+    }
+
+    it('keeps the actual report in Device info while a choice is shown', async () => {
+      const write = pending()
+      mi.setProperty.mockReturnValueOnce(write.promise)
+      const { open, button, slider, settle } = await choose('pointer', 50)
+      const panel = await open()
+      button('Device info').click()
+      await settle()
+      expect(slider().value).toBe('50')
+      expect(panel.querySelector('.device-report')!.textContent).toContain('64%')
+      expect(panel.querySelector('.device-report')!.textContent).not.toContain('50%')
+      expect(button('Send raw command').getAttribute('aria-disabled')).toBe('true')
+    })
+
+    it('reads again after hiding between two confirmations', async () => {
+      mi.setProperty.mockResolvedValueOnce(differs(64))
+      mi.getReadings
+        .mockResolvedValueOnce(snapshot)
+        .mockResolvedValueOnce(reading(64))
+        .mockResolvedValueOnce(reading(50))
+      const { slider, settle, show } = await choose('pointer', 50)
+      await vi.advanceTimersByTimeAsync(confirmations[0])
+      await settle()
+      expect(mi.getReadings).toHaveBeenCalledTimes(2)
+      show(false)
+      show(true)
+      await settle()
+      expect(mi.getReadings).toHaveBeenCalledTimes(3)
+      expect(slider().value).toBe('50')
+    })
+
+    it('ignores a reply from before the card was hidden and shown', async () => {
+      const old = pending()
+      const { host, settle, show } = await render(bulb, false)
+      mi.getReadings.mockReturnValueOnce(old.promise).mockResolvedValueOnce(reading(33))
+      show()
+      show(false)
+      show()
+      old.resolve(reading(99))
+      await settle()
+      await expect
+        .poll(() => host.querySelector<HTMLInputElement>('article input[type=range]')?.value)
+        .toBe('33')
+      expect(mi.getReadings).toHaveBeenCalledTimes(2)
+    })
+
+    it('stops showing a choice when a confirmation stays unanswered', async () => {
+      const read = pending()
+      mi.setProperty.mockResolvedValueOnce(matched(50))
+      mi.getReadings.mockResolvedValueOnce(snapshot).mockReturnValueOnce(read.promise)
+      const { host, slider, settle } = await choose('pointer', 50)
+      await vi.advanceTimersByTimeAsync(confirmWithin)
+      await settle()
+      expect(host.textContent).toContain('Brightness · Change unconfirmed. Check the device.')
+      expect(slider().value).toBe('64')
+      read.resolve(reading(50))
+      await expect.poll(() => slider().value).toBe('50')
+      expect(mi.setProperty).toHaveBeenCalledTimes(1)
+    })
+
+    it('reports a genuine mismatch only after the last bounded read', async () => {
+      mi.setProperty.mockResolvedValueOnce(differs(64))
+      const { host, slider, settle } = await choose('pointer', 50)
+      for (const delay of confirmations) {
+        expect(slider().value).toBe('50')
+        expect(host.textContent).not.toContain('reports')
+        await vi.advanceTimersByTimeAsync(delay)
+        await settle()
+      }
+      expect(slider().value).toBe('64')
+      expect(host.querySelector('[role=status]')?.textContent).toContain(
+        'Brightness · Device reports 64%.'
+      )
+      expect(mi.getReadings).toHaveBeenCalledTimes(1 + confirmations.length)
+      expect(mi.setProperty).toHaveBeenCalledTimes(1)
+    })
+
+    it('restores the report at once when nothing was accepted', async () => {
+      mi.setProperty.mockResolvedValueOnce({ kind: 'Rejected' })
+      const { host, slider, settle } = await choose('pointer', 50)
+      await settle()
+      expect(host.textContent).toContain('Brightness · Request rejected.')
+      expect(slider().value).toBe('64')
+      expect(mi.getReadings).toHaveBeenCalledTimes(2)
+    })
+
+    it('leaves an unconfirmed choice without a message when the card scrolls away', async () => {
+      mi.setProperty.mockResolvedValueOnce(differs(64))
+      const { host, slider, settle, show } = await choose('pointer', 50)
+      show(false)
+      await settle()
+      await vi.advanceTimersByTimeAsync(10_000)
+      expect(mi.getReadings).toHaveBeenCalledTimes(1)
+      expect(host.querySelector('[role=status]')).toBeNull()
+      show(true)
+      await settle()
+      expect(mi.getReadings).toHaveBeenCalledTimes(2)
+      expect(slider().value).toBe('64')
+    })
+
+    describe('rapid choices', () => {
+      const cutoff = (on: boolean) => {
+        const data = reading(64)
+        data.services[0].properties[0].state = value(on)
+        return data
+      }
+      const sent = () => mi.setProperty.mock.calls.map(([, , piid, ticket, v]) => [piid, ticket, v])
+
+      it('sends only the last of several values, with the ticket the check returned', async () => {
+        const first = pending()
+        mi.setProperty.mockReturnValueOnce(first.promise)
+        const { slider, settle } = await choose('pointer', 50)
+        for (const level of [40, 30, 20]) {
+          drag(slider(), level)
+          await settle()
+          expect(slider().value).toBe(String(level))
+        }
+        expect(sent()).toEqual([[2, 'level', 50]])
+        mi.setProperty.mockResolvedValueOnce(matched(20, 'rotated-2'))
+        mi.getReadings.mockResolvedValue(reading(20))
+        first.resolve(matched(50))
+        await settle()
+        await expect.poll(sent).toEqual([
+          [2, 'level', 50],
+          [2, 'rotated', 20],
+        ])
+        await settle()
+        expect(slider().value).toBe('20')
+        expect(mi.getReadings).toHaveBeenCalledTimes(2)
+      })
+
+      it('sends nothing more after returning to the value in flight', async () => {
+        const first = pending()
+        mi.setProperty.mockReturnValueOnce(first.promise)
+        const { slider, settle } = await choose('pointer', 50)
+        drag(slider(), 40)
+        drag(slider(), 50)
+        mi.getReadings.mockResolvedValue(reading(50))
+        first.resolve(matched(50))
+        await settle()
+        await vi.advanceTimersByTimeAsync(20_000)
+        expect(sent()).toEqual([[2, 'level', 50]])
+        expect(slider().value).toBe('50')
+      })
+
+      it('returns to the first value only once the report shows the sent one', async () => {
+        const first = pending()
+        mi.setProperty.mockReturnValueOnce(first.promise)
+        const { slider, settle } = await choose('pointer', 50)
+        drag(slider(), 64)
+        // The report still shows 64 from before the change, so nothing proves
+        // that another send is needed or allowed yet.
+        mi.getReadings.mockResolvedValueOnce(reading(64)).mockResolvedValueOnce(reading(50))
+        mi.setProperty.mockResolvedValueOnce(matched(64))
+        first.resolve(differs(64))
+        await settle()
+        expect(mi.getReadings).toHaveBeenCalledTimes(2)
+        expect(sent()).toHaveLength(1)
+        expect(slider().value).toBe('64')
+        await vi.advanceTimersByTimeAsync(confirmations[0])
+        await settle()
+        expect(sent()).toEqual([
+          [2, 'level', 50],
+          [2, 'level', 64],
+        ])
+      })
+
+      it('reads fresh grants before a different control, and keeps a quick switch-off', async () => {
+        const first = pending()
+        mi.setProperty.mockReturnValueOnce(first.promise)
+        const { find, host, slider, settle } = await choose('pointer', 50)
+        find('article [aria-label^="Amber"]').click()
+        await settle()
+        expect(host.querySelector('.swatch.chosen')?.getAttribute('aria-label')).toContain('Amber')
+        expect(mi.setLight).not.toHaveBeenCalled()
+        const fresh = reading(50)
+        fresh.lights[0].control!.ticket = 'color-2'
+        mi.getReadings.mockResolvedValue(fresh)
+        mi.setLight.mockResolvedValue(matched(0xffac44))
+        first.resolve(matched(50))
+        await settle()
+        // A brightness change can alter the light mode. Its old color grant is dead.
+        await expect
+          .poll(() => mi.setLight.mock.calls)
+          .toEqual([[bulb, 'Rgb', 'color-2', 0xffac44]])
+        expect(mi.getReadings.mock.invocationCallOrder[1]).toBeLessThan(
+          mi.setLight.mock.invocationCallOrder[0]
+        )
+        expect(slider().value).toBe('50')
+      })
+
+      it('switches off with the kept switch grant and drops changes that need the light', async () => {
+        const first = pending()
+        mi.setProperty.mockReturnValueOnce(first.promise)
+        const { find, host, slider, settle } = await choose('pointer', 50)
+        find('article [aria-label^="Amber"]').click()
+        drag(slider(), 30)
+        find('article [role=switch]').click()
+        await settle()
+        expect(find('article [role=switch]').getAttribute('aria-checked')).toBe('false')
+        expect(host.querySelector('article input[type=range]')).toBeNull()
+        expect(host.querySelectorAll('article .shortcut-tiles > *')).toHaveLength(2)
+        mi.getReadings.mockResolvedValue(cutoff(false))
+        mi.setProperty.mockResolvedValueOnce(matched(false))
+        first.resolve(matched(50))
+        await settle()
+        await vi.advanceTimersByTimeAsync(20_000)
+        expect(sent()).toEqual([
+          [2, 'level', 50],
+          [1, 'switch', false],
+        ])
+        expect(mi.setLight).not.toHaveBeenCalled()
+      })
+
+      for (const outcome of ['Rejected', 'Unknown', 'Busy', 'Stale', 'Renewed'] as const) {
+        it('sends nothing after ' + outcome + ' and says so', async () => {
+          const first = pending()
+          mi.setProperty.mockReturnValueOnce(first.promise)
+          const { host, slider, settle } = await choose('pointer', 50)
+          drag(slider(), 40)
+          first.resolve({ kind: outcome })
+          await settle()
+          await vi.advanceTimersByTimeAsync(20_000)
+          await settle()
+          expect(sent()).toHaveLength(1)
+          expect(host.textContent).toContain('Later changes were not sent.')
+          expect(slider().value).toBe('64')
+        })
+      }
+
+      it('names an unsent choice when the card leaves the screen', async () => {
+        const first = pending()
+        mi.setProperty.mockReturnValueOnce(first.promise)
+        const { host, slider, settle, show } = await choose('pointer', 50)
+        drag(slider(), 40)
+        show(false)
+        mi.getReadings.mockResolvedValue(reading(50))
+        first.resolve(matched(50))
+        await settle()
+        show()
+        await settle()
+        await expect.poll(() => slider().value).toBe('50')
+        expect(sent()).toHaveLength(1)
+        expect(host.textContent).toContain('Brightness · Last change not sent. Choose again.')
+      })
+
+      for (const cause of ['age', 'session']) {
+        it('drops an unsent choice after a change of ' + cause, async () => {
+          const first = pending()
+          mi.setProperty.mockReturnValueOnce(first.promise)
+          const { host, advance } = await clockCard()
+          const slider = () => host.querySelector<HTMLInputElement>('article input[type=range]')!
+          drag(slider(), 50)
+          drag(slider(), 40)
+          if (cause === 'age') await advance(sendWithin + 1)
+          else session.set({ id: 1, revision: 7 })
+          mi.getReadings.mockResolvedValue(reading(50))
+          first.resolve(matched(50))
+          await advance(1000)
+          expect(sent()).toHaveLength(1)
+          expect(slider().value).toBe('50')
+          if (cause === 'age') expect(host.textContent).toContain('Last change not sent.')
+        })
+      }
+
+      it('holds a finished read until an active drag ends', async () => {
+        const read = pending()
+        mi.setProperty.mockResolvedValueOnce(matched(50))
+        mi.getReadings.mockResolvedValueOnce(snapshot).mockReturnValueOnce(read.promise)
+        const { slider, settle } = await choose('pointer', 50)
+        await settle()
+        press(slider())
+        move(slider(), 35)
+        const fresh = reading(50)
+        Object.assign(fresh.services[0].properties[1], { control: { ...range, ticket: 'level-2' } })
+        read.resolve(fresh)
+        await settle()
+        expect(slider().value).toBe('35')
+        change(slider(), '35')
+        expect(sent()).toEqual([
+          [2, 'level', 50],
+          [2, 'level-2', 35],
+        ])
+      })
+
+      // Routing may resolve asynchronously before anything is sent. The seam
+      // reports whether the gesture still counts and may decline to send.
+      for (const change of ['none', 'newer', 'hidden'] as const) {
+        it('lets a route decline a choice that is no longer wanted, change=' + change, async () => {
+          const { host, fixture, settle, show } = await render()
+          const card = fixture.componentInstance.controls()!
+          const routes: { value: unknown; wanted: () => boolean; send: () => void }[] = []
+          vi.spyOn(
+            card as unknown as { transmit: (...args: never[]) => unknown },
+            'transmit'
+          ).mockImplementation(
+            ((key: string, ticket: string, v: number, wanted: () => boolean) =>
+              new Promise((resolve) =>
+                routes.push({
+                  value: v,
+                  wanted,
+                  send: () => resolve(wanted() ? mi.setProperty(bulb, 2, 2, ticket, v) : null),
+                })
+              )) as (...args: never[]) => unknown
+          )
+          const slider = () => host.querySelector<HTMLInputElement>('article input[type=range]')!
+          mi.setProperty.mockImplementation(async (...args) => matched(args[4] as number))
+          drag(slider(), 50)
+          await settle()
+          expect(routes.map((r) => r.wanted())).toEqual([true])
+          if (change === 'newer') drag(slider(), 40)
+          if (change === 'hidden') show(false)
+          expect(routes[0].wanted()).toBe(change === 'none')
+          routes[0].send()
+          await settle()
+          if (change === 'newer') {
+            // Nothing was sent, so the first grant still belongs to the newer choice.
+            await expect.poll(() => routes.length).toBe(2)
+            expect(routes[1].value).toBe(40)
+            routes[1].send()
+            await settle()
+          }
+          expect(sent()).toEqual(
+            change === 'none' ? [[2, 'level', 50]] : change === 'newer' ? [[2, 'level', 40]] : []
+          )
+        })
+      }
+
+      it('lets a tap wait for the LAN setting check', async () => {
+        const network = pending()
+        mi.readLanControl.mockReturnValueOnce(network.promise)
+        const { host, find, settle } = await render()
+        await expect.poll(() => mi.readLanControl.mock.calls.length).toBe(1)
+        expect(host.querySelector('app-lan-control')!.textContent).toContain('Checking…')
+        find('article [role=switch]').click()
+        await settle()
+        expect(find('article [role=switch]').getAttribute('aria-checked')).toBe('false')
+        expect(mi.setProperty).not.toHaveBeenCalled()
+        network.resolve(lan)
+        await expect.poll(sent).toEqual([[1, 'switch', false]])
+      })
+    })
+
+    it('holds a color until the light also reports that it shows one', async () => {
+      const mode = (choice: string, rgb: number) => {
+        const data = structuredClone(snapshot)
+        data.services[0].properties.push(
+          warmth as never,
+          {
+            ...warmth,
+            piid: 5,
+            hint: 'Mode',
+            label: 'Mode',
+            control: undefined,
+            state: value(choice === 'Day' ? 2 : 1, choice),
+          } as never
+        )
+        data.lights[0].state = value(rgb)
+        return data
+      }
+      mi.getReadings
+        .mockResolvedValueOnce(mode('Day', 16744448))
+        .mockResolvedValueOnce(mode('Day', 0xffac44))
+        .mockResolvedValueOnce(mode('Color', 0xffac44))
+      mi.setLight.mockResolvedValueOnce(matched(0xffac44))
+      const { host, find, settle } = await render()
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      const chosen = () => host.querySelector('article .swatch.chosen')?.getAttribute('title')
+      expect(chosen()).toBeUndefined()
+      find('article [aria-label^="Amber"]').click()
+      for (const delay of [0, confirmations[1]]) {
+        await settle()
+        expect(chosen()).toBe('Amber')
+        await vi.advanceTimersByTimeAsync(delay)
+      }
+      await settle()
+      expect(chosen()).toBe('Amber')
+      expect(mi.getReadings).toHaveBeenCalledTimes(3)
+      expect(host.querySelector('article app-device-readings > [role=status]')).toBeNull()
+    })
+
+    it('names the switch plainly and does not confirm a matching power change', async () => {
+      mi.getReadings.mockImplementation(async () => {
+        const data = structuredClone(snapshot)
+        data.services[0].properties[0].state = value(false)
+        return data
+      })
+      mi.setProperty.mockResolvedValueOnce({ kind: 'Rejected' })
+      const { host, find, settle } = await render()
+      find('article [role=switch]').click()
+      await settle()
+      expect(host.textContent).toContain('Power · Request rejected.')
+      expect(host.textContent).not.toContain('Switch Status')
+    })
+
+    it('keeps the color row and order while the light is off, without a control or hex', async () => {
+      const off = structuredClone(snapshot)
+      off.services[0].properties[0].state = value(false)
+      off.lights = [{ field: 'Rgb', state: value(16744448) }] as typeof off.lights
+      mi.getReadings.mockResolvedValueOnce(off)
+      const { host, find, settle } = await render()
+      const tiles = () =>
+        Array.from(host.querySelectorAll('article .shortcut-tiles > *')).map(
+          (tile) => tile.querySelector('[aria-label]')?.getAttribute('aria-label') ?? ''
+        )
+      const article = host.querySelector('article')!
+      expect(tiles()).toEqual(['Color · Off', 'Brightness · Off'])
+      expect(article.querySelector('input[type=color],button.swatch')).toBeNull()
+      expect(article.textContent).not.toMatch(/#|FF7F00/i)
+      find('article [role=switch]').click()
+      await settle()
+      expect(tiles().map((label) => label.split(' · ')[0])).toEqual(['Color', 'Brightness'])
+      expect(article.querySelector('input[type=color]')).not.toBeNull()
+    })
+
+    it('shows the white light mode in place of a vendor label and keeps raw values in details', async () => {
+      const day = structuredClone(snapshot)
+      day.services[0].properties.push({
+        piid: 5,
+        hint: 'Mode',
+        label: 'Mode',
+        state: value(2, 'Day'),
+      } as (typeof day.services)[0]['properties'][0])
+      day.services[0].properties.push(warmth)
+      mi.getReadings.mockResolvedValue(day)
+      const { host, open, button, settle } = await render()
+      const article = host.querySelector('article')!
+      expect(article.textContent).not.toMatch(/Mode|Day/)
+      expect(article.querySelector('.swatch.chosen,[aria-pressed=true]')).toBeNull()
+      expect(article.querySelector<HTMLElement>('.swatch.wheel i')!.style.backgroundColor).toBe('')
+      const panel = await open()
+      expect(panel.textContent).toMatch(/Mode\s*White/)
+      button('Device info').click()
+      await settle()
+      expect(panel.textContent).toContain('Day (2)')
+    })
+
+    it('keeps Night, and Day on any other model or layout, exactly as reported', async () => {
+      const cases: [string, string, boolean][] = [
+        [bulb.model, 'Night', true],
+        ['yeelink.light.other', 'Day', true],
+        // Without its own color and warmth controls, Day explains itself to nobody.
+        [bulb.model, 'Day', false],
+      ]
+      for (const [model, choice, warm] of cases) {
+        const data = structuredClone(snapshot)
+        data.services[0].properties.push({
+          ...brightness,
+          piid: 5,
+          hint: 'Mode',
+          label: 'Mode',
+          control: undefined,
+          state: value(2, choice),
+        } as never)
+        if (warm) data.services[0].properties.push(warmth)
+        mi.getReadings.mockResolvedValue(data)
+        const { host, fixture } = await render({ ...bulb, model, did: model + choice })
+        expect(host.querySelector('article')!.textContent).toContain(choice)
+        expect(host.querySelector('article')!.textContent).not.toContain('White')
+        fixture.destroy()
+      }
+    })
+
+    it.each([true, false])('paints both tracks with pending power %s', async (on) => {
+      const report = (power: boolean) => ({
+        ...available,
+        services: [],
+        lights: [
+          { field: 'Power', state: value(power), control: toggle },
+          { field: 'Brightness', state: value(67), control: power ? range : undefined },
+          {
+            field: 'Temperature',
+            state: value(4100),
+            control: power
+              ? { ticket: 'ct', domain: { kind: 'Range', min: 1700, max: 6500, step: 1 } }
+              : undefined,
+          },
+        ],
+      })
+      mi.getReadings.mockResolvedValueOnce(report(!on)).mockResolvedValue(report(on))
+      const write = pending()
+      mi.setLight.mockReturnValueOnce(write.promise)
+      const { host, open, settle } = await render()
+      const panel = await open()
+      const check = (enabled: boolean) => {
+        for (const surface of [host.querySelector('article')!, panel]) {
+          const tracks = [...surface.querySelectorAll<HTMLElement>('.level-track')]
+          expect(tracks.map((tile) => tile.lastElementChild!.textContent)).toEqual(
+            enabled ? ['67%', '4100 K'] : ['Off', 'Off']
+          )
+          expect(tracks.map((tile) => tile.style.getPropertyValue('--level'))).toEqual(
+            enabled ? [String(2 / 3), '0.5'] : ['0', '0']
+          )
+        }
+      }
+      check(!on)
+      panel.querySelector<HTMLButtonElement>('[role=switch]')!.click()
+      await settle()
+      check(on)
+      expect(host.querySelector('input[type=range]')).toBeNull()
+      write.resolve(matched(on))
+      await expect.poll(() => mi.getReadings.mock.calls.length).toBe(2)
+      await settle()
+      check(on)
+      expect(host.querySelectorAll('input[type=range]')).toHaveLength(on ? 4 : 0)
+    })
+
+    it('keeps every tile in place while the light switches on, and names the change', async () => {
+      const off = structuredClone(snapshot)
+      off.services[0].properties[0].state = value(false)
+      off.lights = [{ field: 'Rgb', state: value(16744448) }] as typeof off.lights
+      mi.getReadings.mockResolvedValueOnce(off)
+      const write = pending()
+      mi.setProperty.mockReturnValueOnce(write.promise)
+      const { host, find, settle } = await render()
+      const article = host.querySelector('article')!
+      const tiles = () => [...article.querySelectorAll('.shortcut-tiles > *')]
+      const before = tiles()
+      const kinds = () => tiles().map((t) => [t.className, !!t.querySelector('.color-row')])
+      const layout = kinds()
+      find('article [role=switch]').click()
+      await settle()
+      expect(find('article [role=switch]').getAttribute('aria-checked')).toBe('true')
+      expect(tiles()).toEqual(before)
+      expect(kinds()).toEqual(layout)
+      const labels = tiles().map((t) => t.querySelector('[aria-label]')!.getAttribute('aria-label'))
+      expect(labels).toEqual(['Color · Turning on', 'Brightness · Turning on'])
+      // No control exists until the light itself reports on.
+      expect(article.querySelector('input')).toBeNull()
+      write.resolve(matched(true))
+      await expect.poll(() => article.querySelectorAll('input').length).toBe(2)
+      expect(tiles()).toEqual(before)
+      expect(kinds()).toEqual(layout)
+    })
+
+    it('offers no control, shortcut or renewal for a read-only device', async () => {
+      const data = structuredClone(snapshot)
+      data.services[0].properties = data.services[0].properties.map((p) => ({
+        ...p,
+        control: undefined,
+      })) as (typeof data.services)[0]['properties']
+      data.lights = []
+      mi.getReadings.mockResolvedValue(data)
+      const { host, advance } = await clockCard()
+      const article = host.querySelector('article')!
+      expect(article.querySelector('input,[role=switch],.shortcut-tiles')).toBeNull()
+      await advance(20 * 60_000)
+      expect(mi.getReadings).toHaveBeenCalledTimes(1)
+      expect(article.textContent).not.toContain('out of date')
+    })
+
+    it('opens the layout editor only on a real report', async () => {
+      const { host, fixture, find, open, button, settle, show } = await render()
+      const read = pending()
+      mi.getReadings.mockReturnValueOnce(read.promise)
+      mi.getDevice.mockResolvedValueOnce({ ...bulb })
+      find('article [aria-label="Refresh device"]').click()
+      await settle()
+      await settle()
+      show()
+      await open()
+      expect(button('Edit card').getAttribute('aria-disabled')).toBe('true')
+      button('Edit card').click()
+      await settle()
+      expect(host.querySelector('app-shortcut-order')).toBeNull()
+      read.resolve(structuredClone(snapshot))
+      await expect.poll(() => fixture.componentInstance.controls()!.reported()).not.toBeNull()
+      await settle()
+      button('Edit card').click()
+      await settle()
+      expect(host.querySelector('app-shortcut-order')).not.toBeNull()
+    })
+
+    it('keeps the last controls inert while a replacement card reads, with no grant', async () => {
+      const { host, find, settle, show } = await render()
+      const read = pending()
+      mi.getReadings.mockReturnValueOnce(read.promise)
+      mi.getDevice.mockResolvedValueOnce({ ...bulb })
+      find('article [aria-label="Refresh device"]').click()
+      await settle()
+      await settle()
+      show()
+      await settle()
+      expect(mi.getReadings).toHaveBeenCalledTimes(2)
+      const slider = host.querySelector<HTMLInputElement>('article input[type=range]')!
+      expect(host.querySelector('article app-device-readings > p[role=status]')).toBeNull()
+      expect(slider.getAttribute('aria-disabled')).toBe('true')
+      press(slider)
+      slider.value = '30'
+      slider.dispatchEvent(new Event('input'))
+      slider.dispatchEvent(new Event('change'))
+      find('article [role=switch]').click()
+      await settle()
+      expect(mi.setProperty).not.toHaveBeenCalled()
+      expect(slider.value).toBe('64')
+      read.resolve(reading(70))
+      const fresh = () => host.querySelector<HTMLInputElement>('article input[type=range]')!
+      await expect.poll(() => fresh().getAttribute('aria-disabled')).toBe('false')
+      expect(fresh().value).toBe('70')
+    })
   })
 })

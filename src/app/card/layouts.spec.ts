@@ -57,6 +57,32 @@ describe('saved card layouts', () => {
     expect(layouts.get({ ...scope, profile: null })).toBeNull()
   })
 
+  it('never calls a session choice saved because the account list arrived later', () => {
+    const late = new Layouts()
+    late.begin('profile-a')
+    late.set(scope, layout)
+    expect([late.savable(scope), late.lifetime(scope)]).toEqual([false, 'session'])
+    late.keep(['profile-a'])
+    expect([late.savable(scope), late.lifetime(scope)]).toEqual([true, 'session'])
+    expect(late.lifetime({ ...scope, did: 'other' })).toBe('saved')
+    expect(localStorage.length).toBe(0)
+    late.set(scope, layout)
+    expect(late.lifetime(scope)).toBe('saved')
+    expect(localStorage.length).toBe(1)
+  })
+
+  it('parses a profile once for all cards and again after it changes', () => {
+    const dids = Array.from({ length: 50 }, (_, i) => 'did-' + i)
+    for (const did of dids) layouts.set({ ...scope, did }, layout)
+    const restarted = new Layouts()
+    restarted.keep(['profile-a'])
+    const parse = vi.spyOn(JSON, 'parse')
+    for (const did of dids) expect(restarted.get({ ...scope, did })).toEqual(layout)
+    expect(parse).toHaveBeenCalledTimes(1)
+    layouts.set({ ...scope, did: 'did-1' }, [])
+    expect(restarted.get({ ...scope, did: 'did-1' })).toEqual([])
+  })
+
   it('clears an override on reset and prunes only absent accounts', () => {
     layouts.set(scope, layout)
     layouts.set({ ...scope, profile: 'profile-b' }, layout)

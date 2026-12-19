@@ -24,6 +24,7 @@ const categories = new Map([
     class: 'block size-[36px] shrink-0 rounded-full bg-base-200 text-base-content/75',
     'aria-hidden': 'true',
     '[class.device-lit]': 'powered()',
+    '[class.device-offline]': 'offline()',
     '[class.text-base-content/60]': 'powered() === false',
   },
   template: `
@@ -94,6 +95,7 @@ const categories = new Map([
 export class DeviceThumbnailComponent {
   device = input.required<Device>()
   powered = input<boolean>()
+  offline = input(false)
   iconOnly = input(false)
 
   // Key the element by URL so a late error cannot remove its replacement.

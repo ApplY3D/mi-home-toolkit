@@ -78,7 +78,8 @@ async fn list_refresh_and_toggle_lan_control_once_each_way() {
     let mut mi = authenticated(vec![
         inventory(vec![bulb.clone()]),
         response(200, READ),
-        inventory(vec![bulb]),
+        // A server that ignores the filter must not refresh the wrong device.
+        inventory(vec![device("2", "Lamp", "test.light", true), bulb]),
         response(200, READ),
         response(200, WRITE),
         response(200, WRITE),
@@ -89,6 +90,7 @@ async fn list_refresh_and_toggle_lan_control_once_each_way() {
     for refresh in [false, true] {
         if refresh {
             let fresh = mi.get_device(did, None).await.unwrap();
+            assert_eq!(fresh.len(), 1);
             assert_eq!(&fresh[0].did, did);
         }
         let status = mi

@@ -130,7 +130,7 @@ export class DeviceActionsComponent {
   })
   immediate = immediate
   card = input.required<DeviceControls>()
-  blocked = computed(() => this.card().busy())
+  blocked = computed(() => this.card().busy() || this.card().locked())
   run = output<ActionRequest>()
   selected = linkedSignal({
     source: () => [this.service(), this.blocked()],
