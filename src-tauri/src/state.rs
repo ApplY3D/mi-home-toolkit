@@ -969,6 +969,17 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
         .await
     }
 
+    pub fn reveal_token(
+        &self,
+        id: u64,
+        target: &ReadTarget,
+        token_ref: Uuid,
+    ) -> Result<Option<String>> {
+        let state = self.inner.lock().unwrap();
+        let Session { client, info } = state.session(id)?;
+        Ok(client.reveal_token(&info.country, target, token_ref))
+    }
+
     // The status of one device, unlike the list that sign-in needs.
     pub async fn get_device(&self, id: u64, did: &str) -> Result<Vec<Device>> {
         self.lan.cloud_route().ok_or(CommandError::LanOnly)?;

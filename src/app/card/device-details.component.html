@@ -67,18 +67,22 @@
     <dd>
       <code>{{ item.did }}</code>
     </dd>
-    @if (item.token) {
+    @if (item.token || item.tokenRef) {
+      @let showing = !!token() && !token()?.failed;
       <dt>Token</dt>
       <dd>
-        <code class="select-all">{{ showToken() ? item.token : '••••••••' }}</code>
+        <code class="select-all">{{ token()?.value || '••••••••' }}</code>
         <button
           type="button"
           class="btn btn-sm"
-          [attr.aria-expanded]="showToken()"
-          (click)="showToken.set(!showToken())"
+          [attr.aria-expanded]="showing"
+          (click)="toggleToken()"
         >
-          {{ showToken() ? 'Hide' : 'Reveal' }}<span class="sr-only"> token</span>
+          {{ showing ? 'Hide' : 'Reveal' }}<span class="sr-only"> token</span>
         </button>
+        @if (token()?.failed) {
+          <span role="alert">Token unavailable. Refresh the device list.</span>
+        }
       </dd>
     }
   }

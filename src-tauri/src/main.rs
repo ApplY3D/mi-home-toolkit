@@ -228,6 +228,16 @@ async fn get_devices(
 }
 
 #[tauri::command]
+fn reveal_token(
+    state: State<'_, AppState>,
+    session_id: u64,
+    target: miio::miot::ReadTarget,
+    token_ref: Uuid,
+) -> Result<Option<String>, CommandError> {
+    state.reveal_token(session_id, &target, token_ref)
+}
+
+#[tauri::command]
 async fn get_device(
     state: State<'_, AppState>,
     session_id: u64,
@@ -306,6 +316,7 @@ fn main() {
             set_country,
             get_device,
             get_devices,
+            reveal_token,
             get_spec,
             get_readings,
             read_lan_control,

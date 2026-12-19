@@ -97,7 +97,7 @@ fn valid_did(did: &str) -> bool {
 }
 
 impl PendingInventory<'_> {
-    pub(crate) fn apply(self, country: &str, ids: Option<&[&str]>, devices: &[Device]) {
+    pub(crate) fn apply(self, country: &str, ids: Option<&[&str]>, devices: &mut [Device]) {
         let order = self.order;
         let mut list = self.list.lock().unwrap();
         if !list.pending.contains(&order) {
@@ -122,7 +122,7 @@ impl PendingInventory<'_> {
                 // Reject duplicate identities but retain any group restriction.
                 let group = d.is_group();
                 updates
-                    .entry(d.did.as_str())
+                    .entry(d.did.clone())
                     .and_modify(|(row, blocked)| {
                         *row = None;
                         *blocked |= group;
@@ -133,7 +133,7 @@ impl PendingInventory<'_> {
         if let Some(ids) = ids {
             for &did in ids {
                 if valid_did(did) {
-                    updates.entry(did).or_default();
+                    updates.entry(did.to_owned()).or_default();
                 }
             }
         } else {
@@ -143,14 +143,14 @@ impl PendingInventory<'_> {
         for (did, (device, group)) in updates {
             if list
                 .members
-                .get(did)
+                .get(&did)
                 .is_some_and(|(stamp, _)| *stamp > order)
-                || list.absent.get(did).is_some_and(|stamp| *stamp > order)
+                || list.absent.get(&did).is_some_and(|stamp| *stamp > order)
             {
                 continue;
             }
             if device.is_some() || group {
-                list.absent.remove(did);
+                list.absent.remove(&did);
                 let member = device.map(|d| Member {
                     #[cfg(not(target_arch = "wasm32"))]
                     local: d.local(order),
@@ -161,16 +161,16 @@ impl PendingInventory<'_> {
                     controls: None,
                     lan: None,
                 });
-                list.members.insert(did.to_owned(), (order, member));
+                list.members.insert(did, (order, member));
             } else {
-                list.members.remove(did);
+                list.members.remove(&did);
                 if list.pending.first().is_some_and(|n| *n < order) {
                     if list.absent.len() == MAX_ABSENCES {
                         // Fail closed if a very slow request outlives too many
                         // removals. Newer requests can still refresh normally.
                         list.pending.retain(|n| *n >= order);
                     } else {
-                        list.absent.insert(did.to_owned(), order);
+                        list.absent.insert(did, order);
                     }
                 }
             }
@@ -334,6 +334,25 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
             member.controls = None;
             member.lan = None;
         }
+    }
+
+    /// Reveal only the exact individual row the signed inventory supplied.
+    /// This is independent of whether the device supports local control.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn reveal_token(
+        &self,
+        country: &str,
+        target: &ReadTarget,
+        token_ref: uuid::Uuid,
+    ) -> Option<String> {
+        let list = self.inventory.list.lock().unwrap();
+        let member = list.members.get(&target.did)?.1.as_ref()?;
+        (list.country == country
+            && !member.group
+            && member.model == target.model
+            && member.spec_type == target.spec_type
+            && member.local.token_ref == Some(token_ref))
+        .then(|| member.local.token.clone())
     }
 
     /// A local snapshot replaces the last cloud grants for this light. Its
@@ -819,9 +838,9 @@ mod tests {
     fn absences_expire_with_the_last_older_request() {
         let inventory = Inventory::default();
         let first = inventory.begin();
-        inventory.begin().apply("ru", Some(&["d1"]), &[]);
+        inventory.begin().apply("ru", Some(&["d1"]), &mut []);
         let second = inventory.begin();
-        inventory.begin().apply("ru", Some(&["d2"]), &[]);
+        inventory.begin().apply("ru", Some(&["d2"]), &mut []);
         assert_eq!(inventory.list.lock().unwrap().absent.len(), 2);
         drop(first);
         {
@@ -841,12 +860,12 @@ mod tests {
         let old = inventory.begin();
         let ids: Vec<_> = (0..=MAX_ABSENCES).map(|n| n.to_string()).collect();
         let ids: Vec<_> = ids.iter().map(String::as_str).collect();
-        inventory.begin().apply("ru", Some(&ids), &[]);
+        inventory.begin().apply("ru", Some(&ids), &mut []);
         {
             let list = inventory.list.lock().unwrap();
             assert!(list.pending.is_empty() && list.absent.is_empty());
         }
-        old.apply("ru", None, &[]);
+        old.apply("ru", None, &mut []);
         assert_eq!(inventory.list.lock().unwrap().latest, 2);
     }
 }
