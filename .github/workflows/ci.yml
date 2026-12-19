@@ -56,6 +56,8 @@ jobs:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - run: node scripts/check-version.mjs
+      - run: node --test scripts/check-version.test.mjs
       - run: cargo install wasm-pack --version 0.14.0 --locked
       - name: Build the browser app and run offline WASM and startup tests
         run: pnpm test:browser

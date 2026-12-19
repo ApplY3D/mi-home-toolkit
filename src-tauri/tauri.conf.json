@@ -1,6 +1,6 @@
 {
   "productName": "Mi Home Toolkit",
-  "version": "1.4.2",
+  "version": "../package.json",
   "identifier": "com.mi-home-toolkit",
   "build": {
     "beforeDevCommand": "pnpm start",

@@ -4,6 +4,7 @@ import { provideTanStackQuery, QueryClient } from '@tanstack/angular-query-exper
 import type { Channel } from '@tauri-apps/api/core'
 import { clearMocks, mockIPC } from '@tauri-apps/api/mocks'
 import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from 'vitest'
+import { version } from '../../package.json'
 import { loggedInGuardWithRedirect } from './app.routes'
 import { AuthService, Prompt } from './auth.service'
 import { DeviceControls } from './card/device-controls'
@@ -2136,6 +2137,7 @@ describe('desktop sign-in and devices', () => {
 
     it('offers Auto and LAN only on the desktop, applied only after the backend agrees', async () => {
       const { fixture, dialog, calls, reply, session } = await setup()
+      expect(dialog.textContent).toContain(`Mi Home Toolkit v${version}`)
       const route = (name: string) => button(dialog, name)
       const chosen = () => ['Auto', 'LAN only'].map((n) => route(n).getAttribute('aria-pressed'))
       expect(chosen()).toEqual(['true', 'false'])
@@ -2187,6 +2189,7 @@ describe('desktop sign-in and devices', () => {
         expect(dialog.textContent).not.toContain('Device control')
         expect(button(dialog, 'Set up LAN control')).toBeUndefined()
         expect(dialog.textContent).toContain('Cache')
+        expect(dialog.textContent).toContain(`Mi Home Toolkit v${version}`)
       } finally {
         platform.supportsLocalLights = supported
       }

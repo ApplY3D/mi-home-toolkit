@@ -9,6 +9,7 @@ import {
   signal,
   untracked,
 } from '@angular/core'
+import { version } from '../../../../package.json'
 import { AuthService } from '../../auth.service'
 import { command } from '../../command'
 import { ChevronComponent, IconComponent } from '../../icon/icon.component'
@@ -126,6 +127,7 @@ export function formatBytes(bytes: number) {
             <p role="alert" class="mt-1.5">Could not clear the cache. Try again.</p>
           }
         </div>
+        <p class="secondary">Mi Home Toolkit v{{ version }}</p>
       </div>
     </dialog>
   `,
@@ -133,6 +135,7 @@ export function formatBytes(bytes: number) {
   imports: [ChevronComponent, IconComponent, DialogDirective],
 })
 export class SettingsDialogComponent {
+  readonly version = version
   auth = inject(AuthService)
   desktop = platform.supportsLocalLights
   visible = model(false)
