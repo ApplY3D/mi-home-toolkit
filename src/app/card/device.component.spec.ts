@@ -2922,6 +2922,152 @@ describe('device cards', () => {
     expect(mi.readLanControl).toHaveBeenCalledTimes(1)
   })
 
+  describe('diagnostic summary', () => {
+    const supported = platform.supportsLocalLights
+    afterEach(() => {
+      platform.supportsLocalLights = supported
+      mi.auth.lanOnly.set(false)
+    })
+
+    async function diagnostics(device = bulb) {
+      const write = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue(undefined)
+      const { open, button, settle, fixture } = await render(device)
+      const panel = await open()
+      button('Device info').click()
+      await settle()
+      const preview = panel.querySelector<HTMLTextAreaElement>(
+        'textarea[aria-label="Diagnostic summary"]'
+      )!
+      const disclosure = preview.closest('details')!
+      expect(disclosure.open).toBe(false)
+      disclosure.querySelector('summary')!.click()
+      await settle()
+      expect(preview.readOnly).toBe(true)
+      expect(write).not.toHaveBeenCalled()
+      const copy = button('Copy diagnostic summary')
+      const status = disclosure.querySelector('[role=status]')!
+      return {
+        preview,
+        copy,
+        status,
+        write,
+        button,
+        settle,
+        card: fixture.componentInstance.controls()!,
+      }
+    }
+
+    it('copies only the preview even with a revealed token and raw readings', async () => {
+      mi.getReadings.mockResolvedValue({
+        ...snapshot,
+        local: 'Active',
+        truncated: true,
+        verifySpec: true,
+        services: [
+          {
+            ...light,
+            properties: [power, { piid: 16, label: 'Debug', state: value('private-value') }],
+          },
+        ],
+      })
+      const device = {
+        ...bulb,
+        did: 'private-id',
+        name: 'Private name',
+        localip: '192.0.2.123',
+        mac: '02:00:ab:cd:ef:01',
+        ssid: 'private-network',
+        uid: 987654,
+        latitude: '12.3456',
+        longitude: '78.9012',
+        tokenRef: 'private-handle',
+        extra: { fw_version: '2.0.8_0022', secret: 'private-extra' },
+      }
+      const { preview, copy, status, write, button, settle, card } = await diagnostics(device)
+      button('Reveal token').click()
+      card.message.set('Private error')
+      card.stale.set(true)
+      await settle()
+      expect(preview.closest('dialog')!.textContent).toContain(bulb.token)
+      const expected = [
+        'Model: yeelink.light.color5',
+        'Firmware: 2.0.8_0022',
+        'Control: Auto',
+        'Last route: Local (miIO)',
+        'Result: Available',
+        'Settings: Stale',
+        'Spec: Unverified',
+        'Truncated: Yes',
+      ].join('\n')
+      expect(preview.value).toBe(expected)
+      copy.click()
+      await settle()
+      expect(write).toHaveBeenCalledExactlyOnceWith(expected)
+      expect(status.textContent).toBe('Summary copied')
+      expect(mi.getReadings).toHaveBeenCalledTimes(1)
+      expect(mi.getSpec).not.toHaveBeenCalled()
+    })
+
+    it.each([
+      ['192.0.2.123', '192.0.2.123'],
+      ['yeelink.light.color5\nPrivate', '1.2.3-private'],
+      ['example.fan.' + 'a'.repeat(32), '12345678901234567890123456789012'],
+    ])('rejects untrusted metadata and result text for %s', async (model, fw_version) => {
+      mi.getReadings.mockResolvedValue({ kind: 'private-error' })
+      const device = { ...bulb, model, extra: { fw_version } }
+      const { preview, copy, write, settle } = await diagnostics(device)
+      const expected = 'Model: Unknown\nControl: Auto\nLast route: Unknown\nResult: Unknown'
+      expect(preview.value).toBe(expected)
+      copy.click()
+      await settle()
+      expect(write).toHaveBeenCalledExactlyOnceWith(expected)
+    })
+
+    it('keeps missing and unsupported reports distinct and recovers after clipboard denial', async () => {
+      mi.auth.lanOnly.set(true)
+      mi.getReadings.mockResolvedValue(null)
+      const { preview, copy, status, write, card, settle } = await diagnostics(bulb)
+      const prefix = 'Model: yeelink.light.color5\nControl: LAN only\nLast route: Unknown\nResult: '
+      expect(preview.value).toBe(prefix + 'Unknown')
+      write.mockRejectedValueOnce(new Error('Private clipboard error'))
+      copy.click()
+      await settle()
+      expect(status.textContent).toBe('Select the summary and copy it manually.')
+      copy.click()
+      await settle()
+      expect(status.textContent).toBe('Summary copied')
+      card.readings.set({ kind: 'Unsupported' })
+      // A report arriving just before the click must not copy unseen text.
+      copy.click()
+      expect(write).toHaveBeenCalledTimes(2)
+      await settle()
+      expect(preview.value).toBe(prefix + 'Unsupported')
+      expect(status.textContent).toBe('')
+      copy.click()
+      await settle()
+      expect(write).toHaveBeenLastCalledWith(prefix + 'Unsupported')
+    })
+
+    it('updates a visible browser preview without carrying over a late copy result', async () => {
+      platform.supportsLocalLights = false
+      const { preview, copy, status, write, card, settle } = await diagnostics()
+      const prefix = 'Model: yeelink.light.color5\nControl: Browser (cloud only)\nLast route: '
+      expect(preview.value).toBe(prefix + 'Xiaomi Cloud\nResult: Available')
+      const slow = pending()
+      write.mockImplementationOnce(async () => {
+        await slow.promise
+      })
+      copy.click()
+      card.readings.set(undefined)
+      await settle()
+      expect(preview.value).toBe(prefix + 'Unknown\nResult: Unknown')
+      slow.resolve(null)
+      await settle()
+      expect(status.textContent).toBe('')
+      expect(write).toHaveBeenCalledExactlyOnceWith(prefix + 'Xiaomi Cloud\nResult: Available')
+    })
+  })
+
   describe('write feedback', () => {
     const reading = (level: number) => {
       const data = structuredClone(snapshot)

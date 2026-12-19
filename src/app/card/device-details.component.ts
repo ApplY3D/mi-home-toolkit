@@ -13,6 +13,7 @@ import { ChevronComponent, IconComponent } from '../icon/icon.component'
 import { MiService } from '../mi.service'
 import { platform } from '../platform/platform'
 import { specUrl } from '../platform/spec-url'
+import type { Readings } from '../types'
 import type { DeviceControls } from './device-controls'
 import { format } from './device-view'
 import { LanControlComponent } from './lan-control.component'
@@ -27,6 +28,22 @@ export function accessKey(access: string[] | undefined) {
     name: present.join(', ') || 'No access listed',
   }
 }
+
+// Only copy model codes and numeric firmware versions, even when Device info
+// can display more. Never include report payloads, device names or identifiers.
+const modelCode = /^(?=.*[a-z])[a-z0-9]{1,20}(?:\.[a-z0-9][a-z0-9_-]{0,19}){2}$/i
+const firmwareVersion = /^v?\d{1,3}\.\d{1,3}\.\d{1,4}(?:_\d{1,6})?$/
+const results = new Set<Readings['kind']>([
+  'Available',
+  'Busy',
+  'NoSpec',
+  'Unsupported',
+  'Offline',
+  'Stale',
+  'SpecUnavailable',
+  'Renewed',
+  'LanOnly',
+])
 
 @Component({
   selector: 'app-device-details',
@@ -69,6 +86,42 @@ export class DeviceDetailsComponent {
   format = format
   accessKey = accessKey
   copyStatus = signal('')
+  summary = computed(() => {
+    const card = this.card()
+    const { model } = card.device
+    const version = this.firmware()
+    const report = card.readings()
+    const available = report?.kind === 'Available' ? report : null
+    const control = !platform.supportsLocalLights
+      ? 'Browser (cloud only)'
+      : card.lanOnly
+        ? 'LAN only'
+        : 'Auto'
+    let route = 'Unknown'
+    if (available) {
+      if (available.local === 'Active' && platform.supportsLocalLights) route = 'Local (miIO)'
+      else if (!card.lanOnly && available.local === 'Standby')
+        route = 'Xiaomi Cloud (local unavailable)'
+      else if (!card.lanOnly && available.local === undefined) route = 'Xiaomi Cloud'
+    }
+    const lines = [
+      `Model: ${typeof model === 'string' && modelCode.test(model) ? model : 'Unknown'}`,
+    ]
+    if (version && firmwareVersion.test(version)) lines.push(`Firmware: ${version}`)
+    lines.push(
+      `Control: ${control}`,
+      `Last route: ${route}`,
+      `Result: ${report && results.has(report.kind) ? report.kind : 'Unknown'}`
+    )
+    if (card.stale()) lines.push('Settings: Stale')
+    if (available?.verifySpec === true) lines.push('Spec: Unverified')
+    if (available?.truncated === true) lines.push('Truncated: Yes')
+    return lines.join('\n')
+  })
+  summaryCopy = linkedSignal({
+    source: () => [this.card(), this.summary()],
+    computation: (): { message: string } | null => null,
+  })
   inspect = signal(false)
   mi = inject(MiService)
   token = linkedSignal({
@@ -138,6 +191,19 @@ export class DeviceDetailsComponent {
     } catch {
       this.copyStatus.set('Select the address to copy it.')
     }
+  }
+
+  async copySummary(preview: string) {
+    if (preview !== this.summary()) return
+    const request = { message: 'Copying…' }
+    this.summaryCopy.set(request)
+    let message = 'Summary copied'
+    try {
+      await navigator.clipboard.writeText(preview)
+    } catch {
+      message = 'Select the summary and copy it manually.'
+    }
+    if (!this.destroy.destroyed && this.summaryCopy() === request) this.summaryCopy.set({ message })
   }
 
   references(ids: number[] | null) {

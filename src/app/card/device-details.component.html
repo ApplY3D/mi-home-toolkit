@@ -274,3 +274,27 @@
     </div>
   }
 </div>
+<div class="device-report">
+  <details>
+    <summary class="disclosure">
+      <span>Diagnostic summary<small>Preview before sharing</small></span>
+      <app-chevron />
+    </summary>
+    <div>
+      @let preview = summary();
+      <textarea
+        aria-label="Diagnostic summary"
+        class="textarea field-sizing-content resize-y font-mono"
+        rows="8"
+        readonly
+        [value]="preview"
+      ></textarea>
+      <div class="flex flex-wrap items-center gap-2">
+        <button type="button" class="btn btn-sm" (click)="copySummary(preview)">
+          Copy<span class="sr-only"> diagnostic summary</span>
+        </button>
+        <span role="status">{{ summaryCopy()?.message }}</span>
+      </div>
+    </div>
+  </details>
+</div>
