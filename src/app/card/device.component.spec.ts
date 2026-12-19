@@ -3158,6 +3158,32 @@ describe('device cards', () => {
       expect(mi.getReadings).toHaveBeenCalledTimes(2)
     })
 
+    it('keeps the next gesture when the previous confirmation deadline passes', async () => {
+      mi.setProperty.mockResolvedValueOnce(matched(50)).mockResolvedValueOnce(matched(35))
+      mi.getReadings.mockResolvedValueOnce(snapshot).mockResolvedValueOnce(reading(50))
+      const { fixture, slider, settle } = await choose('pointer', 50)
+      const card = fixture.componentInstance.controls()!
+      await settle()
+      expect(card.pending()).toBe(false)
+      expect(slider().value).toBe('50')
+      await vi.advanceTimersByTimeAsync(confirmWithin - 50)
+      const read = pending()
+      mi.getReadings.mockReturnValueOnce(read.promise).mockResolvedValueOnce(reading(35))
+      card.refresh('renew')
+      drag(slider(), 35)
+      await settle()
+      expect(card.pending()).toBe(true)
+      expect(slider().value).toBe('35')
+      await vi.advanceTimersByTimeAsync(100)
+      await settle()
+      expect(card.pending()).toBe(true)
+      read.resolve(reading(50))
+      await vi.advanceTimersByTimeAsync(1)
+      await settle()
+      expect(mi.setProperty).toHaveBeenCalledTimes(2)
+      expect(slider().value).toBe('35')
+    })
+
     it('stops showing a choice when a confirmation stays unanswered', async () => {
       const read = pending()
       mi.setProperty.mockResolvedValueOnce(matched(50))

@@ -107,6 +107,15 @@ pub(super) fn label(text: &str) -> Option<String> {
 }
 
 pub(super) fn domain(spec: &Specification, siid: u32, piid: u32) -> Option<(&Property, Domain)> {
+    readable_domain(spec, siid, piid).filter(|(p, _)| p.access.iter().any(|a| a == "write"))
+}
+
+// A read-only switch can establish power, but its display hint alone cannot.
+pub(super) fn power_switch(spec: &Specification, siid: u32, piid: u32) -> bool {
+    matches!(readable_domain(spec, siid, piid), Some((_, Domain::Toggle)))
+}
+
+fn readable_domain(spec: &Specification, siid: u32, piid: u32) -> Option<(&Property, Domain)> {
     let service = spec.services.iter().find(|s| s.iid == siid)?;
     let p = service.properties.iter().find(|p| p.iid == piid)?;
     let mut device = spec
@@ -119,7 +128,7 @@ pub(super) fn domain(spec: &Specification, siid: u32, piid: u32) -> Option<(&Pro
     let property = standard(&p.urn, product)?;
     distinct_service(spec, service, service_type)?;
     let property_label = distinct_property(service, p, property)?;
-    if !p.access.iter().any(|a| a == "read") || !p.access.iter().any(|a| a == "write") {
+    if !p.access.iter().any(|a| a == "read") {
         return None;
     }
     let fan = match (kind, service_type) {

@@ -1573,6 +1573,64 @@ async fn unrelated_registry_failure_leaves_a_sibling_spec_outage_read_only() {
 }
 
 #[tokio::test]
+async fn local_adjustments_need_a_unique_trusted_power_reading() {
+    use crate::miot::{local::Rows, ReadTarget};
+    for case in ["duplicate", "foreign", "read-only"] {
+        let mut doc: Value = serde_json::from_str(SPEC).unwrap();
+        doc["services"].as_array_mut().unwrap().truncate(1);
+        let properties = doc["services"][0]["properties"].as_array_mut().unwrap();
+        match case {
+            "duplicate" => {
+                let mut other = properties[0].clone();
+                other["iid"] = json!(5);
+                other["description"] = json!("Auxiliary");
+                properties.push(other);
+            }
+            "foreign" => {
+                properties[0]["type"] =
+                    json!("urn:miot-spec-v2:property:on:00000006:other-product:1");
+            }
+            _ => properties[0]["access"] = json!(["read"]),
+        }
+        let transport =
+            ScriptedTransport::new(vec![response(200, INDEX), response(200, &doc.to_string())]);
+        let catalog = FakeStore::default().open(0);
+        let target = ReadTarget {
+            did: "100000001".into(),
+            model: MODEL.into(),
+            spec_type: Some(URN.into()),
+        };
+        let plan = catalog
+            .local_plan(&transport, &target, false, true)
+            .await
+            .unwrap();
+        let mut batch = plan.batches(&target).pop().unwrap();
+        for item in batch.as_array_mut().unwrap() {
+            item["code"] = json!(0);
+            item["value"] = match item["piid"].as_u64().unwrap() {
+                1 => json!(case != "duplicate"),
+                5 => json!(true),
+                3 => json!(70),
+                _ => json!(0),
+            };
+        }
+        let rows: Rows = serde_json::from_value(batch).unwrap();
+        let services = plan.decode(&target, vec![rows]).unwrap();
+        let (report, _) = plan.issue(&catalog, &target, services).unwrap();
+        let report = serde_json::to_value(report).unwrap();
+        let rows = &report["services"][0]["properties"];
+        assert!(rows[0].get("control").is_none());
+        assert_eq!(rows[1]["piid"], 3);
+        assert_eq!(
+            rows[1].get("control").is_some(),
+            case == "read-only",
+            "{case}"
+        );
+        transport.finish();
+    }
+}
+
+#[tokio::test]
 async fn local_retry_bypasses_a_failed_check_but_reuses_a_verified_registry() {
     let transport = ScriptedTransport::new(vec![
         response(200, INDEX),

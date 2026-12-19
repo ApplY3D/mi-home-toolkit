@@ -221,18 +221,24 @@ impl Snapshot {
         );
         for service in services.iter_mut() {
             // A local adjustment must not turn on a stopped fan or light.
-            let powered = service.properties.iter().any(|row| {
-                row.hint == Some("Power")
-                    && matches!(
-                        &row.state,
-                        ReadingState::Value {
-                            value: Value::Bool(true),
-                            ..
-                        }
-                    )
-            });
+            let allow_adjustments = !local
+                || service.properties.iter().any(|row| {
+                    row.hint == Some("Power")
+                        && super::policy::power_switch(
+                            &selection.record.data.spec,
+                            service.siid,
+                            row.piid,
+                        )
+                        && matches!(
+                            &row.state,
+                            ReadingState::Value {
+                                value: Value::Bool(true),
+                                ..
+                            }
+                        )
+                });
             for row in &mut service.properties {
-                if local && !powered && row.hint != Some("Power") {
+                if !allow_adjustments && row.hint != Some("Power") {
                     continue;
                 }
                 let ReadingState::Value { value, .. } = &row.state else {
