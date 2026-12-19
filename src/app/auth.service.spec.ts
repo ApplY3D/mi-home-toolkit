@@ -467,11 +467,14 @@ describe('desktop sign-in and devices', () => {
     expect(dialog.querySelector('select')!.value).toBe(first.country)
   })
 
+  const revealed = 'dummy-device-token'
   const lamp = {
     did: 'dummy-id', name: 'Desk lamp', model: 'dummy.light.demo', isOnline: true,
-    localip: '192.0.2.1', mac: '02:00:00:00:00:01', token: 'dummy-device-token',
+    localip: '192.0.2.1', mac: '02:00:00:00:00:01', token: '',
+    tokenRef: '00000000-0000-4000-8000-000000000001',
     spec_type: 'urn:miot-spec-v2:device:light:0000A001:dummy-demo:1',
   }
+  const replacementLamp = { ...lamp, name: 'New lamp', tokenRef: '00000000-0000-4000-8000-000000000002' }
   const metadata = {
     stale: false,
     urn: lamp.spec_type,
@@ -551,13 +554,13 @@ describe('desktop sign-in and devices', () => {
     const { fixture, page } = await renderLamp()
     const opener = page.querySelector<HTMLButtonElement>('article [aria-haspopup]')!
     await tools(page)
-    expect(page.innerHTML).not.toContain(lamp.token)
+    expect(page.innerHTML).not.toContain(revealed)
     button(page, 'Send raw command').click()
     await fixture.whenStable()
     const dialog = page.querySelector<HTMLDialogElement>('app-execute-command-dialog dialog[open]')!
     expect(page.querySelectorAll('dialog[open]')).toHaveLength(1)
     expect(dialog.querySelector('input')?.value).toBe('')
-    expect(page.innerHTML).not.toContain(lamp.token)
+    expect(page.innerHTML).not.toContain(revealed)
     button(dialog, 'Close').click()
     await fixture.whenStable()
     expect(dialog.open).toBe(false)
@@ -982,7 +985,7 @@ describe('desktop sign-in and devices', () => {
     button(page, 'Refresh specification').click()
     await expect.poll(() => page.textContent).toContain('Updated lamp')
     expect(page.textContent).not.toContain('outdated')
-    expect(page.textContent).not.toContain(lamp.token)
+    expect(page.textContent).not.toContain(revealed)
   })
 
   it('retries a failed explicit refresh of a missing pin and resets on reopen', async () => {
@@ -1033,18 +1036,65 @@ describe('desktop sign-in and devices', () => {
     })
   })
 
+  it('reveals only the requested desktop row and never puts its value in the list cache', async () => {
+    const { fixture, page } = await renderLamp()
+    await tools(page)
+    expect(page.textContent).toContain('••••••••')
+    expect(ipc).toHaveBeenCalledTimes(2)
+    ipc.mockReturnValueOnce(revealed).mockReturnValueOnce(null)
+    button(page, 'Reveal token').click()
+    await expect.poll(() => page.textContent).toContain(revealed)
+    expect(ipc).toHaveBeenLastCalledWith('reveal_token', {
+      sessionId: first.id, tokenRef: lamp.tokenRef,
+      target: { did: lamp.did, model: lamp.model, specType: lamp.spec_type },
+    })
+    expect(JSON.stringify(queries.getQueriesData({}))).not.toContain(revealed)
+    button(page, 'Hide token').click()
+    await fixture.whenStable()
+    expect(page.innerHTML).not.toContain(revealed)
+    button(page, 'Reveal token').click()
+    await expect.poll(() => page.textContent).toContain('Token unavailable')
+    expect(page.innerHTML).not.toContain(revealed)
+    expect(ipc).toHaveBeenCalledTimes(4)
+  })
+
+  for (const change of ['hide', 'close', 'session renewal', 'device replacement']) {
+    it(`ignores an outstanding desktop reveal after ${change}`, async () => {
+      const { fixture, page } = await renderLamp()
+      const late = pending<string>()
+      ipc.mockReturnValueOnce(late.promise)
+      await tools(page)
+      button(page, 'Reveal token').click()
+      await fixture.whenStable()
+      if (change === 'hide') button(page, 'Hide token').click()
+      else if (change === 'close') {
+        page.querySelector<HTMLButtonElement>('app-device dialog [aria-label="Close"]')!.click()
+      } else if (change === 'device replacement') {
+        ipc.mockReturnValueOnce([replacementLamp])
+        page.querySelector<HTMLButtonElement>('app-device [aria-label="Refresh device"]')!.click()
+        await expect.poll(() => page.textContent).toContain('New lamp')
+        await tools(page)
+      } else auth.session.set({ ...auth.session()!, revision: 1 })
+      await fixture.whenStable()
+      late.resolve(revealed)
+      await fixture.whenStable()
+      expect(page.innerHTML).not.toContain(revealed)
+      if (change !== 'close') expect(button(page, 'Reveal token')).toBeTruthy()
+    })
+  }
+
   for (const change of ['card refresh', 'region', 'account', 'logout']) {
     it(`drops a revealed token and late specification after ${change}`, async () => {
       const { fixture, page } = await renderLamp()
       const lookup = pending<unknown>()
-      const replacement = { ...lamp, name: 'New lamp', token: 'replacement-token' }
-      ipc.mockReturnValueOnce(lookup.promise)
+      const replacement = replacementLamp
+      ipc.mockReturnValueOnce(revealed).mockReturnValueOnce(lookup.promise)
       await tools(page)
       await fixture.whenStable()
       button(page, 'Reveal token').click()
       button(page, 'Capabilities').click()
       await expect.poll(() => page.textContent).toContain('Loading published')
-      expect(page.textContent).toContain(lamp.token)
+      expect(page.textContent).toContain(revealed)
       if (change === 'card refresh') {
         ipc.mockReturnValueOnce([replacement])
         page.querySelector<HTMLButtonElement>('app-device [aria-label="Refresh device"]')!.click()
@@ -1064,7 +1114,7 @@ describe('desktop sign-in and devices', () => {
         await tools(page)
         await fixture.whenStable()
       }
-      for (const field of [lamp.token, replacement.token, metadata.label]) {
+      for (const field of [revealed, replacement.tokenRef, metadata.label]) {
         expect(page.textContent).not.toContain(field)
       }
     })

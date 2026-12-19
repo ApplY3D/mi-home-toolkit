@@ -4,6 +4,7 @@ import {
   DestroyRef,
   inject,
   input,
+  linkedSignal,
   output,
   resource,
   signal,
@@ -58,10 +59,36 @@ export class DeviceDetailsComponent {
   })
   format = format
   accessKey = accessKey
-  showToken = signal(false)
   copyStatus = signal('')
   inspect = signal(false)
   mi = inject(MiService)
+  token = linkedSignal({
+    source: () => [this.card(), this.mi.auth.session()],
+    computation: (): { value?: string; failed?: boolean } | null => null,
+  })
+
+  async toggleToken() {
+    if (this.token() && !this.token()?.failed) {
+      this.token.set(null)
+      return
+    }
+    const request = {}
+    this.token.set(request)
+    const device = this.device()
+    // Browser devices already carry their token. Desktop requests just this row.
+    let value = device.token
+    if (!value) {
+      try {
+        value = (await this.mi.revealToken(device)) ?? ''
+      } catch {
+        value = ''
+      }
+    }
+    if (!this.destroy.destroyed && this.token() === request) {
+      this.token.set(value ? { value } : { failed: true })
+    }
+  }
+
   spec = resource({
     params: () => (this.inspect() ? this.device() : undefined),
     loader: ({ params, previous }) =>
@@ -90,6 +117,7 @@ export class DeviceDetailsComponent {
   }
 
   ngOnDestroy() {
+    this.token.set(null)
     this.card().showInfo(false)
     clearTimeout(this.slow)
   }

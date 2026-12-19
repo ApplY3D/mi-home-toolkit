@@ -9,7 +9,7 @@ A versatile tool for managing Mi Home smart devices.
 
 ## Features
 
-- View device information such as IP address and device ID
+- View device information such as IP address, device ID and masked token
 - Read, enable and disable LAN Control on supported Yeelight devices
 - Execute device commands
 - Handle login for 2FA-enabled Xiaomi accounts
@@ -54,9 +54,15 @@ account and survives restarts.
   the device list still use Xiaomi Cloud. The public catalog loads only if
   you request specifications. The browser build is cloud-only.
 
+Open **Device info → Reveal** to see a device token when Xiaomi supplies
+one for an individual device. **Hide** or close the panel to mask it again.
+Desktop list and refresh responses omit the token value. Only Reveal asks
+the native inventory for that one token, without a network request. The
+browser build still receives tokens in its device list.
+
 Compatible individually owned Wi-Fi color bulbs use the existing Xiaomi
-device token automatically. The desktop app keeps it in native memory and
-does not send it to the webview. macOS may ask for local network access.
+device token automatically in native memory. Revealing it is optional.
+macOS may ask for local network access.
 The app uses the private address from the device list, checks that it is on
 a directly connected subnet and verifies the bulb's reply before each change.
 There is no network scan or router identification. Refresh the device list

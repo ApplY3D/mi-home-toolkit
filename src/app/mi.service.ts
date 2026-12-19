@@ -95,6 +95,16 @@ export class MiService {
     return this.request<GetDevicesResponse>('get_devices')
   }
 
+  // Never put the revealed value in device data or the query cache.
+  revealToken({ did, model, spec_type, tokenRef }: Device) {
+    if (!tokenRef || this.auth.session()?.id !== this.sessionId) return null
+    return command<string | null>('reveal_token', {
+      sessionId: this.sessionId,
+      target: { did, model, specType: spec_type },
+      tokenRef,
+    })
+  }
+
   async getDevice(did: string) {
     const devices = await this.request<GetDevicesResponse>('get_device', { did })
     // An absent or repeated identity must never replace a card with another device.

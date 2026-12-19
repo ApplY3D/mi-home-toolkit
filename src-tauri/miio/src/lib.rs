@@ -151,6 +151,13 @@ pub struct Device {
     ssid: String,
     #[serde(default)]
     token: String,
+    #[cfg(not(target_arch = "wasm32"))]
+    #[serde(
+        skip_deserializing,
+        rename = "tokenRef",
+        skip_serializing_if = "Option::is_none"
+    )]
+    token_ref: Option<Uuid>,
     uid: Number,
 }
 
@@ -162,6 +169,7 @@ pub struct LocalBulb {
     pub did: String,
     pub ip: String,
     pub token: String,
+    token_ref: Option<Uuid>,
     pub revision: u64,
     sole_owner: bool,
 }
@@ -196,12 +204,16 @@ impl Device {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn local(&self, revision: u64) -> LocalBulb {
+    fn local(&mut self, revision: u64) -> LocalBulb {
+        // Only accepted, unambiguous inventory rows get a reference. It
+        // expires on refresh even if the same DID and model come back.
+        self.token_ref = (!self.token.is_empty()).then(Uuid::new_v4);
         LocalBulb {
             owner: self.uid.to_string(),
             did: self.did.clone(),
             ip: self.localip.clone(),
-            token: self.token.clone(),
+            token: std::mem::take(&mut self.token),
+            token_ref: self.token_ref,
             revision,
             // Recorded values for a Wi-Fi device in its owner's own list.
             sole_owner: self.share_flag.as_i64() == Some(0)
@@ -284,8 +296,8 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
                 device.lan_control = miot::supports_lan(&device.model, &device.did);
             }
         }
-        inventory.apply(country, device_ids, &devices.list);
-        // The signed native inventory is the only consumer of device tokens.
+        inventory.apply(country, device_ids, &mut devices.list);
+        // Even rejected or superseded rows must leave the desktop list stripped.
         #[cfg(not(target_arch = "wasm32"))]
         for device in &mut devices.list {
             device.local_control = self

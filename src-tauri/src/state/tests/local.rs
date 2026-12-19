@@ -496,13 +496,80 @@ async fn only_the_owners_own_wifi_bulb_is_ever_local() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn device_token_never_crosses_the_native_boundary() {
+async fn device_list_never_exposes_the_token() {
     let rig = Rig::new(false).await;
     let list = rig.state.get_devices(rig.info.id).await.unwrap();
     let card = &serde_json::to_value(list).unwrap()[0];
     assert_eq!(card["token"], "");
     assert_eq!(card["localControl"], true);
     rig.local().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn reveal_is_bound_to_the_current_individual_row_even_without_local_control() {
+    let rig = Rig::new(false).await;
+    let id = rig.info.id;
+    let mut item = device(DID, "demo.sensor");
+    item["token"] = json!("synthetic-token");
+    rig.cloud.lock().unwrap().inventory = vec![item];
+    let mut sensor = ReadTarget {
+        model: "demo.sensor".into(),
+        ..target()
+    };
+    let reference = |devices: Vec<Device>| {
+        let list = serde_json::to_value(devices).unwrap();
+        assert_eq!(list[0]["token"], "");
+        assert!(!list.to_string().contains("synthetic-token"));
+        assert!(list[0].get("localControl").is_none());
+        serde_json::from_value::<Uuid>(list[0]["tokenRef"].clone()).unwrap()
+    };
+    let first = reference(rig.state.get_devices(id).await.unwrap());
+    let reveal = |target: &ReadTarget, key| rig.state.reveal_token(id, target, key).unwrap();
+    assert!(reveal(&sensor, first).as_deref() == Some("synthetic-token"));
+    let next = reference(rig.state.get_device(id, DID).await.unwrap());
+    assert!(reveal(&sensor, first).is_none());
+    sensor.spec_type = Some("other".into());
+    assert!(reveal(&sensor, next).is_none());
+    sensor.spec_type = None;
+    assert!(reveal(&target(), next).is_none());
+    assert!(matches!(
+        rig.state.reveal_token(id + 1, &sensor, next),
+        Err(StaleSession)
+    ));
+    rig.state.set_lan_only(true);
+    rig.cloud.lock().unwrap().down = true;
+    assert!(reveal(&sensor, next).as_deref() == Some("synthetic-token"));
+    assert_eq!(rig.home.connects(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_reveal_for_duplicate_group_missing_or_empty_rows() {
+    let rig = Rig::new(false).await;
+    let id = rig.info.id;
+    let list = serde_json::to_value(rig.state.get_devices(id).await.unwrap()).unwrap();
+    let key: Uuid = serde_json::from_value(list[0]["tokenRef"].clone()).unwrap();
+    let mut group = device(DID, BULB);
+    group["pid"] = json!("17");
+    let mut empty = device(DID, BULB);
+    empty["token"] = json!("");
+    for rows in [
+        vec![device(DID, BULB), device(DID, BULB)],
+        vec![group],
+        vec![empty],
+        vec![],
+    ] {
+        rig.cloud.lock().unwrap().inventory = rows;
+        let list = serde_json::to_value(rig.state.get_devices(id).await.unwrap()).unwrap();
+        for row in list.as_array().unwrap() {
+            assert_eq!(row["token"], "");
+            assert!(row.get("tokenRef").is_none());
+        }
+        assert!(rig
+            .state
+            .reveal_token(id, &target(), key)
+            .unwrap()
+            .is_none());
+    }
 }
 
 #[tokio::test(start_paused = true)]
