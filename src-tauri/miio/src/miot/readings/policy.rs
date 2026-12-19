@@ -171,8 +171,32 @@ pub(super) struct Capability<'a> {
 }
 
 impl Capability<'_> {
-    // Capture same-service prerequisites, including read-only switches.
-    // Missing, conflicting or untrusted metadata cannot prove a safe state.
+    // Both planning and issuance use the complete service, including
+    // malformed or unreadable siblings that cannot prove a safe state.
+    pub(super) fn prerequisites<'a>(
+        &self,
+        spec: &Specification,
+        service: &'a Service,
+        local: bool,
+    ) -> Option<Vec<Capability<'a>>> {
+        let mut peers = vec![];
+        if !self.needs_power(service, local) {
+            return Some(peers);
+        }
+        let find = |key| service.properties.iter().find(|p| collides(&p.urn, key));
+        let power = find(("on", "00000006"))?;
+        peers.push(capability(spec, service, power)?);
+        let mode = ("mode", "00000008");
+        if matches!(self.role, Role::Purifier | Role::Humidifier)
+            && !collides(&self.property.urn, mode)
+        {
+            if let Some(p) = find(mode) {
+                peers.push(capability(spec, service, p)?);
+            }
+        }
+        Some(peers)
+    }
+
     pub(super) fn dependencies(
         &self,
         spec: &Specification,
@@ -180,42 +204,22 @@ impl Capability<'_> {
         rows: &super::ReadingService,
         local: bool,
     ) -> Option<Vec<(u32, Value)>> {
-        let mut peers = vec![];
-        if !self.needs_power(service, local) {
-            return Some(peers);
-        }
-        let capture = |p: &Property| {
-            let cap = capability(spec, service, p)?;
-            let row = rows.properties.iter().find(|row| row.piid == p.iid)?;
-            let super::ReadingState::Value { value, .. } = &row.state else {
-                return None;
-            };
-            if !cap.domain.contains(value) {
-                return None;
-            }
-            Some((p.iid, value.clone()))
-        };
-        let power = service
-            .properties
-            .iter()
-            .find(|p| collides(&p.urn, ("on", "00000006")))?;
-        let switch = capture(power)?;
-        if switch.1 != true {
-            return None;
-        }
-        peers.push(switch);
-        if matches!(self.role, Role::Purifier | Role::Humidifier)
-            && !collides(&self.property.urn, ("mode", "00000008"))
-        {
-            if let Some(mode) = service
-                .properties
-                .iter()
-                .find(|p| collides(&p.urn, ("mode", "00000008")))
-            {
-                peers.push(capture(mode)?);
-            }
-        }
-        Some(peers)
+        self.prerequisites(spec, service, local)?
+            .into_iter()
+            .map(|peer| {
+                let p = peer.property;
+                let row = rows.properties.iter().find(|row| row.piid == p.iid)?;
+                let super::ReadingState::Value { value, .. } = &row.state else {
+                    return None;
+                };
+                if !peer.domain.contains(value)
+                    || (collides(&p.urn, ("on", "00000006")) && value != true)
+                {
+                    return None;
+                }
+                Some((p.iid, value.clone()))
+            })
+            .collect()
     }
 
     fn needs_power(&self, service: &Service, local: bool) -> bool {

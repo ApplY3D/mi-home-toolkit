@@ -144,7 +144,6 @@ export type LocalSkip =
   | 'NoProperties'
   | 'TooManyProperties'
   | 'Text'
-  | 'NoDisplay'
 
 type LocalFallback = 'Standby' | 'Cooldown' | { Skipped: LocalSkip }
 
@@ -169,6 +168,7 @@ export type Readings =
       truncated: boolean
       verifySpec: boolean
       omitted?: number
+      omittedText?: number
       batchFailed?: boolean
       unavailableActions?: number
       local?: 'Active' | LocalFallback

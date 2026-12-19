@@ -3825,6 +3825,48 @@ describe('device cards', () => {
     await settle()
   })
 
+  it('explains the text field that keeps Auto on cloud', async () => {
+    mi.getReadings.mockResolvedValue({ ...snapshot, local: { Skipped: 'Text' } })
+    const device = { ...bulb, localControl: true, lanControl: false }
+    const { open, button, settle } = await render(device)
+    const panel = await open()
+    button('Device info').click()
+    await settle()
+    expect(panel.textContent).toContain('Auto keeps text fields on Xiaomi Cloud.')
+    expect(panel.textContent).not.toContain('omitted')
+  })
+
+  it('separates LAN text and budget omissions from an incomplete device reply', async () => {
+    mi.auth.lanOnly.set(true)
+    try {
+      mi.getReadings.mockResolvedValue({
+        ...snapshot,
+        local: 'Active',
+        batchFailed: true,
+        truncated: true,
+        omitted: 3,
+        omittedText: 1,
+      })
+      const device = { ...bulb, localControl: true, lanControl: false }
+      const { open, host, button, settle, fixture } = await render(device)
+      expect(button('Retry status')).toBeTruthy()
+      expect(host.querySelector('.power-button')).toBeNull()
+      expect(fixture.componentInstance.controls()!.onCard()).toHaveLength(0)
+      const panel = await open()
+      button('Device info').click()
+      await settle()
+      expect(panel.textContent).toContain('1 text field omitted')
+      expect(panel.textContent).toContain('2 fields omitted at the 18-field limit')
+      expect(panel.textContent).not.toContain('70-field')
+      const summary = panel.querySelector('textarea')!.value
+      expect(summary).toContain('Local read incomplete')
+      expect(summary).toContain('Omitted fields: 3')
+      expect(summary).not.toContain('Cloud batch')
+    } finally {
+      mi.auth.lanOnly.set(false)
+    }
+  })
+
   it('retires partial diagnostics while a renewed client waits for its first reply', async () => {
     const next = pending()
     mi.getReadings

@@ -86,10 +86,16 @@
   @if (omitted() || unavailable()) {
     <dt>Coverage</dt>
     <dd>
-      @if (omitted()) {
+      @if (omittedText()) {
         <span
-          >{{ omitted() }} {{ omitted() === 1 ? 'field' : 'fields' }} omitted at the 70-field
-          limit.</span
+          >{{ omittedText() }} text {{ omittedText() === 1 ? 'field' : 'fields' }} omitted on
+          LAN.</span
+        >
+      }
+      @if (overLimit()) {
+        <span
+          >{{ overLimit() }} {{ overLimit() === 1 ? 'field' : 'fields' }} omitted at the
+          {{ card().local() === 'Active' ? 18 : 70 }}-field limit.</span
         >
       }
       @if (unavailable()) {

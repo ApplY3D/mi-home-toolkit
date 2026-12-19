@@ -15,12 +15,10 @@ impl Peer {
     ) -> Option<Vec<ReadingService>> {
         let mut replies = vec![];
         for batch in plan.batches(target) {
-            let Reply::Ok(rows) = self
-                .call::<Rows>("get_properties", &batch, &current)
-                .await
-                .ok()?
+            let Ok(Reply::Ok(rows)) = self.call::<Rows>("get_properties", &batch, &current).await
             else {
-                return None;
+                // Only an initial LAN-only read may display an answered prefix.
+                break;
             };
             replies.push(rows);
         }

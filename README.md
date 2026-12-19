@@ -91,11 +91,15 @@ There is no network scan or router identification. Refresh the device list
 if the device has moved to a new address.
 
 For other Wi-Fi devices with a published MIoT model identifier, the desktop
-app tries local property reads. It requires a verified specification, a
-recognized reading and a complete numeric or boolean report of up to 18
-properties. Local and cloud controls use the same rules for supported
-MIoT settings. Outlet and wall switch controls require an exact specification
-match from the device list. Actions still require the cloud. Local MIoT
+app uses a verified specification to read up to 18 numeric or boolean
+properties locally, in batches of six. **Auto** stays on Xiaomi Cloud if a
+local read would leave out fields, supported actions or Yeelight controls.
+**LAN only** prioritizes settings and their required readings, then measurements.
+**Device info** shows how many text fields and additional readings were omitted.
+If the device answers only part of a local request, the values are read-only.
+Local changes require a complete check of the same fields before sending.
+Outlet and wall switch controls require an exact specification match from
+the device list. Actions still require the cloud. Local MIoT
 control has been tested with simulated devices. Firmware support varies,
 even when the same properties work in Xiaomi Cloud.
 

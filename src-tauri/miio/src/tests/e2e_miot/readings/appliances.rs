@@ -245,7 +245,7 @@ async fn local_preflight_matches_keys_target_and_peers_even_without_control_meta
         .issue(&catalog, &t, decode(reports()).unwrap())
         .unwrap();
     let rows = serde_json::to_value(readings).unwrap();
-    let mut change = request(&t, 6, &rows["services"][0]["properties"][1], json!(46));
+    let mut change = request(&t, 6, &rows["services"][0]["properties"][0], json!(46));
     assert!(view.validate(&catalog, &change).is_ok());
     change.value = json!(45);
     assert!(matches!(
@@ -405,8 +405,8 @@ async fn display_units_require_a_discrete_list_and_measurements_do_not_gate_them
     };
     let (readings, view) = plan.issue(&catalog, &t, decode(410)).unwrap();
     let rows = serde_json::to_value(readings).unwrap();
-    assert_eq!(rows["services"][1]["properties"][0]["hint"], "Measurement");
-    let unit = &rows["services"][0]["properties"][0];
+    assert_eq!(rows["services"][0]["properties"][0]["hint"], "Measurement");
+    let unit = &rows["services"][1]["properties"][0];
     assert_eq!(unit["hint"], "TemperatureUnit");
     assert!(view
         .validate(&catalog, &request(&t, 10, unit, json!(9)))
@@ -430,27 +430,166 @@ async fn display_units_require_a_discrete_list_and_measurements_do_not_gate_them
     }
 }
 
+fn diagnostic(iid: u32, format: &str) -> Value {
+    json!({"iid":iid,"type":format!("urn:example-spec:property:diagnostic-{iid}:000000AB"),
+        "format":format,"access":["read"]})
+}
+
+fn replies(
+    plan: &crate::miot::local::Plan,
+    target: &ReadTarget,
+    rows: &[Value],
+) -> Vec<crate::miot::local::Rows> {
+    plan.batches(target)
+        .iter()
+        .map(|batch| {
+            let values = batch
+                .as_array()
+                .unwrap()
+                .iter()
+                .rev()
+                .filter_map(|k| {
+                    rows.iter()
+                        .find(|v| v["siid"] == k["siid"] && v["piid"] == k["piid"])
+                })
+                .collect::<Vec<_>>();
+            serde_json::from_value(json!(values)).unwrap()
+        })
+        .collect()
+}
+
 #[tokio::test]
-async fn larger_devices_keep_the_complete_eighteen_field_lan_limit() {
-    for count in [18, 19] {
+async fn local_budget_keeps_settings_and_their_peers_before_diagnostics() {
+    for count in [18, 19, 40] {
         let mut spec = humidifier();
-        for id in 5..count {
-            spec["services"][1]["properties"].as_array_mut().unwrap().push(json!({
-                "iid":100+id,"type":format!("urn:example-spec:property:diagnostic-{id}:000000AB"),
-                "format":"uint8","access":["read"]
-            }));
+        let diagnostics = (0..count - 5)
+            .map(|i| diagnostic(100 + i, "uint8"))
+            .collect::<Vec<_>>();
+        spec["services"].as_array_mut().unwrap().insert(
+            0,
+            json!({
+                "iid":2,"type":"urn:example-spec:service:extra:000000AB","properties":diagnostics
+            }),
+        );
+        let mut expected = None;
+        for _ in 0..2 {
+            let (mi, mut catalog, t) = fixture(&spec).await;
+            catalog.clock = Some(100000);
+            let plan = catalog
+                .check_local_plan(&mi.transport, &t, false, true)
+                .await
+                .unwrap();
+            let batches = plan.batches(&t);
+            assert_eq!(batches.len(), 3);
+            assert!(batches.iter().all(|b| b.as_array().unwrap().len() == 6));
+            assert_eq!(
+                catalog
+                    .local_plan(&mi.transport, &t, false, false)
+                    .await
+                    .is_some(),
+                count == 18
+            );
+            if let Some(previous) = expected {
+                assert_eq!(previous, batches);
+            }
+            expected = Some(batches.clone());
+            let mut rows = reports();
+            rows.extend((0..13).map(|i| row(2, 100 + i, json!(7))));
+            let fresh = plan.decode(&t, replies(&plan, &t, &rows)).unwrap();
+            let (local, view) = plan.issue(&catalog, &t, fresh).unwrap();
+            let report = serde_json::to_value(local).unwrap();
+            assert_eq!(report["truncated"], count > 18);
+            assert_eq!(
+                report["omitted"].as_u64().unwrap_or(0),
+                u64::from(count - 18)
+            );
+            let main = report["services"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["siid"] == 6)
+                .unwrap();
+            let target = main["properties"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|p| p["piid"] == 3)
+                .unwrap();
+            let change = request(&t, 6, target, json!(46));
+            assert_eq!(
+                view.validate(&catalog, &change)
+                    .unwrap_or_else(|_| panic!())
+                    .batches(&t),
+                batches
+            );
+            catalog.clock = Some(100300);
+            assert!(matches!(
+                view.validate(&catalog, &change),
+                Err(WriteResult::Stale)
+            ));
+            mi.transport.finish();
+            for service in spec["services"].as_array_mut().unwrap() {
+                service["properties"].as_array_mut().unwrap().reverse();
+            }
+            spec["services"].as_array_mut().unwrap().reverse();
         }
+    }
+}
+
+#[tokio::test]
+async fn text_in_any_position_is_counted_and_auto_preserves_the_cloud_read() {
+    for at in [0, 1, 3] {
+        let mut spec = humidifier();
+        spec["services"][0]["properties"]
+            .as_array_mut()
+            .unwrap()
+            .insert(at, diagnostic(90, "string"));
         let (mi, catalog, t) = fixture(&spec).await;
+        assert_eq!(
+            catalog
+                .check_local_plan(&mi.transport, &t, false, false)
+                .await
+                .err(),
+            Some(crate::miot::local::Skip::Text)
+        );
         let plan = catalog
             .check_local_plan(&mi.transport, &t, false, true)
-            .await;
-        if count == 18 {
-            assert_eq!(plan.unwrap().batches(&t).len(), 3);
-        } else {
-            assert_eq!(
-                plan.err(),
-                Some(crate::miot::local::Skip::TooManyProperties)
-            );
+            .await
+            .unwrap();
+        let fresh = plan
+            .decode(&t, vec![serde_json::from_value(json!(reports())).unwrap()])
+            .unwrap();
+        let (local, _) = plan.issue(&catalog, &t, fresh).unwrap();
+        let local = serde_json::to_value(local).unwrap();
+        assert_eq!(local["omitted"], 1);
+        assert_eq!(local["omittedText"], 1);
+        assert!(local.to_string().contains("local-"));
+        mi.transport.finish();
+    }
+}
+
+#[tokio::test]
+async fn unhinted_values_are_only_readings_and_unsupported_only_stays_closed() {
+    for format in ["string", "bytes", "uint8"] {
+        let spec = json!({"type":"urn:miot-spec-v2:device:airer:0000ABCD:example-north:3","services":[
+            {"iid":3,"type":"urn:example-spec:service:extra:000000AB","properties":[diagnostic(2,format)]}
+        ]});
+        let (mi, catalog, t) = fixture(&spec).await;
+        for only in [true, false] {
+            let plan = catalog.local_plan(&mi.transport, &t, false, only).await;
+            assert_eq!(plan.is_some(), format == "uint8");
+            if let Some(plan) = plan {
+                let fresh = plan
+                    .decode(
+                        &t,
+                        vec![serde_json::from_value(json!([row(3, 2, json!(3))])).unwrap()],
+                    )
+                    .unwrap();
+                let (local, _) = plan.issue(&catalog, &t, fresh).unwrap();
+                let data = serde_json::to_value(local).unwrap();
+                assert_eq!(data["services"][0]["properties"][0]["state"]["value"], 3);
+                assert!(!data.to_string().contains("ticket"));
+            }
         }
         mi.transport.finish();
     }
@@ -483,10 +622,29 @@ async fn read_only_relay_still_requires_one_standard_boolean_per_service() {
             property["hint"].is_null() && property["control"].is_null(),
             "{case}"
         );
-        assert!(catalog
+        let plan = catalog
             .local_plan(&mi.transport, &t, false, true)
             .await
-            .is_none());
+            .unwrap();
+        let values = if case == "duplicate" {
+            vec![row(8, 9, json!(true)), row(8, 10, json!(false))]
+        } else {
+            vec![row(
+                8,
+                9,
+                if case == "numeric" {
+                    json!(1)
+                } else {
+                    json!(true)
+                },
+            )]
+        };
+        let fresh = plan
+            .decode(&t, vec![serde_json::from_value(json!(values)).unwrap()])
+            .unwrap();
+        let (local, _) = plan.issue(&catalog, &t, fresh).unwrap();
+        let data = serde_json::to_value(local).unwrap();
+        assert!(!data.to_string().contains("ticket") && !data.to_string().contains("hint"));
         mi.transport.finish();
     }
 }
@@ -510,9 +668,14 @@ async fn every_relay_in_a_bank_needs_a_distinct_channel_name() {
         let services = report(&mi, &catalog, &t, &rows).await;
         let check = |services: &Value| {
             assert_eq!(services.as_array().unwrap().len(), 2);
-            for (i, (siid, on)) in [(8, true), (6, false)].into_iter().enumerate() {
-                assert_eq!(services[i]["siid"], siid);
-                let p = &services[i]["properties"][0];
+            for (siid, on) in [(8, true), (6, false)] {
+                let service = services
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|s| s["siid"] == siid)
+                    .unwrap();
+                let p = &service["properties"][0];
                 assert_eq!(p["hint"], "Relay", "{a} / {b}");
                 assert_eq!(p["state"]["value"], on);
                 assert_eq!(p.get("control").is_some(), allowed, "{a} / {b}");
@@ -532,4 +695,145 @@ async fn every_relay_in_a_bank_needs_a_distinct_channel_name() {
         }
         mi.transport.finish();
     }
+}
+
+#[tokio::test]
+async fn omitted_siblings_still_block_an_ambiguous_relay_or_an_untrusted_mode() {
+    let mut channels = (1..=19)
+        .map(|i| channel(i, &format!("Channel {i}"), "switch:0000780C"))
+        .collect::<Vec<_>>();
+    channels[18]["description"] = json!("Relay 1");
+    let switch = json!({"type":"urn:miot-spec-v2:device:switch:0000A003:example-north:2","services":channels});
+    let (mi, catalog, t) = fixture(&switch).await;
+    let plan = catalog
+        .local_plan(&mi.transport, &t, false, true)
+        .await
+        .unwrap();
+    let replies = plan
+        .batches(&t)
+        .into_iter()
+        .map(|mut batch| {
+            for r in batch.as_array_mut().unwrap() {
+                r["code"] = json!(0);
+                r["value"] = json!(true);
+            }
+            serde_json::from_value(batch).unwrap()
+        })
+        .collect();
+    let fresh = plan.decode(&t, replies).unwrap();
+    let (report, _) = plan.issue(&catalog, &t, fresh).unwrap();
+    let report = serde_json::to_value(report).unwrap();
+    assert_eq!(report["omitted"], 1);
+    assert!(!report.to_string().contains("ticket"));
+    mi.transport.finish();
+
+    let mut spec = humidifier();
+    spec["services"][0]["properties"].as_array_mut().unwrap().push(json!({"iid":23,"type":"urn:miot-spec-v2:property:mode:00000008","format":"string","access":["read"]}));
+    let (mi, catalog, t) = fixture(&spec).await;
+    let plan = catalog
+        .local_plan(&mi.transport, &t, false, true)
+        .await
+        .unwrap();
+    let fresh = plan
+        .decode(&t, vec![serde_json::from_value(json!(reports())).unwrap()])
+        .unwrap();
+    let (report, _) = plan.issue(&catalog, &t, fresh).unwrap();
+    let report = serde_json::to_value(report).unwrap();
+    assert!(!report["services"][0].to_string().contains("ticket"));
+    assert!(report["services"][1].to_string().contains("ticket"));
+    mi.transport.finish();
+}
+
+#[tokio::test]
+async fn local_mode_is_required_even_when_read_only_and_late_in_the_spec() {
+    let mut spec = humidifier();
+    let main = spec["services"][0]["properties"].as_array_mut().unwrap();
+    main.extend((20..40).map(|id| diagnostic(id, "uint8")));
+    main.push(json!({"iid":90,"type":"urn:miot-spec-v2:property:mode:00000008","format":"uint8","access":["read"],
+        "value-list":[{"value":0,"description":"Auto"},{"value":1,"description":"Manual"}]}));
+    let (mi, catalog, t) = fixture(&spec).await;
+    let plan = catalog
+        .local_plan(&mi.transport, &t, false, true)
+        .await
+        .unwrap();
+    let decode = |mode: Option<u32>| {
+        let mut rows = reports();
+        rows.extend((20..40).map(|id| row(6, id, json!(1))));
+        if let Some(v) = mode {
+            rows.push(row(6, 90, json!(v)));
+        }
+        plan.decode(&t, replies(&plan, &t, &rows)).unwrap()
+    };
+    let (read, view) = plan.issue(&catalog, &t, decode(Some(0))).unwrap();
+    let report = serde_json::to_value(read).unwrap();
+    let target = &report["services"][0]["properties"][0];
+    assert_eq!(target["piid"], 3);
+    assert!(view
+        .validate(&catalog, &request(&t, 6, target, json!(46)))
+        .is_ok());
+    assert!(!view.unchanged(&decode(Some(1))));
+    assert!(!view.unchanged(&decode(None)));
+    let (partial, _) = plan.issue(&catalog, &t, decode(None)).unwrap();
+    assert!(!serde_json::to_value(partial)
+        .unwrap()
+        .to_string()
+        .contains("ticket"));
+    let mut wrong = t.clone();
+    wrong.did = "other".into();
+    assert!(plan.issue(&catalog, &wrong, decode(Some(0))).is_none());
+    let mut altered = decode(Some(0));
+    altered[0].properties.pop();
+    assert!(plan.issue(&catalog, &t, altered).is_none());
+    mi.transport.finish();
+}
+
+#[tokio::test]
+async fn auto_keeps_lamp_actions_and_lan_only_issues_properties_alone() {
+    let (mi, catalog, t) = fixture(&super::actions::fixture()).await;
+    assert_eq!(
+        catalog
+            .check_local_plan(&mi.transport, &t, false, false)
+            .await
+            .err(),
+        Some(crate::miot::local::Skip::CloudActions)
+    );
+    let values: Value = serde_json::from_str(RESULT).unwrap();
+    let cloud = report(&mi, &catalog, &t, values["result"].as_array().unwrap()).await;
+    assert!(cloud.to_string().contains("Transition"));
+    let plan = catalog
+        .local_plan(&mi.transport, &t, false, true)
+        .await
+        .unwrap();
+    let rows = plan
+        .decode(
+            &t,
+            vec![serde_json::from_value(values["result"].clone()).unwrap()],
+        )
+        .unwrap();
+    let (local, _) = plan.issue(&catalog, &t, rows).unwrap();
+    let local = serde_json::to_value(local).unwrap();
+    assert_eq!(local["unavailableActions"], 3);
+    assert!(local.to_string().contains("local-"));
+    assert!(!local.to_string().contains("Transition"));
+    mi.transport.finish();
+}
+
+#[tokio::test]
+async fn a_measurement_precedes_raw_diagnostics_at_the_boundary() {
+    let diagnostics = (1..=18).map(|i| diagnostic(i, "uint8")).collect::<Vec<_>>();
+    let spec = json!({"type":"urn:miot-spec-v2:device:airer:0000ABCD:example-north:3","services":[
+        {"iid":2,"type":"urn:example-spec:service:extra:000000AB","properties":diagnostics},
+        {"iid":40,"type":"urn:miot-spec-v2:service:environment:0000780A","properties":[
+            {"iid":70,"type":"urn:miot-spec-v2:property:co2-density:0000004B","access":["read"],"format":"float","unit":"ppm"}]}
+    ]});
+    let (mi, catalog, t) = fixture(&spec).await;
+    let plan = catalog
+        .local_plan(&mi.transport, &t, false, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        plan.batches(&t)[2][5],
+        json!({"did":"d1","siid":40,"piid":70})
+    );
+    mi.transport.finish();
 }
