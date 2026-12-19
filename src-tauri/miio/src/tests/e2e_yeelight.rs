@@ -1016,3 +1016,30 @@ async fn failed_legacy_transport_preserves_independent_miot_readings_only() {
     assert!(view.get("lights").is_none());
     assert_eq!(mi.transport.finish().len(), 5);
 }
+
+#[tokio::test]
+async fn an_indicator_does_not_reserve_the_named_main_light() {
+    let (mi, catalog) = setup(BULB).await;
+    let urn = "urn:miot-spec-v2:device:light:0000A001:yeelink-color5:1";
+    for body in [
+        json!({"instances":[{"model":BULB,"type":urn,"version":1}]}),
+        json!({"type":urn,"services":[{"iid":5,"type":"urn:miot-spec-v2:service:indicator-light:00007803",
+            "properties":[{"iid":8,"type":"urn:miot-spec-v2:property:on:00000006","format":"bool","access":["read","write"]}]}]}),
+        json!({"code":0,"result":[{"did":"100000001","siid":5,"piid":8,"code":0,"value":true}]}),
+        json!({"code":0,"result":["off","50","4500","65280"]}),
+    ] {
+        mi.transport
+            .append_response(response(200, &body.to_string()));
+    }
+    let view = mi
+        .read_properties(&catalog, "ru", &target(BULB), false, || true)
+        .await
+        .unwrap();
+    let view = serde_json::to_value(view).unwrap();
+    assert_eq!(view["services"][0]["properties"][0]["hint"], "Indicator");
+    assert!(view["services"][0]["properties"][0]["control"]["ticket"].is_string());
+    assert_eq!(view["lights"][0]["field"], "Power");
+    assert_eq!(view["lights"][0]["state"]["value"], false);
+    assert!(view["lights"][0]["control"]["ticket"].is_string());
+    mi.transport.finish();
+}

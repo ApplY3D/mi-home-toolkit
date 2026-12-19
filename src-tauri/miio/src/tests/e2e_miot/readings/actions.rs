@@ -608,3 +608,33 @@ async fn expiry_or_supersession_cannot_revive_a_consumed_action() {
         .iter()
         .all(|r| !r.url.ends_with("/action")));
 }
+
+#[tokio::test]
+async fn rotating_a_property_ticket_retires_the_previous_transition() {
+    let (mi, catalog) = lamp(&fixture().to_string()).await;
+    let snapshot = view(&mi, &catalog).await;
+    let transition = request(&snapshot);
+    let mut ticket = snapshot["services"][0]["properties"][1]["control"]["ticket"].clone();
+    for brightness in [40, 60] {
+        let change = serde_json::from_value(json!({
+            "target":transition["target"], "siid":2, "piid":3,
+            "value":brightness, "ticket":ticket
+        }))
+        .unwrap();
+        let item = json!({"did":"d1","siid":2,"piid":3,"code":0,"value":brightness});
+        for _ in 0..2 {
+            mi.transport.append_response(response(
+                200,
+                &json!({"code":0,"result":[item]}).to_string(),
+            ));
+        }
+        let result = mi
+            .set_property(&catalog, "ru", &change, || true)
+            .await
+            .unwrap();
+        ticket = serde_json::to_value(result).unwrap()["check"]["ticket"].take();
+        assert!(ticket.is_string());
+    }
+    assert_eq!(run(&mi, &catalog, &transition).await["kind"], "Stale");
+    assert_eq!(mi.transport.finish().len(), 8);
+}

@@ -548,6 +548,9 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
         let mut services: Vec<ReadingService> = Vec::new();
         let mut batch_failed = false;
         for (i, batch) in plan.chunks(BATCH).enumerate() {
+            let Some(spec) = spec else {
+                return Ok(Readings::Stale);
+            };
             if !valid() {
                 return Ok(Readings::Stale);
             }
@@ -566,12 +569,18 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
                     // Keep the completed batches, but don't repeat a failed
                     // round trip for each remaining group of properties.
                     batch_failed = true;
-                    append_batch(&mut services, &target.did, &plan[i * BATCH..], Vec::new());
+                    append_batch(
+                        spec,
+                        &mut services,
+                        &target.did,
+                        &plan[i * BATCH..],
+                        Vec::new(),
+                    );
                     break;
                 }
                 Ok(rows) => rows,
             };
-            append_batch(&mut services, &target.did, batch, rows);
+            append_batch(spec, &mut services, &target.did, batch, rows);
         }
         let verify_spec = selection.as_ref().is_some_and(|s| !s.verified());
         if !valid() {
@@ -595,7 +604,7 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
                 return Ok(Readings::Stale);
             };
             let mut snapshot = if let Some(selection) = &selection {
-                Snapshot::issue(selection, &mut services, now)
+                Snapshot::issue(selection, target, &mut services, now)
             } else {
                 let Some(view) = Snapshot::unmapped(catalog, now) else {
                     return Ok(Readings::Stale);
@@ -730,6 +739,7 @@ fn cloud_result<R: serde::de::DeserializeOwned>(
 }
 
 fn append_batch(
+    spec: &super::Specification,
     services: &mut Vec<ReadingService>,
     did: &str,
     batch: &[(&super::Service, &Property)],
@@ -757,7 +767,7 @@ fn append_batch(
         }
         let row = matches.remove(&(s.iid, p.iid)).flatten();
         services.last_mut().unwrap().properties.push(Reading {
-            hint: display_hint(s, p),
+            hint: display_hint(spec, s, p),
             piid: p.iid,
             label: p.label.clone(),
             format: p.format.clone(),
@@ -771,7 +781,24 @@ fn append_batch(
 // Display hints only. Private lookalikes, indicator switches and arbitrary
 // descriptions must not become the primary state. Grants still come solely
 // from policy::domain and the reported value.
-fn display_hint(s: &super::Service, p: &Property) -> Option<&'static str> {
+fn display_hint(
+    spec: &super::Specification,
+    s: &super::Service,
+    p: &Property,
+) -> Option<&'static str> {
+    policy::capability(spec, s, p)
+        .map(|c| c.hint)
+        .or_else(|| policy::relay_reading(spec, s, p))
+        .or_else(|| policy::measurement(spec, s, p))
+        .or_else(|| group_hint(spec, s, p))
+}
+
+// Keep group polling within the original limited read set.
+fn group_hint(
+    spec: &super::Specification,
+    s: &super::Service,
+    p: &Property,
+) -> Option<&'static str> {
     fn key(urn: &str) -> Option<(&str, &str)> {
         let mut parts = urn.strip_prefix("urn:miot-spec-v2:")?.split(':').skip(1);
         Some((parts.next()?, parts.next()?))
@@ -779,19 +806,25 @@ fn display_hint(s: &super::Service, p: &Property) -> Option<&'static str> {
     let light = ("light", "00007802");
     let fan = ("fan", "00007808");
     Some(match (key(&s.urn)?, key(&p.urn)?) {
-        (kind, ("on", "00000006")) if (kind == light || kind == fan) && p.format == "bool" => {
-            "Power"
-        }
-        // Each gang has its own service and may reuse the same property ID.
-        // A switch reports power without becoming a writable light or fan.
-        (("switch", "0000780C"), on @ ("on", "00000006"))
+        (("switch", "0000780C"), ("on", "00000006"))
             if p.format == "bool"
-                && matches!(p.unit.as_deref(), None | Some("none"))
-                && p.range.is_none()
-                && p.values.is_empty()
-                && policy::distinct_property(s, p, on).is_some() =>
+                && policy::capability(spec, s, p)
+                    .is_some_and(|c| c.role == policy::Role::Relay) =>
+        {
+            "Relay"
+        }
+        (kind, ("on", "00000006"))
+            if kind == fan && p.format == "bool" && key(&spec.urn)? == ("fan", "0000A005") =>
         {
             "Power"
+        }
+        // A work light on another appliance isn't primary power.
+        (kind, ("on", "00000006")) if kind == light && p.format == "bool" => {
+            if key(&spec.urn)? == ("light", "0000A001") {
+                "Power"
+            } else {
+                "Light"
+            }
         }
         (kind, ("mode", "00000008")) if kind == light || kind == fan => "Mode",
         (kind, ("brightness", "0000000D")) if kind == light => {
@@ -831,7 +864,9 @@ fn read_plan(spec: &super::Specification, group: bool) -> Vec<(&super::Service, 
         }
         for property in &service.properties {
             // Avoid arbitrary member data, including JSON in string properties.
-            if group && (property.format == "string" || display_hint(service, property).is_none()) {
+            if group
+                && (property.format == "string" || group_hint(spec, service, property).is_none())
+            {
                 continue;
             }
             if readable(property) {

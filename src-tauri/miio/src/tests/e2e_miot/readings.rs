@@ -148,7 +148,7 @@ async fn switch_gangs_report_independent_power_without_grants() {
     {
         assert_eq!(s["siid"], id);
         assert_eq!(s["label"], label);
-        assert_eq!(s["properties"][0]["hint"], "Power");
+        assert_eq!(s["properties"][0]["hint"], "Relay");
         assert_eq!(s["properties"][0]["state"]["value"], value);
     }
     for s in &services[2..] {
@@ -582,4 +582,5 @@ async fn later_expiry_discards_partial_readings_and_stops() {
 }
 
 mod actions;
+mod appliances;
 mod controls;

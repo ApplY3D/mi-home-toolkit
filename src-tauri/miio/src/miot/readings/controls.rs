@@ -134,6 +134,8 @@ impl Drop for Operation<'_> {
 pub(super) struct Grant {
     pub(super) ticket: String,
     pub(super) reported: Value,
+    // Same SIID as the grant. Empty for independent and legacy settings.
+    preflight: Vec<(u32, Value)>,
 }
 
 impl Grant {
@@ -147,6 +149,7 @@ impl Grant {
             Self {
                 ticket: ticket.clone(),
                 reported: value.clone(),
+                preflight: Vec::new(),
             },
             Control { ticket, domain },
         )
@@ -168,6 +171,7 @@ enum Binding {
 pub(super) struct Snapshot {
     binding: Binding,
     pub(super) lights: HashMap<LightField, Grant>,
+    refresh_required: bool,
     created: Instant,
     wall: Duration,
     pub(super) actions: HashMap<(u32, u32), String>,
@@ -177,6 +181,7 @@ pub(super) struct Snapshot {
 impl Snapshot {
     fn new(wall: Duration, binding: Binding) -> Self {
         Self {
+            refresh_required: false,
             created: Instant::now(),
             wall,
             binding,
@@ -197,16 +202,18 @@ impl Snapshot {
 
     pub(super) fn issue(
         selection: &Selection,
+        target: &ReadTarget,
         services: &mut Vec<ReadingService>,
         wall: Duration,
     ) -> Self {
-        let mut view = Self::properties(selection, services, wall, false);
+        let mut view = Self::properties(selection, target, services, wall, false);
         view.actions = super::actions::issue(&selection.record.data.spec, services);
         view
     }
 
     pub(super) fn properties(
         selection: &Selection,
+        target: &ReadTarget,
         services: &mut [ReadingService],
         wall: Duration,
         local: bool,
@@ -219,40 +226,36 @@ impl Snapshot {
                 record: Arc::downgrade(&selection.record),
             },
         );
-        for service in services.iter_mut() {
-            // A local adjustment must not turn on a stopped fan or light.
-            let allow_adjustments = !local
-                || service.properties.iter().any(|row| {
-                    row.hint == Some("Power")
-                        && super::policy::power_switch(
-                            &selection.record.data.spec,
-                            service.siid,
-                            row.piid,
-                        )
-                        && matches!(
-                            &row.state,
-                            ReadingState::Value {
-                                value: Value::Bool(true),
-                                ..
-                            }
-                        )
-                });
-            for row in &mut service.properties {
-                if !allow_adjustments && row.hint != Some("Power") {
-                    continue;
-                }
+        let spec = &selection.record.data.spec;
+        for service in services {
+            let Some(metadata) = spec.services.iter().find(|s| s.iid == service.siid) else {
+                continue;
+            };
+            for i in 0..service.properties.len() {
+                let row = &service.properties[i];
                 let ReadingState::Value { value, .. } = &row.state else {
                     continue;
                 };
-                let Some((_, domain)) = domain(&selection.record.data.spec, service.siid, row.piid)
-                    .filter(|(_, d)| d.contains(value))
+                let Some(capability) = domain(spec, target, service.siid, row.piid) else {
+                    continue;
+                };
+                if !capability.domain.contains(value) {
+                    continue;
+                }
+                let Some(mut peers) = capability.dependencies(spec, metadata, service, local)
                 else {
                     continue;
                 };
-                let (grant, control) =
+                view.refresh_required |= !capability.role.specialized();
+                let domain = capability.domain;
+                let (mut grant, control) =
                     Grant::named(value, domain, if local { "local-" } else { "" });
+                if !local && !peers.is_empty() {
+                    peers.push((row.piid, value.clone()));
+                    grant.preflight = peers;
+                }
                 view.grants.insert((service.siid, row.piid), grant);
-                row.control = Some(control);
+                service.properties[i].control = Some(control);
             }
         }
         view
@@ -409,11 +412,49 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
                 && selection.eligible(catalog, target)
         };
         let spec = &selection.record.data.spec;
-        let Some((property, domain)) = domain(spec, *siid, *piid) else {
+        let Some(capability) = domain(spec, target, *siid, *piid) else {
             return Ok(Stale);
         };
+        let domain = capability.domain;
+        let property = capability.property;
         if !domain.contains(value) || *value == snapshot.grants[&key].reported {
             return Ok(Invalid);
+        }
+        let expected = &snapshot.grants[&key].preflight;
+        if !expected.is_empty() {
+            if !valid() || !snapshot.fresh(catalog) {
+                return Ok(Stale);
+            }
+            let params = expected
+                .iter()
+                .map(|(id, _)| json!({"did":target.did,"siid":siid,"piid":id}))
+                .collect();
+            let rows = match self.read_batch(country, params).await {
+                Err(e) if e.is::<SessionExpired>() => return Err(e),
+                Ok(rows) if rows.len() == expected.len() => rows,
+                _ => return Ok(Stale),
+            };
+            // Use the same keyed decoder as the original snapshot. It
+            // preserves plan order and marks duplicate or foreign rows absent.
+            let Some(service) = spec.services.iter().find(|s| s.iid == *siid) else {
+                return Ok(Stale);
+            };
+            let batch: Vec<_> = expected
+                .iter()
+                .filter_map(|(id, _)| {
+                    service
+                        .properties
+                        .iter()
+                        .find(|p| p.iid == *id)
+                        .map(|p| (service, p))
+                })
+                .collect();
+            let mut fresh = vec![];
+            super::append_batch(spec, &mut fresh, &target.did, &batch, rows);
+            if batch.len() != expected.len() || !fresh.iter().flat_map(|s| &s.properties).zip(expected)
+                .all(|(r,(_,previous))| matches!(&r.state, ReadingState::Value { value, .. } if value == previous)) {
+                return Ok(Stale);
+            }
         }
         let item = json!({"did":target.did, "siid":siid, "piid":piid,"value":value});
         let mut request = self.signed_post(
@@ -455,18 +496,22 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
                     .map_or(ReadingState::Unavailable, |row| decode(property, row));
                 match &state {
                     ReadingState::Value { value: actual, .. } if actual == value => {
-                        let ticket = if !pending && snapshot.fresh(catalog) {
-                            // MIoT can change the mode or power required by legacy
-                            // controls. Keep the other MIoT grants and their deadline.
-                            snapshot.lights.clear();
-                            let (grant, control) = Grant::issue(actual, domain);
-                            snapshot.grants.insert(key, grant);
-                            self.inventory
-                                .publish(target, order, snapshot)
-                                .then_some(control.ticket)
-                        } else {
-                            None
-                        };
+                        // A one-field readback cannot revalidate related
+                        // settings on another service or appliance channel.
+                        let ticket =
+                            if !pending && snapshot.fresh(catalog) && !snapshot.refresh_required {
+                                // Only the property grants keep their original deadline.
+                                // Legacy controls and actions need a new snapshot.
+                                snapshot.lights.clear();
+                                snapshot.actions.clear();
+                                let (grant, control) = Grant::issue(actual, domain);
+                                snapshot.grants.insert(key, grant);
+                                self.inventory
+                                    .publish(target, order, snapshot)
+                                    .then_some(control.ticket)
+                            } else {
+                                None
+                            };
                         Check::Matched { state, ticket }
                     }
                     ReadingState::Value { .. } => Check::Different { state },

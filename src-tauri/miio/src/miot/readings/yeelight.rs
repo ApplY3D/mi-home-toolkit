@@ -166,7 +166,9 @@ pub(super) fn lights(target: &ReadTarget, spec: Option<&Specification>) -> Vec<L
                     Some("color-temperature") => (Temperature, BackgroundTemperature),
                     _ => continue,
                 };
-                if policy::domain(spec, service.iid, p.iid).is_some() {
+                if policy::domain(spec, target, service.iid, p.iid)
+                    .is_some_and(|c| c.role == policy::Role::Light)
+                {
                     fields.retain(|f| *f != main && (service.iid == 2 || *f != background));
                 }
             }

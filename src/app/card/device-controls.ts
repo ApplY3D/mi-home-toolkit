@@ -26,6 +26,7 @@ import {
   remembered,
   resolveLayout,
   rowKey,
+  settings,
   shortcutLabel,
   supportsLan,
 } from './device-view'
@@ -43,8 +44,12 @@ type Choice = {
   key: string
   label: string
   value: Value
+  // Mode or switch values shown when the user made this adjustment.
+  requires: { key: string; value: Value | string }[]
   // The last value sent for this field that no report has shown yet.
   sent?: Value
+  // An accepted but uncertain change permits only bounded readback.
+  checking?: { later: boolean }
   // The bulb's own connection already failed once before this value was sent.
   retried?: boolean
   // A previous mode belongs to one local report. Never replay it on a new view.
@@ -60,6 +65,7 @@ export const confirmations = [1500, 3000]
 export const confirmWithin = 12_000
 // A choice that waits longer than this for its turn is not sent.
 export const sendWithin = 15_000
+const droppedLater = 'Later changes were not sent.'
 const slow = 3000
 // One read serves all the changes a bulb reports within this time.
 const gather = 250
@@ -69,6 +75,24 @@ const settingDelay = 1200
 
 // A light shows one of these at a time, so the last choice replaces the others.
 const modes = new Set<Field['hint']>(['Rgb', 'Temperature', 'Mode'])
+
+// An adjustment chosen on top of a pending setting can only be sent
+// once the same service actually reports that setting.
+function dependsOn(target: Field['hint'], peer: Field['hint']) {
+  switch (target) {
+    case 'TargetHumidity':
+    case 'Speed':
+      return peer === 'Power' || peer === 'Mode'
+    case 'Mode':
+      return peer === 'Power'
+    case 'DisplayBrightness':
+      return peer === 'Display'
+    case 'IndicatorBrightness':
+      return peer === 'Indicator'
+    default:
+      return false
+  }
+}
 
 // One key per setting, whichever route reported it.
 function rows(device: Device, snapshot: Snapshot) {
@@ -80,42 +104,47 @@ function rows(device: Device, snapshot: Snapshot) {
   ]
 }
 
-// A fresh cloud ticket alone cannot confirm that the local adjustment still
-// makes sense. Like the local check, include settings from every service.
-const settings = new Set<Reading['hint']>([
-  'Power',
-  'Mode',
-  'Speed',
-  'Brightness',
-  'Temperature',
-  'Rgb',
-])
-
-const speedDependencies = new Set<Reading['hint']>(['Power', 'Mode'])
-
+// A replacement grant can only carry a gesture made in the same context.
+// Match setting identities across services, including read-only dependencies.
+// Changes to sensor readings or the order of the report don't affect a choice.
 function sameSettings(
   before: Snapshot,
   after: Snapshot,
-  hints = settings,
-  choices?: ReadonlyMap<string, Choice>
+  field: Field,
+  choices: ReadonlyMap<string, Choice>
 ) {
   const controls = (data: Snapshot) =>
-    new Map(
-      data.services.flatMap(({ siid, properties }) =>
-        properties
-          .filter((row) => hints.has(row.hint))
-          .map((row) => [`${siid}-${row.piid}`, row] as const)
-      )
+    data.services.flatMap(({ siid, label, properties }) =>
+      properties
+        .filter((row) => settings.includes(row.hint) || row.control)
+        .map((row) => [siid + '-' + row.piid, { label, row }] as const)
     )
   const old = controls(before)
-  const current = controls(after)
-  if (!old.size || old.size !== current.size) return false
-  for (const [key, { hint, state }] of old) {
+  const current = new Map(controls(after))
+  if (before.truncated !== after.truncated || !old.length || old.length !== current.size)
+    return false
+  for (const [key, { label, row }] of old) {
     const next = current.get(key)
-    if (state.kind !== 'Value' || next?.state.kind !== 'Value' || hint !== next.hint) return false
-    // A readback of our own mode change can accompany a newer speed choice.
-    if (state.value !== next.state.value && choices?.get(key)?.sent !== next.state.value)
+    const state = next?.row.state
+    if (
+      row.state.kind !== 'Value' ||
+      state?.kind !== 'Value' ||
+      label !== next?.label ||
+      row.hint !== next.row.hint ||
+      row.label !== next.row.label ||
+      row.unit !== next.row.unit ||
+      row.format !== next.row.format
+    )
       return false
+    if (key === field.key) {
+      if (JSON.stringify(row.control?.domain) !== JSON.stringify(next.row.control?.domain))
+        return false
+      // A fan's absolute speed may change during a drag on this route.
+      if (field.hint === 'Speed' && before.local === after.local && !choices.get(key)?.retried)
+        continue
+    }
+    // Accept the device's readback of our previous choice, e.g. a mode change.
+    if (row.state.value !== state.value && choices.get(key)?.sent !== state.value) return false
   }
   return true
 }
@@ -170,6 +199,7 @@ export class DeviceControls {
   checkingLan = signal(false)
   choices = signal<ReadonlyMap<string, Choice>>(new Map())
   pending = computed(() => this.choices().size > 0)
+  private checking = computed(() => [...this.choices().values()].some((c) => c.checking))
   busy = computed(() => this.working() || this.manual() || this.pending())
   // Property controls accept the next choice while an earlier one settles. A
   // replacement card shows the last view without grants until its own read.
@@ -180,6 +210,7 @@ export class DeviceControls {
       this.manual() ||
       this.refreshingDevice() ||
       this.exclusive() ||
+      this.checking() ||
       this.readings()?.kind !== 'Available'
   )
   // Raw commands have their own per-device exclusion in the dialog. Never
@@ -413,10 +444,11 @@ export class DeviceControls {
     else this.advance()
   }
 
-  // An unconfirmed choice ends quietly here, an unsent one is named. The next
+  // Keep an uncertain outcome and name any dropped choices. The next
   // visible moment reads again, even if a confirmation already renewed grants.
   hidden() {
     if (this.pending() || this.operating() || this.held) this.unread = true
+    if (this.checking()) this.giveUp(true)
     const unsent = [...this.choices().values()].filter((c) => c.value !== c.sent)
     if (unsent.length) this.message.set(this.unsent(unsent))
     this.shown = false
@@ -701,17 +733,16 @@ export class DeviceControls {
     if (!view) return this.giveUp()
     const fields = new Map(view.sections.flatMap((s) => s.fields).map((f) => [f.key, f]))
     const stillApplies = (field: Field) => {
-      if (previous?.kind !== 'Available' || previous.local !== 'Active') return true
-      if (view.snapshot.local !== 'Active')
-        return localBulb(this.device)
-          ? sameLightSetting(previous, field, fields.get('Power'))
-          : sameSettings(previous, view.snapshot)
-      // Reads are held during a gesture. The previous report is still the
-      // one the user chose against, even when the poll finished mid-drag.
-      return (
-        field.hint !== 'Speed' ||
-        sameSettings(previous, view.snapshot, speedDependencies, this.choices())
-      )
+      if (previous?.kind !== 'Available') return false
+      // Classic bulbs use shared names across their two protocols.
+      if ('field' in field.reported || field.published)
+        return (
+          !localBulb(this.device) ||
+          previous.local !== 'Active' ||
+          view.snapshot.local === 'Active' ||
+          sameLightSetting(previous, field, fields.get('Power'))
+        )
+      return sameSettings(previous, view.snapshot, field, this.choices())
     }
     const next = new Map(this.choices())
     const dropped: Choice[] = []
@@ -727,8 +758,10 @@ export class DeviceControls {
       const stored = unshown(field)
       const shown = state.value === choice.sent && !stored
       const sent = shown ? undefined : choice.sent
-      if (sent === undefined && state.value === choice.value && !stored) next.delete(key)
-      else if (
+      if (sent === undefined && state.value === choice.value && !stored) {
+        next.delete(key)
+        if (choice.checking) this.message.set(choice.checking.later ? droppedLater : '')
+      } else if (
         sent !== choice.value &&
         (field.passive || !this.grants.has(key) || !stillApplies(field))
       ) {
@@ -763,7 +796,8 @@ export class DeviceControls {
         choice.label +
           ' · ' +
           text +
-          (choice.value === choice.sent ? '' : ' Last change not sent. Choose again.'),
+          (choice.value === choice.sent ? '' : ' Last change not sent. Choose again.') +
+          (choice.checking?.later ? ' ' + droppedLater : ''),
       ]
     })
     return [...sent, ...(unsent.length ? [this.unsent(unsent)] : [])].join(' ')
@@ -793,14 +827,23 @@ export class DeviceControls {
       this.message.set(this.unsent(late))
       return this.advance()
     }
-    const unsent = [...choices.values()].filter((c) => c.value !== c.sent)
+    // A fresh ticket can still describe the old mode. Only ready choices
+    // need grants now. The others wait for the usual bounded readbacks.
+    const ready = [...choices.values()].filter(
+      (c) =>
+        c.value !== c.sent &&
+        c.requires.every(({ key, value }) => {
+          const state = this.field(key)?.reported.state
+          return !choices.has(key) && state?.kind === 'Value' && state.value === value
+        })
+    )
     const granted = this.remaining() > 0 ? this.grants : new Map<string, Grant>()
-    for (const choice of unsent) {
+    for (const choice of ready) {
       const grant = granted.get(choice.key)
       if (grant && (grant.value !== choice.value || grant.stored))
         return this.dispatch(choice, grant)
     }
-    if (unsent.some((c) => !granted.has(c.key))) return this.refresh('confirm')
+    if (ready.some((c) => !granted.has(c.key))) return this.refresh('confirm')
     // A panel opening or window focus can call advance again mid-wait.
     // Only the timer itself should consume this confirmation.
     if (this.timer !== undefined) return
@@ -941,26 +984,35 @@ export class DeviceControls {
   }
 
   private settle({ key, label }: Choice, value: Value, result: WriteResult, stamp: GrantStamp) {
+    const later = [...this.choices().values()].some((c) => c.value !== c.sent)
     if (result.kind !== 'Acknowledged' || result.check.kind === 'Renewed') {
-      // Anything chosen after an uncertain or refused change is not sent.
-      const later = [...this.choices().values()].some((c) => c.value !== c.sent)
       this.choices.set(new Map())
       this.retire()
       this.unread = true
-      this.message.set(
-        label + ' · ' + writeMessage(result) + (later ? ' Later changes were not sent.' : '')
-      )
+      this.message.set(label + ' · ' + writeMessage(result) + (later ? ' ' + droppedLater : ''))
       return
     }
-    if (result.view && stamp.current()) {
+    const uncertain = result.pending || result.check.kind === 'Unavailable'
+    if (uncertain) {
+      // Keep sent values for comparison, never the choices made on top
+      // of them. Neither a returned ticket nor a view proves completion.
+      this.dropEdit()
+      this.retire()
+      const sent = new Map(this.choices())
+      for (const choice of sent.values()) this.withdraw(sent, choice)
+      sent.set(key, { ...sent.get(key)!, checking: { later } })
+      this.choices.set(sent)
+      this.message.set(label + ' · ' + writeMessage(result) + (later ? ' ' + droppedLater : ''))
+    } else if (result.view && stamp.current()) {
       // The bulb answered with its whole state. Nothing is left to confirm.
       const generation = this.generation
       this.grants.clear()
       this.waits = []
       return this.install(result.view, stamp, () => this.inView() && generation === this.generation)
     }
-    const matched = result.check.kind === 'Matched' && !result.pending
-    const ticket = result.check.kind === 'Matched' && matched && result.check.ticket
+    const { check } = result
+    const matched = !uncertain && check.kind === 'Matched'
+    const ticket = matched && check.ticket
     // Only an exact readback keeps grants, on their original deadline.
     if (ticket) this.grants.set(key, { ticket, value })
     else this.grants.clear()
@@ -1058,7 +1110,7 @@ export class DeviceControls {
         (this.busy() || this.stale() || this.local() !== 'Active' || !remembered(field))) ||
       !this.inView() ||
       snapshot?.kind !== 'Available' ||
-      !rows(this.device, snapshot).some(([, row]) => row === field.reported) ||
+      this.field(key)?.reported !== field.reported ||
       field.passive ||
       !granted(field) ||
       state.kind !== 'Value' ||
@@ -1093,6 +1145,12 @@ export class DeviceControls {
       next.set(key, {
         key,
         label: shortcutLabel(field),
+        requires: (section?.fields ?? []).flatMap((peer) => {
+          const state = peer.row.state
+          return dependsOn(hint, peer.hint) && state.kind === 'Value'
+            ? [{ key: peer.key, value: state.value }]
+            : []
+        }),
         recall,
         value,
         sent,

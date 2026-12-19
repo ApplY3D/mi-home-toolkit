@@ -67,7 +67,7 @@ impl<S: Store> Catalog<S> {
         if plan.is_empty()
             || plan.len() > MAX_BATCHES * BATCH_SIZE
             || plan.iter().any(|(_, p)| p.format == "string")
-            || !plan.iter().any(|(s, p)| display_hint(s, p).is_some())
+            || !plan.iter().any(|(s, p)| display_hint(spec, s, p).is_some())
         {
             return None;
         }
@@ -104,7 +104,13 @@ impl Plan {
             if rows.len() != batch.len() {
                 return None;
             }
-            append_batch(&mut services, &target.did, batch, rows);
+            append_batch(
+                &self.0.record.data.spec,
+                &mut services,
+                &target.did,
+                batch,
+                rows,
+            );
         }
         // append_batch joins by DID and both IIDs. A missing/duplicate key,
         // invalid type or device error must never authorize a partial view.
@@ -124,10 +130,11 @@ impl Plan {
         if !self.current(catalog, target) {
             return None;
         }
-        let snapshot = Snapshot::properties(&self.0, &mut services, catalog.wall_time()?, true);
+        let snapshot =
+            Snapshot::properties(&self.0, target, &mut services, catalog.wall_time()?, true);
         let view = View {
             snapshot,
-            state: settings(&services),
+            state: settings(&services)?,
         };
         Some((
             Readings::Available {
@@ -143,27 +150,43 @@ impl Plan {
 
 // Compare the settings that a change can depend on. Ambient temperature
 // or a diagnostic counter changing between reads should not block a fan.
-fn settings(services: &[ReadingService]) -> Vec<Value> {
-    services
-        .iter()
-        .flat_map(|s| &s.properties)
-        .filter_map(|row| match &row.state {
-            ReadingState::Value { value, .. }
-                if matches!(
-                    row.hint,
-                    Some("Power" | "Mode" | "Brightness" | "Temperature" | "Speed" | "Rgb")
-                ) =>
-            {
-                Some(value.clone())
+type Settings = HashMap<(u32, u32), Value>;
+
+fn settings(services: &[ReadingService]) -> Option<Settings> {
+    let mut state = HashMap::new();
+    for service in services {
+        for row in &service.properties {
+            if matches!(
+                row.hint,
+                None | Some(
+                    "AirTemperature"
+                        | "Humidity"
+                        | "Battery"
+                        | "Status"
+                        | "Volume"
+                        | "Light"
+                        | "Measurement"
+                )
+            ) {
+                continue;
             }
-            _ => None,
-        })
-        .collect()
+            let ReadingState::Value { value, .. } = &row.state else {
+                return None;
+            };
+            if state
+                .insert((service.siid, row.piid), value.clone())
+                .is_some()
+            {
+                return None;
+            }
+        }
+    }
+    Some(state)
 }
 
 pub struct View {
     snapshot: Snapshot,
-    state: Vec<Value>,
+    state: Settings,
 }
 
 impl View {
@@ -172,7 +195,7 @@ impl View {
     }
 
     pub fn unchanged(&self, services: &[ReadingService]) -> bool {
-        self.state == settings(services)
+        settings(services).as_ref() == Some(&self.state)
     }
 
     pub fn validate(
@@ -190,8 +213,17 @@ impl View {
             return Err(Stale);
         }
         let selection = self.snapshot.selection().ok_or(Stale)?;
-        let (_, domain) =
-            policy::domain(&selection.record.data.spec, change.siid, change.piid).ok_or(Stale)?;
+        let domain = policy::domain(
+            &selection.record.data.spec,
+            &change.target,
+            change.siid,
+            change.piid,
+        )
+        .ok_or(Stale)?
+        .domain;
+        if self.state.get(&(change.siid, change.piid)) != Some(&grant.reported) {
+            return Err(Stale);
+        }
         if !domain.contains(&change.value) || grant.reported == change.value {
             return Err(Invalid);
         }
