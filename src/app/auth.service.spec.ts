@@ -2033,6 +2033,13 @@ describe('desktop sign-in and devices', () => {
     expect(calls).toContain('get_spec')
   })
 
+  it('prepares the catalog only once for a successful automatic restore', async () => {
+    ipc.mockReturnValueOnce(verified)
+    await boot()
+    await expect.poll(() => navigate.mock.calls.length).toBe(1)
+    expect(prepare).toHaveBeenCalledTimes(1)
+  })
+
   it('checks the public catalog during a restore or after sign-in, never when signed out', async () => {
     expect(prepare).not.toHaveBeenCalled()
     const restore = pending<Session>()

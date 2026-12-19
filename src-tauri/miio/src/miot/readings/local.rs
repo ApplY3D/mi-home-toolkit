@@ -43,7 +43,9 @@ impl<S: Store> Catalog<S> {
         if target.legacy_light() || !target.miot_candidate() {
             return None;
         }
-        let mode = if retry {
+        let mode = if retry && only {
+            Lookup::RetryLocal
+        } else if retry {
             Lookup::RetryControls
         } else {
             Lookup::Controls
