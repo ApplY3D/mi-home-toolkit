@@ -39,6 +39,14 @@ export class DeviceDetailsComponent {
   spinning = input(false)
   raw = output()
   device = computed(() => this.card().device)
+  firmware = computed(() => {
+    const version = this.device().extra?.['fw_version']
+    return typeof version === 'string' && /^v?\d[\w.+-]{0,47}$/.test(version) ? version : null
+  })
+  signalStrength = computed(() => {
+    const { pid, rssi } = this.device()
+    return pid === '0' && Number.isInteger(rssi) && rssi >= -127 && rssi < 0 ? rssi : null
+  })
   url = computed(() => specUrl(this.device().model))
   openSpec = platform.openSpec
   specLink = signal<'idle' | 'opening' | 'slow' | 'failed'>('idle')

@@ -77,6 +77,45 @@ import { supportsLan } from '../card/device-view'
             </span>
           }
         </div>
+        @if (devices().length) {
+          <div class="relative order-last w-full sm:order-none sm:w-64">
+            <input
+              #search
+              type="search"
+              class="input pl-9 [&::-webkit-search-cancel-button]:hidden"
+              [class.pr-11]="!!query()"
+              placeholder="Name, model, IP, ID"
+              aria-label="Search devices"
+              autocomplete="off"
+              spellcheck="false"
+              [value]="query()"
+              (input)="query.set(search.value)"
+              (keydown.escape)="query.set('')"
+            />
+            <svg
+              aria-hidden="true"
+              class="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-base-content/75"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+            >
+              <circle cx="10" cy="10" r="7" />
+              <path d="m15 15 6 6" />
+            </svg>
+            @if (query()) {
+              <button
+                type="button"
+                class="icon-button absolute inset-y-0 right-0"
+                aria-label="Clear search"
+                (click)="query.set(''); search.focus()"
+              >
+                <span aria-hidden="true">✕</span>
+              </button>
+            }
+          </div>
+        }
         <button
           type="button"
           class="btn"
@@ -112,9 +151,17 @@ import { supportsLan } from '../card/device-view'
         </div>
       }
       <div class="device-grid" [attr.aria-busy]="devicesQuery.isFetching()">
+        @let results = matches();
+        @if (results && devices().length) {
+          <p role="status" class="col-span-full secondary" [class.sr-only]="results.size > 0">
+            {{ results.size ? 'Devices found: ' + results.size : 'No matching devices.' }}
+          </p>
+        }
         @for (entry of devices(); track entry.did) {
           <app-device
+            #card
             class="min-w-0"
+            [hidden]="results && !results.has(card) && !card.panel() && !card.controls()?.pending()"
             [inert]="devicesQuery.isFetching() || lanOpen()"
             [device]="entry.device"
             [manual]="lanOpen() || commands.pendingDevices().includes(entry.did)"
@@ -178,6 +225,24 @@ class DeviceListComponent {
   private queue = inject(ReadQueue)
 
   deviceComponents = viewChildren(DeviceComponent)
+  query = signal('')
+  // Filter the live cards in place. Setup still needs the complete inventory,
+  // and hiding a card before a pending change settles can cancel that change.
+  matches = computed(() => {
+    const term = this.query().trim().toLowerCase()
+    if (!term) return null
+    return new Set(
+      this.deviceComponents().filter((card) => {
+        const device = card.currentDevice()
+        return (
+          device &&
+          [device.name, device.model, device.localip, device.did].some((text) =>
+            text?.toLowerCase().includes(term)
+          )
+        )
+      })
+    )
+  })
 
   private setupAtStart = this.authService.takeLanSetup(this.miService.sessionId)
   // Setup works through the cloud. A change to or from LAN only drops the
@@ -230,7 +295,9 @@ class DeviceListComponent {
   onlineCount = computed(
     () =>
       this.deviceComponents().filter(
-        (card) => card.currentDevice()?.isOnline && card.controls()?.readings()?.kind !== 'Offline'
+        (card) =>
+          card.controls()?.local() === 'Active' ||
+          (card.currentDevice()?.isOnline && card.controls()?.readings()?.kind !== 'Offline')
       ).length
   )
 

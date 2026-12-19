@@ -44,6 +44,15 @@ retry from the account picker or sign in again.
 
 ### 2. Use the app
 
+Search **Devices** by name, model, IP address or device ID. Press Escape in
+the search field to show all devices again. Search filters the current list
+on this computer.
+
+Open a light to pick a white temperature under **Warmth**. The presets match
+the range and step each light supports. **Device info** shows the connection
+used for the last reading, plus firmware and Wi-Fi signal when available.
+Refresh the device list to update those last two values.
+
 On desktop, choose **Settings → Device control**. The choice applies to every
 account and survives restarts.
 

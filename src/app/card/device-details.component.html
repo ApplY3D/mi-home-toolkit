@@ -53,12 +53,22 @@
   @if (!group) {
     <dt>Connection</dt>
     <dd>
-      @if (view) {
-        {{ card().local() === 'Active' ? 'Local (miIO)' : 'Xiaomi Cloud' }}
+      @if (view && card().local() === 'Active') {
+        Local (miIO)
+      } @else if (view && !card().lanOnly) {
+        {{ card().local() === 'Standby' ? 'Xiaomi Cloud (local unavailable)' : 'Xiaomi Cloud' }}
       } @else {
         {{ card().busy() ? 'Checking…' : 'Unavailable' }}
       }
     </dd>
+    @if (firmware(); as version) {
+      <dt>Firmware</dt>
+      <dd><code>{{ version }}</code></dd>
+    }
+    @if (signalStrength(); as rssi) {
+      <dt>Wi-Fi signal</dt>
+      <dd>{{ rssi }} dBm <span class="secondary">from device list</span></dd>
+    }
     <dt>IP address</dt>
     <dd>
       <code class="select-all">{{ item.localip || 'Unavailable' }}</code>

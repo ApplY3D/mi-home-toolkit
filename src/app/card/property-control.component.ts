@@ -83,6 +83,24 @@ import {
               (change)="change(slider)"
             />
           </label>
+          @if (presets().length) {
+            <div
+              role="group"
+              [attr.aria-label]="label() + ' presets'"
+              class="mt-1 flex flex-wrap gap-1"
+            >
+              @for (kelvin of presets(); track kelvin) {
+                <button
+                  type="button"
+                  class="btn h-auto min-h-11 min-w-max flex-1 rounded-full px-2 text-sm whitespace-nowrap tabular-nums"
+                  [attr.aria-disabled]="blocked()"
+                  (click)="commit(kelvin)"
+                >
+                  {{ kelvin }} K
+                </button>
+              }
+            </div>
+          }
         }
         @case ('Choice') {
           @if (buttons(); as options) {
@@ -197,6 +215,16 @@ export class PropertyControlComponent {
   format = format
   rgbHex = rgbHex
   buttons = computed(() => choiceButtons(this.field(), this.shortcut()))
+  presets = computed(() => {
+    const { hint, unit, row } = this.field()
+    const domain = row.control?.domain
+    if (this.shortcut() || hint !== 'Temperature' || unit !== ' K' || domain?.kind !== 'Range')
+      return []
+    return [2700, 4000, 5000, 6500].filter(
+      (value) =>
+        value >= domain.min && value <= domain.max && (value - domain.min) % domain.step === 0
+    )
+  })
   colors = colors
   granted = granted
   sleeping = sleeping
