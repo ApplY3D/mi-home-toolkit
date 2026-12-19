@@ -18,7 +18,7 @@ pub enum Domain {
 }
 
 impl Domain {
-    pub(super) fn contains(&self, value: &Value) -> bool {
+    pub fn contains(&self, value: &Value) -> bool {
         match self {
             Self::Toggle => value.is_boolean(),
             Self::Rgb => matches!(value.as_u64(), Some(1..=0xffffff)),

@@ -1,4 +1,5 @@
 use crate::accounts::{Backend, Prepared, Storage, Write};
+use crate::lan::{Hub, Network};
 use miio::accounts::{Account, AccountStore, Index, Status};
 use miio::miot::{Catalog, FileStore, ReadTarget, Readings, Specification};
 use miio::{
@@ -35,6 +36,8 @@ pub enum CommandError {
     CommandInterrupted,
     StorageUnavailable,
     RestoreFailed,
+    /// The user allows only local control.
+    LanOnly,
 }
 
 impl CommandError {
@@ -103,6 +106,8 @@ pub struct Startup {
     accounts: Vec<Account>,
     restore: Option<Uuid>,
     warning: bool,
+    #[serde(rename = "lanOnly")]
+    lan_only: bool,
 }
 
 #[derive(Clone)]
@@ -126,6 +131,8 @@ struct Inner<T: HttpTransport> {
     // New key -> old key until the index write and cleanup have both settled.
     replacements: HashMap<Uuid, Uuid>,
     writable: bool,
+    // Ends local access in the same critical section as the session.
+    lan: Arc<Hub>,
 }
 
 impl<T: HttpTransport> Inner<T> {
@@ -162,6 +169,7 @@ impl<T: HttpTransport> Inner<T> {
         warning: bool,
         profile: Option<Uuid>,
     ) -> SessionInfo {
+        self.lan.retire();
         self.verified_devices = None;
         self.last_session_id += 1;
         let info = SessionInfo {
@@ -186,6 +194,7 @@ pub struct AppState<T: HttpTransport = ReqwestTransport> {
     catalog: Arc<Catalog<FileStore>>,
     inner: Arc<Mutex<Inner<T>>>,
     storage: Storage,
+    lan: Arc<Hub>,
 }
 
 impl<T: HttpTransport + Clone + 'static> AppState<T> {
@@ -193,10 +202,14 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
         transport: T,
         store: Arc<dyn Backend>,
         catalog_dir: Option<std::path::PathBuf>,
+        network: Arc<dyn Network>,
+        local_dir: Option<std::path::PathBuf>,
     ) -> Self {
         let storage = Storage::new(store);
         let index = storage.read_index().await;
+        let lan = Arc::new(Hub::new(network, local_dir));
         Self {
+            lan: lan.clone(),
             storage,
             transport,
             catalog: Arc::new(Catalog::new(FileStore(catalog_dir))),
@@ -211,6 +224,7 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
                 verified_devices: None,
                 writable: index.is_ok(),
                 index: index.unwrap_or_default(),
+                lan,
             })),
         }
     }
@@ -236,7 +250,23 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
                 None
             },
             warning: !state.writable,
+            lan_only: self.lan.only(),
         })
+    }
+
+    /// One choice for every account and device. It applies at once, even if
+    /// `false` reports that it could not be saved.
+    pub fn set_lan_only(&self, only: bool) -> bool {
+        let state = self.inner.lock().unwrap();
+        // Retrying a failed save leaves the current controls in place.
+        let changed = self.lan.only() != only;
+        let saved = self.lan.set_only(only);
+        if changed {
+            if let Some(session) = &state.session {
+                session.client.revoke_controls();
+            }
+        }
+        saved
     }
 
     fn reload(&self) -> u64 {
@@ -296,6 +326,7 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
         }
         state.session = None;
         state.verified_devices = None;
+        self.lan.retire();
         if !state.writable {
             return Err(CommandError::StorageUnavailable);
         }
@@ -549,6 +580,8 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
                 .find(|a| a.id == account_id)
                 .ok_or(CommandError::StorageUnavailable)?;
             account.status = Status::Removing;
+            // Local tickets expire with the account, even if the deletion fails.
+            self.lan.retire();
             // Disarm before deletion, including when the keyring denies access.
             if state.index.selected == Some(account_id) {
                 state.index.selected = None;
@@ -583,6 +616,7 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
             state.index.selected = None;
             state.session = None;
             state.verified_devices = None;
+            self.lan.retire();
         }
         if let Some(account) = state
             .index
@@ -710,6 +744,7 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
                     save.install(&mut state.index);
                 } else if state.index.selected == Some(save.id()) {
                     state.index.selected = None;
+                    state.lan.retire();
                     if let Some(session) = &mut state.session {
                         session.info.revision += 1;
                         session.info.account = None;
@@ -797,12 +832,14 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
         spec.map_err(|_| CommandError::RequestFailed)
     }
 
-    fn current_client(&self, id: u64, s: &Session<T>) -> bool {
-        self.inner
-            .lock()
-            .unwrap()
-            .session(id)
-            .is_ok_and(|live| Arc::ptr_eq(&live.client, &s.client))
+    // Rechecked before every device request, so work that began under another
+    // session or before LAN only sends nothing more.
+    fn current_client(&self, id: u64, s: &Session<T>, route: u64) -> bool {
+        let state = self.inner.lock().unwrap();
+        self.lan.cloud_route() == Some(route)
+            && state
+                .session(id)
+                .is_ok_and(|live| Arc::ptr_eq(&live.client, &s.client))
     }
 
     pub async fn invoke_action(
@@ -810,12 +847,15 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
         id: u64,
         invocation: &miio::miot::Invocation,
     ) -> Result<miio::miot::ActionResult> {
+        let Some(route) = self.lan.cloud_route() else {
+            return Ok(miio::miot::ActionResult::Stale);
+        };
         self.request(
             id,
             async |s| {
                 s.client
                     .invoke_action(&self.catalog, &s.info.country, invocation, || {
-                        self.current_client(id, s)
+                        self.current_client(id, s, route)
                     })
                     .await
             },
@@ -829,12 +869,15 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
         id: u64,
         target: &ReadTarget,
     ) -> Result<miio::miot::LanControl> {
+        let Some(route) = self.lan.cloud_route() else {
+            return Ok(miio::miot::LanControl::Unavailable);
+        };
         self.request(
             id,
             async |s| {
                 s.client
                     .read_lan_control(&self.catalog, &s.info.country, target, || {
-                        self.current_client(id, s)
+                        self.current_client(id, s, route)
                     })
                     .await
             },
@@ -848,12 +891,15 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
         id: u64,
         change: &miio::miot::LightChange,
     ) -> Result<miio::miot::WriteResult> {
+        let Some(route) = self.lan.cloud_route() else {
+            return Ok(miio::miot::WriteResult::Stale);
+        };
         self.request(
             id,
             async |s| {
                 s.client
                     .set_light(&self.catalog, &s.info.country, change, || {
-                        self.current_client(id, s)
+                        self.current_client(id, s, route)
                     })
                     .await
             },
@@ -867,12 +913,15 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
         id: u64,
         change: &miio::miot::Change,
     ) -> Result<miio::miot::WriteResult> {
+        let Some(route) = self.lan.cloud_route() else {
+            return Ok(miio::miot::WriteResult::Stale);
+        };
         self.request(
             id,
             async |s| {
                 s.client
                     .set_property(&self.catalog, &s.info.country, change, || {
-                        self.current_client(id, s)
+                        self.current_client(id, s, route)
                     })
                     .await
             },
@@ -887,12 +936,15 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
         target: &ReadTarget,
         refresh_spec: bool,
     ) -> Result<Readings> {
+        let Some(route) = self.lan.cloud_route() else {
+            return Ok(Readings::LanOnly);
+        };
         self.request(
             id,
             async |s| {
                 s.client
                     .read_properties(&self.catalog, &s.info.country, target, refresh_spec, || {
-                        self.current_client(id, s)
+                        self.current_client(id, s, route)
                     })
                     .await
             },
@@ -917,7 +969,9 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
         .await
     }
 
+    // The status of one device, unlike the list that sign-in needs.
     pub async fn get_device(&self, id: u64, did: &str) -> Result<Vec<Device>> {
+        self.lan.cloud_route().ok_or(CommandError::LanOnly)?;
         self.request(
             id,
             async |s| s.client.get_device(did, Some(&s.info.country)).await,
@@ -937,6 +991,7 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
             .map(serde_json::from_str)
             .transpose()
             .map_err(|_| CommandError::InvalidParams)?;
+        self.lan.cloud_route().ok_or(CommandError::LanOnly)?;
         self.request(
             id,
             async |s| {
@@ -989,6 +1044,7 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
             info.account = state.index.selected;
             // Even memory-only renewals replace the client that issued the grants.
             info.revision += 1;
+            self.lan.retire();
             state.session = Some(Session {
                 client: Arc::new(fresh),
                 info: info.clone(),
@@ -1060,6 +1116,7 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
                     }
                     let account = current.info.account;
                     state.session = None;
+                    self.lan.retire();
                     account.map(|id| self.expire(&mut state, id))
                 }
             }
@@ -1166,6 +1223,9 @@ impl<T: HttpTransport> Drop for Login<'_, T> {
         }
     }
 }
+
+mod local;
+pub use local::{Report, Written};
 
 #[cfg(test)]
 mod tests;

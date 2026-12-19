@@ -1,6 +1,8 @@
 import { inject, Injectable } from '@angular/core'
 import { AuthService, type Session } from './auth.service'
 import { command, CommandError } from './command'
+import { answersAtHome } from './card/device-view'
+import { platform } from './platform/platform'
 import {
   ActionRequest,
   ActionResult,
@@ -24,6 +26,13 @@ type DeviceReply<T> = {
 export class MiService {
   auth = inject(AuthService)
   readonly sessionId = this.auth.session()!.id
+
+  // miIO is request/response. The card defers refresh while hidden or editing.
+  watch(device: Device, changed: () => void) {
+    if (!platform.supportsLocalLights || !answersAtHome(device)) return () => {}
+    const timer = setInterval(changed, 30_000)
+    return () => clearInterval(timer)
+  }
 
   private async request<T>(name: string, args: Record<string, unknown> = {}) {
     const sessionId = this.sessionId

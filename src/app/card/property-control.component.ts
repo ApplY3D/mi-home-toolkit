@@ -10,7 +10,15 @@ import {
   viewChild,
 } from '@angular/core'
 import type { DeviceControls } from './device-controls'
-import { granted, type Field, format, rgbHex, shortcutLabel, sleeping } from './device-view'
+import {
+  granted,
+  type Field,
+  format,
+  remembered,
+  rgbHex,
+  shortcutLabel,
+  sleeping,
+} from './device-view'
 
 @Component({
   selector: 'app-property-control',
@@ -444,8 +452,10 @@ export class PropertyControlComponent {
     const domain = control.domain
     if (domain.kind === 'Rgb') this.draft.set(value)
     // Two choices can arrive before the next paint.
-    const shown = this.card().choices().get(this.field().key)?.value ?? state.value
-    if (value === shown) {
+    const choice = this.card().choices().get(this.field().key)
+    // At home, choosing a remembered color or warmth again switches to it.
+    const recall = !choice && remembered(this.field())
+    if (value === (choice?.value ?? state.value) && !recall) {
       // The light stores this color but shows white. It ignores the same value.
       if (this.field().idle)
         this.card().message.set(this.title() + ' · Already stored. Choose another color to switch.')

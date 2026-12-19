@@ -16,6 +16,7 @@ export type Answer =
 
 export interface Platform {
   supportsSavedAccounts: boolean
+  supportsLocalLights: boolean
   openSpec?(model: string): Promise<void>
   dispatch<T, Event = Prompt>(
     name: string,

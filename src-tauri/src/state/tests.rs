@@ -161,9 +161,18 @@ impl TestApp {
     }
 
     async fn start(store: Arc<FakeStore>) -> (Self, Startup) {
+        let dir = std::env::temp_dir().join(format!("mi-home-toolkit-test-{}", Uuid::new_v4()));
+        Self::start_on(store, Arc::new(crate::lan::fake::Offline), Some(dir)).await
+    }
+
+    async fn start_on(
+        store: Arc<FakeStore>,
+        network: Arc<dyn Network>,
+        dir: Option<std::path::PathBuf>,
+    ) -> (Self, Startup) {
         let (tx, requests) = mpsc::unbounded_channel();
         let (notify, prompts) = mpsc::unbounded_channel();
-        let state = Arc::new(AppState::new(Mock(tx), store.clone(), None).await);
+        let state = Arc::new(AppState::new(Mock(tx), store.clone(), None, network, dir).await);
         let startup = state.frontend_ready().await.unwrap();
         assert_eq!(startup.frontend, 1);
         (
@@ -1319,5 +1328,6 @@ async fn public_spec_is_unsigned_and_a_region_change_rejects_its_late_reply() {
     assert!(app.requests.try_recv().is_err());
 }
 
+mod local;
 mod qr;
 mod renewal;

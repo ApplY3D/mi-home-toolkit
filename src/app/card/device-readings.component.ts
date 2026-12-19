@@ -90,9 +90,17 @@ import { PropertyControlComponent } from './property-control.component'
       @if (expanded() && !view.sections.length && !view.actions.length) {
         <p>See Device info for reported values.</p>
       }
-    } @else if (card.device.isOnline && !view) {
+    } @else if (card.online && !view) {
       @if (card.busy() || data === undefined) {
         <p role="status" class="secondary">Checking…</p>
+      } @else if (data?.kind === 'LanOnly') {
+        <p role="status">
+          {{
+            data.local === 'Standby'
+              ? 'Can’t reach this light on the home network. Check its power and network connection.'
+              : 'Local miIO control is unavailable for this light.'
+          }}
+        </p>
       } @else if (data && data.kind !== 'Available') {
         @if (
           !card.group && (!card.hasLan || (data.kind !== 'NoSpec' && data.kind !== 'Unsupported'))
@@ -103,7 +111,9 @@ import { PropertyControlComponent } from './property-control.component'
         <p role="alert">Couldn’t get device status.</p>
       }
     }
-    @if (!expanded() && card.hasLan) {
+    @if (!expanded() && card.local() === 'Active') {
+      <small class="secondary">Local · miIO</small>
+    } @else if (!expanded() && card.hasLan) {
       <app-lan-control class="-mt-1 -mb-1.5" [controls]="card" />
     }
     @if (card.message()) {

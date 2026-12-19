@@ -6,6 +6,7 @@ let browser: Promise<Browser> | undefined
 
 export const platform: Platform = {
   supportsSavedAccounts: false,
+  supportsLocalLights: false,
 
   async dispatch(command, args, prompts) {
     browser ??= init({ module_or_path: wasmUrl }).then(() => new Browser())

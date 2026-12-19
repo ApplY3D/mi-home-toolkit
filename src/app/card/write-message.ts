@@ -4,6 +4,7 @@ export function writeMessage(result: WriteResult | ActionResult) {
   if (result.kind !== 'Acknowledged') {
     return {
       Busy: 'Device busy. Nothing sent.',
+      Unsent: 'Device unreachable. Nothing sent.',
       Stale: 'Settings changed. Nothing sent.',
       Invalid: 'Invalid value. Nothing sent.',
       Rejected: 'Request rejected.',

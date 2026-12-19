@@ -9,8 +9,10 @@ import { AuthService, Prompt } from './auth.service'
 import { DeviceControls } from './card/device-controls'
 import { Layouts } from './card/layouts'
 import { formatBytes } from './dialogs/settings-dialog/settings-dialog.component'
+import type { Device } from './types'
 import type { QrProgress } from './platform/types'
 import { MiService } from './mi.service'
+import { platform } from './platform/platform'
 import { DevicesPageComponent } from './pages/devices-page.component'
 import { LoginPageComponent } from './pages/login-page.component'
 
@@ -1366,6 +1368,22 @@ describe('desktop sign-in and devices', () => {
 
   const light = { ...lamp, model: 'yeelink.light.color4', lanControl: true }
 
+  // The setup row lives in Settings. Opening Settings itself asks nothing of a light.
+  const gear = (page: HTMLElement) =>
+    page.querySelector<HTMLButtonElement>('header [aria-label=Settings]')!
+  const settings = (page: HTMLElement) =>
+    page.querySelector<HTMLDialogElement>('app-settings-dialog dialog')!
+  async function openSettings(page: HTMLElement, fixture: { whenStable(): Promise<unknown> }) {
+    const reads = ipc.mock.calls.filter(([cmd]) => cmd === 'read_lan_control').length
+    gear(page).focus()
+    gear(page).click()
+    await fixture.whenStable()
+    expect(settings(page).open).toBe(true)
+    expect(ipc.mock.calls.filter(([cmd]) => cmd === 'read_lan_control')).toHaveLength(reads)
+    return button(settings(page), 'Set up LAN control')
+  }
+  const blocked = (row: HTMLElement) => row.getAttribute('aria-disabled') === 'true'
+
   it('opens once after the selected login and inventory, and hands LAN grants back to the cards on close', async () => {
     const list = pending<unknown[]>()
     const read = vi.mocked(MiService.prototype.getReadings)
@@ -1397,16 +1415,17 @@ describe('desktop sign-in and devices', () => {
       dialog()!.querySelector('details')!.open = true
       button(dialog()!, 'Done').click()
       await expect.poll(() => !!page.querySelector('article [role=switch]')).toBe(true)
-      const open = button(page, 'LAN control')
-      expect(document.activeElement === open).toBe(true)
-      open.click()
+      expect(document.activeElement === gear(page)).toBe(true)
+      ;(await openSettings(page, fixture)).click()
       await expect.poll(() => dialog()?.textContent).toContain('All set')
+      expect(settings(page).open).toBe(false)
       expect(dialog()!.querySelector('details')!.open).toBe(false)
       expect(ipc.mock.calls.map(([cmd]) => cmd)).toEqual([
         'login',
         'get_devices',
         'read_lan_control',
         'read_lan_control',
+        'cache_size',
         'read_lan_control',
       ])
       // A sibling request can renew the session while setup owns the LAN grants.
@@ -1433,7 +1452,7 @@ describe('desktop sign-in and devices', () => {
     const update = pending<unknown[]>()
     const failure = pending<unknown[]>()
     const { page, fixture } = await renderLampList()
-    const open = button(page, 'LAN control')
+    const open = await openSettings(page, fixture)
     const refresh = page.querySelectorAll<HTMLButtonElement>(
       'article [aria-label="Refresh device"]'
     )
@@ -1443,13 +1462,16 @@ describe('desktop sign-in and devices', () => {
     // The button may still look enabled until Angular renders the pending state.
     open.click()
     await fixture.whenStable()
-    expect(open.disabled).toBe(true)
+    expect(blocked(open)).toBe(true)
+    expect(open.textContent).toContain('once devices finish updating')
+    // The blocked click leaves Settings as it is and opens nothing later.
+    expect(settings(page).open).toBe(true)
     expect(page.querySelector('app-lan-setup')).toBeNull()
     failure.reject({ kind: 'RequestFailed' })
     await expect.poll(() => page.textContent).toContain('Device request failed')
-    expect(open.disabled).toBe(true)
+    expect(blocked(open)).toBe(true)
     update.resolve([{ ...light, name: 'Renamed' }])
-    await expect.poll(() => open.disabled).toBe(false)
+    await expect.poll(() => blocked(open)).toBe(false)
     expect(page.querySelector('app-lan-setup')).toBeNull()
     open.click()
     await expect.poll(() => !!button(page, 'Turn on for 2 lights')).toBe(true)
@@ -1468,7 +1490,7 @@ describe('desktop sign-in and devices', () => {
     await auth.login(credentials)
     const fixture = TestBed.createComponent(DevicesPageComponent)
     const page: HTMLElement = fixture.nativeElement
-    await expect.poll(() => !!button(page, 'LAN control')).toBe(true)
+    await expect.poll(() => !!button(page, 'Set up LAN control')).toBe(true)
     return { page, fixture }
   }
 
@@ -1485,12 +1507,12 @@ describe('desktop sign-in and devices', () => {
     await expect.poll(() => ipc.mock.calls.at(-1)?.[0]).toBe('get_device')
     button(dialog, 'Close').click()
     await fixture.whenStable()
-    const open = button(page, 'LAN control')
-    expect(open.disabled).toBe(true)
+    const open = await openSettings(page, fixture)
+    expect(blocked(open)).toBe(true)
     open.click()
     expect(page.querySelector('app-lan-setup')).toBeNull()
     update.resolve([])
-    await expect.poll(() => open.disabled).toBe(false)
+    await expect.poll(() => blocked(open)).toBe(false)
     open.click()
     await expect.poll(() => !!button(page, 'Turn on for 1 light')).toBe(true)
     expect(page.querySelector('app-lan-setup')!.textContent).not.toContain(light.name)
@@ -1513,7 +1535,7 @@ describe('desktop sign-in and devices', () => {
       ]
     )
     await expect.poll(() => page.textContent).toContain('Current')
-    button(page, 'LAN control').click()
+    ;(await openSettings(page, fixture)).click()
     await expect.poll(() => !!button(page, 'Turn on for 3 lights')).toBe(true)
     const setup = page.querySelector<HTMLDialogElement>('app-lan-setup dialog')!
     ipc.mockReturnValueOnce(sent.promise).mockReturnValueOnce(sent.promise)
@@ -1540,24 +1562,90 @@ describe('desktop sign-in and devices', () => {
     await auth.login(credentials)
     const fixture = TestBed.createComponent(DevicesPageComponent)
     const page: HTMLElement = fixture.nativeElement
-    const open = () => button(page, 'LAN control')
+    const open = () => button(page, 'Set up LAN control')
     await expect.poll(() => !!open()).toBe(true)
     page.querySelector<HTMLButtonElement>('article [aria-haspopup]')!.click()
     await fixture.whenStable()
-    expect(open().disabled).toBe(true)
+    expect(blocked(open())).toBe(true)
     open().click()
     expect(page.querySelector('app-lan-setup')).toBeNull()
     page.querySelector<HTMLDialogElement>('app-device dialog[open]')!.close()
-    await expect.poll(() => open().disabled).toBe(false)
-    open().click()
+    await expect.poll(() => blocked(open())).toBe(false)
+    ;(await openSettings(page, fixture)).click()
     await expect.poll(() => !!button(page, 'Turn on for 1 light')).toBe(true)
     queries.setQueryData(['devices', first.id], [light, { ...light, did: 'new' }])
     await expect.poll(() => page.querySelectorAll('article').length).toBe(2)
     await fixture.whenStable()
     expect(!!page.querySelector('app-lan-setup')).toBe(false)
     expect(ipc.mock.calls.some(([cmd]) => cmd === 'set_light')).toBe(false)
-    open().click()
+    expect(document.activeElement === gear(page)).toBe(true)
+    ;(await openSettings(page, fixture)).click()
     await expect.poll(() => !!button(page, 'Turn on for 2 lights')).toBe(true)
+  })
+
+  it('explains that setup needs Auto, and never opens a dropped request later', async () => {
+    const { page, fixture } = await renderLampList()
+    auth.lanOnly.set(true)
+    const row = await openSettings(page, fixture)
+    expect(blocked(row)).toBe(true)
+    expect(row.textContent).toContain('Choose Auto first')
+    row.click()
+    auth.lanOnly.set(false)
+    await fixture.whenStable()
+    expect(page.querySelector('app-lan-setup')).toBeNull()
+    expect(blocked(row)).toBe(false)
+    expect(ipc.mock.calls.some(([cmd]) => cmd === 'read_lan_control')).toBe(false)
+  })
+
+  for (const route of [false, true]) {
+    it('keeps setup from sign-in off open Settings, route changed ' + route, async () => {
+      const list = pending<unknown[]>()
+      ipc.mockImplementation((cmd) => {
+        if (cmd === 'login') return first
+        if (cmd === 'get_devices') return list.promise
+        if (cmd === 'cache_size') return 0
+        return { kind: 'Available', enabled: false, ticket: 'test' }
+      })
+      await auth.login(credentials, () => true)
+      const fixture = TestBed.createComponent(DevicesPageComponent)
+      const page: HTMLElement = fixture.nativeElement
+      await fixture.whenStable()
+      gear(page).focus()
+      gear(page).click()
+      list.resolve([light])
+      await expect.poll(() => page.textContent).toContain(light.name)
+      await fixture.whenStable()
+      expect(page.querySelectorAll('dialog[open]')).toHaveLength(1)
+      if (route) {
+        auth.lanOnly.set(true)
+        await fixture.whenStable()
+        auth.lanOnly.set(false)
+      }
+      button(settings(page), '✕').click()
+      await fixture.whenStable()
+      const setup = () => page.querySelector<HTMLDialogElement>('app-lan-setup dialog[open]')
+      if (route) return expect(setup()).toBeNull()
+      await expect.poll(() => !!button(page, 'Turn on for 1 light')).toBe(true)
+      expect(page.querySelectorAll('dialog[open]')).toHaveLength(1)
+      setup()!.dispatchEvent(new Event('cancel', { cancelable: true }))
+      await fixture.whenStable()
+      expect(page.querySelector('dialog[open]')).toBeNull()
+      expect(document.activeElement === gear(page)).toBe(true)
+    })
+  }
+
+  it('starts with the saved route before any device request and drops cloud-only choices', async () => {
+    mockIPC((command) =>
+      command === 'frontend_ready'
+        ? { frontend: 8, session: null, accounts: [], lanOnly: true }
+        : []
+    )
+    await auth.init()
+    expect(auth.lanOnly()).toBe(true)
+    const login = TestBed.createComponent(LoginPageComponent)
+    await login.whenStable()
+    expect(login.nativeElement.textContent).toContain('Remember me')
+    expect(login.nativeElement.textContent).not.toContain('Set up LAN control')
   })
 
   it('keeps one sign-in tip open across hover, pointer and keyboard input', async () => {
@@ -1608,9 +1696,9 @@ describe('desktop sign-in and devices', () => {
     await auth.login(credentials)
     const fixture = TestBed.createComponent(DevicesPageComponent)
     const page: HTMLElement = fixture.nativeElement
-    await expect.poll(() => !!button(page, 'LAN control')).toBe(true)
+    await expect.poll(() => !!button(page, 'Set up LAN control')).toBe(true)
     expect(page.querySelector('app-lan-setup')).toBeNull()
-    button(page, 'LAN control').click()
+    ;(await openSettings(page, fixture)).click()
     await expect.poll(() => !!button(page, 'Turn on for 3 lights')).toBe(true)
     const dialog = page.querySelector<HTMLDialogElement>('app-lan-setup dialog')!
     return { fixture, page, dialog, pendingWrite }
@@ -1669,6 +1757,7 @@ describe('desktop sign-in and devices', () => {
     await expect.poll(() => page.textContent).toContain('No supported lights on China')
     button(page.querySelector('app-lan-setup')!, 'Change server').click()
     await expect.poll(() => !!page.querySelector('app-set-country-dialog dialog[open]')).toBe(true)
+    expect(page.querySelectorAll('dialog[open]')).toHaveLength(1)
     const select = page.querySelector<HTMLSelectElement>('dialog[open] select')!
     select.value = 'us'
     select.form!.requestSubmit()
@@ -1735,6 +1824,23 @@ describe('desktop sign-in and devices', () => {
     })
   }
 
+  it('leaves the public catalog on demand when starting in LAN only', async () => {
+    const calls: string[] = []
+    mockIPC((name) => {
+      calls.push(name)
+      if (name === 'frontend_ready')
+        return { frontend: 8, session: first, accounts: [], lanOnly: true }
+      if (name === 'restore_account') return first
+      return []
+    })
+    await auth.init()
+    await auth.restore('saved')
+    expect(calls).toContain('restore_account')
+    expect(calls).not.toContain('prepare_catalog')
+    await TestBed.inject(MiService).getSpec(lamp as Device, false)
+    expect(calls).toContain('get_spec')
+  })
+
   it('checks the public catalog during a restore or after sign-in, never when signed out', async () => {
     expect(prepare).not.toHaveBeenCalled()
     const restore = pending<Session>()
@@ -1769,11 +1875,13 @@ describe('desktop sign-in and devices', () => {
       auth.session.set(session)
       let size: unknown = 2_345_678
       let clear: unknown
+      let route: unknown = true
       ipc.mockImplementation((name) => {
         if (name === 'get_devices')
           return [{ did: '1', name: 'Desk lamp', model: 'dummy', isOnline: true }]
         if (name === 'cache_size') return size
         if (name === 'clear_cache') return clear
+        if (name === 'set_lan_only') return route
         throw new Error('Unexpected ' + name)
       })
       const fixture = TestBed.createComponent(DevicesPageComponent)
@@ -1791,7 +1899,8 @@ describe('desktop sign-in and devices', () => {
         dialog,
         calls,
         clear: button(dialog, 'Clear cache'),
-        reply: (next: { size?: unknown; clear?: unknown }) => {
+        reply: (next: { size?: unknown; clear?: unknown; route?: unknown }) => {
+          if ('route' in next) route = next.route
           if ('size' in next) size = next.size
           if ('clear' in next) clear = next.clear
         },
@@ -1824,6 +1933,64 @@ describe('desktop sign-in and devices', () => {
       button(dialog, '✕').click()
       await fixture.whenStable()
       expect(dialog.open).toBe(false)
+    })
+
+    it('offers Auto and LAN only on the desktop, applied only after the backend agrees', async () => {
+      const { fixture, dialog, calls, reply, session } = await setup()
+      const route = (name: string) => button(dialog, name)
+      const chosen = () => ['Auto', 'LAN only'].map((n) => route(n).getAttribute('aria-pressed'))
+      expect(chosen()).toEqual(['true', 'false'])
+      expect(dialog.textContent).toContain('otherwise Xiaomi Cloud')
+      route('Auto').click()
+      expect(calls('set_lan_only')).toBe(0)
+      const choice = pending<boolean>()
+      reply({ route: choice.promise })
+      route('LAN only').click()
+      route('LAN only').click()
+      await fixture.whenStable()
+      expect(ipc.mock.calls.filter(([c]) => c === 'set_lan_only')).toEqual([
+        ['set_lan_only', { only: true }],
+      ])
+      expect(auth.lanOnly()).toBe(false)
+      choice.resolve(true)
+      await expect.poll(chosen).toEqual(['false', 'true'])
+      expect(dialog.textContent).toContain('Sign-in and the device list still use Xiaomi Cloud')
+      expect(auth.session()).toEqual(session)
+      expect(dialog.querySelector('[role=alert]')).toBeNull()
+      // A choice that could not be saved still applies, and can be tried again.
+      reply({ route: false })
+      route('Auto').click()
+      await expect.poll(() => dialog.textContent).toContain('It applies until the app closes')
+      expect(chosen()).toEqual(['true', 'false'])
+      button(dialog, 'Clear cache').click()
+      await fixture.whenStable()
+      button(dialog, '✕').click()
+      await fixture.whenStable()
+      fixture.nativeElement.querySelector('header [aria-label=Settings]').click()
+      await fixture.whenStable()
+      expect(dialog.textContent).toContain('It applies until the app closes')
+      reply({ route: true })
+      route('Auto').click()
+      await expect.poll(() => dialog.querySelector('[role=alert]')).toBeNull()
+      expect(calls('set_lan_only')).toBe(3)
+      reply({ route: Promise.reject({ kind: 'RequestFailed' }) })
+      route('LAN only').click()
+      await expect.poll(() => dialog.textContent).toContain('Could not change this')
+      expect(chosen()).toEqual(['true', 'false'])
+    })
+
+    it('has no route choice in the browser and shows no setup without a compatible light', async () => {
+      const supported = platform.supportsLocalLights
+      platform.supportsLocalLights = false
+      try {
+        const { dialog } = await setup()
+        expect(button(dialog, 'LAN only')).toBeUndefined()
+        expect(dialog.textContent).not.toContain('Device control')
+        expect(button(dialog, 'Set up LAN control')).toBeUndefined()
+        expect(dialog.textContent).toContain('Cache')
+      } finally {
+        platform.supportsLocalLights = supported
+      }
     })
 
     it('never shows a failed clear or an unreadable size as empty', async () => {

@@ -2,6 +2,8 @@ import type { ActionControl, Device, LightReading, Reading, Readings } from '../
 
 export type Field = {
   key: string
+  // The published key of a setting whose own key is the same on every route.
+  published?: string
   label: string
   // The row to paint, which can carry a pending choice.
   row: Reading | LightReading
@@ -115,6 +117,42 @@ function switchValue(field: Field, row = field.row) {
   return state?.kind === 'Value' && typeof state.value === 'boolean' ? state.value : undefined
 }
 
+// The native inventory decides which devices can be tried locally.
+export const answersAtHome = (device: Device) => device.localControl === true && !isGroup(device)
+
+// Such a bulb reports its settings through MIoT in the cloud and by name at
+// home. The spec hints verify which is which, so one key serves both. An
+// ambiguous or unknown setting keeps its published key.
+const named = new Set(['Power', 'Brightness', 'Temperature', 'Rgb'])
+export function rowKey(device: Device, snapshot: Snapshot, siid: number, { piid, hint }: Reading) {
+  return (answersAtHome(device) || device.model === 'yeelink.light.color5') &&
+    hint &&
+    named.has(hint) &&
+    !snapshot.lights?.some((light) => light.field === hint) &&
+    snapshot.services.flatMap((s) => s.properties).filter((p) => p.hint === hint).length === 1
+    ? hint
+    : siid + '-' + piid
+}
+
+// A layout saved under published keys moves to the shared ones once the cloud
+// report proves which settings they are. Unknown keys stay for later.
+export function shareKeys(layout: Layout, fields: Field[]): Layout {
+  const shared = new Map(fields.flatMap((f) => (f.published ? [[f.published, f.key]] : [])))
+  if (!layout.some(({ key }) => shared.has(key))) return layout
+  const seen = new Set<string>()
+  return layout.flatMap((item) => {
+    const key = shared.get(item.key) ?? item.key
+    if (seen.has(key)) return []
+    seen.add(key)
+    return [{ ...item, key }]
+  })
+}
+
+// The bulb itself says that it stores this value but shows another mode.
+export function remembered({ reported }: Field) {
+  return 'field' in reported && !!reported.inactive
+}
+
 export function granted(field: Field) {
   const { control, state } = field.row
   return (
@@ -124,8 +162,6 @@ export function granted(field: Field) {
   )
 }
 
-// Yeelight grants its light settings only while that light is on. Keep each
-// row in place, without a control, until the light reports on again.
 export function sleeping(field: Field) {
   return !!field.asleep
 }
@@ -235,8 +271,11 @@ function sectionsFor(device: Device, snapshot: Snapshot, painted: Painted) {
         ((lamp && snapshot.lights?.length && hint === 'Power') || (!multiple && duplicate))
       )
         continue
+      const published = service.siid + '-' + row.piid
+      const key = rowKey(device, snapshot, service.siid, row)
       fields.push({
-        key: service.siid + '-' + row.piid,
+        key,
+        ...(key !== published && { published }),
         label:
           hint && !service.properties.some((p) => p !== row && p.hint === hint)
             ? names[hint]
@@ -301,14 +340,17 @@ function sectionsFor(device: Device, snapshot: Snapshot, painted: Painted) {
       // Without controls, the mode is the only explanation left.
       mode.panelOnly = !snapshot.verifySpec
       if (choice === 'white') mode.text = 'White'
-      // The last pending color or warmth decides what the light will show.
-      const last = [...painted.keys()]
-        .map((row) => section.fields.find((f) => f.reported === row)?.hint)
-        .filter((hint) => hint === 'Rgb' || hint === 'Temperature')
-        .at(-1)
-      for (const field of section.fields)
-        if (field.hint === 'Rgb') field.idle = last ? last !== 'Rgb' : choice === 'white'
     }
+    // Either report says which of the two the light shows.
+    const modal = mode?.panelOnly !== undefined || snapshot.local === 'Active'
+    // The last pending color or warmth decides what the light will show.
+    const last = [...painted.keys()]
+      .map((row) => section.fields.find((f) => f.reported === row)?.hint)
+      .filter((hint) => hint === 'Rgb' || hint === 'Temperature')
+      .at(-1)
+    for (const field of modal ? section.fields : [])
+      if (field.hint === 'Rgb')
+        field.idle = last ? last !== 'Rgb' : choice === 'white' || remembered(field)
     // Only the same service (or the same explicit Yeelight channel) can
     // put an adjustment to sleep. An aggregate switch is not evidence.
     // A main Yeelight field shares a sole MIoT switch.

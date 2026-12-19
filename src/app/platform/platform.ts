@@ -7,6 +7,7 @@ import type { Platform } from './types'
 
 export const platform: Platform = {
   supportsSavedAccounts: true,
+  supportsLocalLights: true,
 
   async openSpec(model) {
     const url = specUrl(model)
@@ -15,7 +16,7 @@ export const platform: Platform = {
   },
 
   async dispatch(name, args, prompts) {
-    // The native command owns this channel until it returns.
+    // The native command owns this channel until it returns or is replaced.
     return invoke(name, prompts ? { ...args, prompts: new Channel(prompts) } : args)
   },
 

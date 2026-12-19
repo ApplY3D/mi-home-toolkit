@@ -86,7 +86,7 @@ describe('device cards', () => {
   const session = signal<Session>({ id: 1, revision: 0 })
   const mi = {
     sessionId: 1,
-    auth: { session },
+    auth: { session, lanOnly: signal(false) },
     getReadings: vi.fn(),
     getSpec: vi.fn(),
     readLanControl: vi.fn(),
@@ -94,6 +94,7 @@ describe('device cards', () => {
     setLight: vi.fn(),
     invokeAction: vi.fn(),
     getDevice: vi.fn(),
+    watch: vi.fn(),
   }
 
   beforeEach(() => {
@@ -120,6 +121,7 @@ describe('device cards', () => {
     mi.setProperty.mockResolvedValue(matched(true))
     mi.setLight.mockResolvedValue(matched(true))
     mi.invokeAction.mockResolvedValue({ kind: 'Acknowledged' })
+    mi.watch.mockReturnValue(() => {})
   })
   afterEach(() => {
     vi.useRealTimers()
@@ -302,7 +304,7 @@ describe('device cards', () => {
     await settle()
     expect(panel.querySelector('app-shortcut-order input, app-shortcut-order select')).toBeNull()
     vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 300100)
-    const level = panel.querySelector<HTMLButtonElement>('[data-key="2-2"]')!
+    const level = panel.querySelector<HTMLButtonElement>('[data-key="Brightness"]')!
     level.click()
     await settle()
     level.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft' }))
@@ -1459,10 +1461,10 @@ describe('device cards', () => {
     }
     button('Edit card').click()
     await settle()
-    find('[data-key="2-2"]').click()
+    find('[data-key="Brightness"]').click()
     await settle()
     await escape()
-    expect(find('[data-key="2-2"]').getAttribute('aria-pressed')).toBe('false')
+    expect(find('[data-key="Brightness"]').getAttribute('aria-pressed')).toBe('false')
     await escape()
     expect(document.activeElement).toBe(button('Edit card'))
     button('Device info').click()
@@ -1479,7 +1481,7 @@ describe('device cards', () => {
     const head = panel.querySelector<HTMLButtonElement>('app-shortcut-order .sheet-head button')!
     expect(head.textContent?.trim()).toBe('Back')
     expect(head.classList.contains('icon-button')).toBe(true)
-    const level = find('[data-key="2-2"]')
+    const level = find('[data-key="Brightness"]')
     level.click()
     await settle()
     button('Full width').click()
@@ -1500,13 +1502,13 @@ describe('device cards', () => {
     expect(document.activeElement).toBe(button('Edit card'))
     button('Edit card').click()
     await settle()
-    find('[data-key="2-2"]').click()
+    find('[data-key="Brightness"]').click()
     await settle()
     find('[aria-label="Move earlier"]').click()
     await settle()
     button('Done').click()
     await settle()
-    expect(fixture.componentInstance.order()?.[0]).toEqual({ key: '2-2' })
+    expect(fixture.componentInstance.order()?.[0]).toEqual({ key: 'Brightness' })
     expect(mi.setProperty).not.toHaveBeenCalled()
     expect(mi.setLight).not.toHaveBeenCalled()
   })
@@ -1518,7 +1520,7 @@ describe('device cards', () => {
     await settle()
     const resetShown = () =>
       Array.from(panel.querySelectorAll('button')).some((b) => b.textContent.includes('Reset'))
-    find('[data-key="2-2"]').click()
+    find('[data-key="Brightness"]').click()
     await settle()
     button('Auto').click()
     await settle()
@@ -1534,7 +1536,7 @@ describe('device cards', () => {
     expect(fixture.componentInstance.order()).toBeNull()
   })
 
-  for (const removed of [['2-2'], ['Rgb', '2-2']]) {
+  for (const removed of [['Brightness'], ['Rgb', 'Brightness']]) {
     it(
       'keeps a choice of ' + (2 - removed.length) + ' while removed grants are missing',
       async () => {
@@ -1772,7 +1774,7 @@ describe('device cards', () => {
     const panel = await open()
     button('Edit card').click()
     await settle()
-    const tile = find('[data-key="2-2"]')
+    const tile = find('[data-key="Brightness"]')
     tile.setPointerCapture = vi.fn()
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
 
@@ -1802,7 +1804,7 @@ describe('device cards', () => {
     const dialog = await open()
     button('Edit card').click()
     await settle()
-    const level = find('[data-key="2-2"]')
+    const level = find('[data-key="Brightness"]')
     level.click()
     await settle()
     button('Full width').click()
@@ -1856,20 +1858,20 @@ describe('device cards', () => {
       return panel
     }
     expect((await edit()).textContent).toContain('aved for this account on this computer')
-    find('[data-key="2-2"]').click()
+    find('[data-key="Brightness"]').click()
     await settle()
     button('Full width').click()
     await settle()
-    find('[data-key="2-2"]').dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft' }))
+    find('[data-key="Brightness"]').dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft' }))
     await settle()
     button('Cancel').click()
     await settle()
     expect(writes).not.toHaveBeenCalled()
     button('Edit card').click()
     await settle()
-    find('[data-key="2-2"]').click()
+    find('[data-key="Brightness"]').click()
     await settle()
-    find('[data-key="2-2"]').dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft' }))
+    find('[data-key="Brightness"]').dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft' }))
     await settle()
     button('Done').click()
     await settle()
@@ -1884,7 +1886,7 @@ describe('device cards', () => {
     mi.getReadings.mockResolvedValueOnce({ kind: 'SpecUnavailable' })
     fixture.componentInstance.controls()!.refresh('manual')
     await settle()
-    expect(fixture.componentInstance.order()).toEqual([{ key: '2-2' }, { key: 'Rgb' }])
+    expect(fixture.componentInstance.order()).toEqual([{ key: 'Brightness' }, { key: 'Rgb' }])
     layouts.begin('profile-a')
     await replace({ ...lamp })
     fixture.componentInstance.controls()!.refresh('manual')
@@ -1930,7 +1932,7 @@ describe('device cards', () => {
     layouts.begin(null)
     await sign(6, 'de', null)
     expect((await edit()).textContent).toContain('Kept until you sign out')
-    find('[data-key="2-2"]').click()
+    find('[data-key="Brightness"]').click()
     await settle()
     button('Remove').click()
     await settle()
@@ -1951,7 +1953,7 @@ describe('device cards', () => {
       await open()
       button('Edit card').click()
       await settle()
-      find('[data-key="2-2"]').click()
+      find('[data-key="Brightness"]').click()
       await settle()
       for (const step of steps) {
         button(step).click()
@@ -1988,7 +1990,7 @@ describe('device cards', () => {
       ],
     }
     await edit()
-    find('[data-key="2-2"]').click()
+    find('[data-key="Brightness"]').click()
     await settle()
     button('Remove').click()
     await settle()
@@ -2035,7 +2037,7 @@ describe('device cards', () => {
     await open()
     button('Edit card').click()
     await settle()
-    find('[data-key="2-2"]').click()
+    find('[data-key="Brightness"]').click()
     await settle()
     button('Remove').click()
     await settle()
@@ -2062,7 +2064,7 @@ describe('device cards', () => {
       return panel
     }
     await edit()
-    find('[data-key="2-2"]').click()
+    find('[data-key="Brightness"]').click()
     await settle()
     button('Remove').click()
     await settle()
@@ -2095,7 +2097,7 @@ describe('device cards', () => {
     await before.open()
     before.button('Edit card').click()
     await before.settle()
-    before.find('[data-key="2-2"]').click()
+    before.find('[data-key="Brightness"]').click()
     await before.settle()
     before.button('Remove').click()
     await before.settle()
@@ -2176,7 +2178,7 @@ describe('device cards', () => {
     await open()
     button('Edit card').click()
     await settle()
-    find('[data-key="2-2"]').click()
+    find('[data-key="Brightness"]').click()
     await settle()
     button('Remove').click()
     await settle()
@@ -2205,7 +2207,7 @@ describe('device cards', () => {
     const panel = await open()
     button('Edit card').click()
     await settle()
-    find('[data-key="2-2"]').click()
+    find('[data-key="Brightness"]').click()
     await settle()
     button('Remove').click()
     await settle()
@@ -2247,7 +2249,7 @@ describe('device cards', () => {
     const panel = await open()
     button('Edit card').click()
     await settle()
-    find('[data-key="2-2"]').click()
+    find('[data-key="Brightness"]').click()
     await settle()
     button('Remove').click()
     await settle()
@@ -2322,7 +2324,7 @@ describe('device cards', () => {
     await settle()
     list()
     await settle()
-    expect(fixture.componentInstance.order()).toEqual([{ key: '2-2' }])
+    expect(fixture.componentInstance.order()).toEqual([{ key: 'Brightness' }])
     expect(localStorage.getItem(name)).toBe(stored)
     await open()
     button('Edit card').click()
@@ -2403,7 +2405,7 @@ describe('device cards', () => {
   it('supports an empty layout and restores hidden keys in place after a grant returns', async () => {
     const { open, button, settle, fixture, find, host } = await render()
     const card = fixture.componentInstance.controls()!
-    fixture.componentInstance.order.set([{ key: '2-2', full: true }, { key: 'Rgb' }])
+    fixture.componentInstance.order.set([{ key: 'Brightness', full: true }, { key: 'Rgb' }])
     mi.getReadings.mockResolvedValueOnce({ ...available, services: [light] })
     card.refresh('manual')
     await settle()

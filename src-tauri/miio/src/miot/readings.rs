@@ -34,6 +34,8 @@ pub struct ReadTarget {
 }
 
 struct Member {
+    #[cfg(not(target_arch = "wasm32"))]
+    local: crate::LocalBulb,
     model: String,
     spec_type: Option<String>,
     online: bool,
@@ -150,6 +152,8 @@ impl PendingInventory<'_> {
             if device.is_some() || group {
                 list.absent.remove(did);
                 let member = device.map(|d| Member {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    local: d.local(order),
                     model: d.model.clone(),
                     spec_type: d.spec_type.clone(),
                     online: d.is_online,
@@ -212,6 +216,8 @@ pub enum Readings {
     Stale,
     SpecUnavailable,
     Renewed,
+    /// The user allows only local control. The cloud was not asked.
+    LanOnly,
     Available {
         services: Vec<ReadingService>,
         #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -318,6 +324,52 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
         list.pending.clear();
         list.absent.clear();
         list.members.clear();
+    }
+
+    /// Revoke every issued control but keep the device list.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn revoke_controls(&self) {
+        let mut list = self.inventory.list.lock().unwrap();
+        for member in list.members.values_mut().filter_map(|row| row.1.as_mut()) {
+            member.controls = None;
+            member.lan = None;
+        }
+    }
+
+    /// A local snapshot replaces the last cloud grants for this light. Its
+    /// separate LAN setting can still be edited from Device info.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn retire_cloud_view(&self, target: &ReadTarget) {
+        let mut list = self.inventory.list.lock().unwrap();
+        if let Some((_, Some(member))) = list.members.get_mut(&target.did) {
+            member.controls = None;
+        }
+    }
+
+    /// The local identity of one Wi-Fi device this account itself owns,
+    /// exactly as the signed inventory last reported it. No shared, grouped
+    /// or child device. Never log it or pass it to the webview.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn local_bulb(&self, country: &str, target: &ReadTarget) -> Option<crate::LocalBulb> {
+        let list = self.inventory.list.lock().unwrap();
+        let member = list.members.get(&target.did)?.1.as_ref()?;
+        let bulb = &member.local;
+        if list.country != country
+            || member.group
+            || member.model != target.model
+            || member.spec_type != target.spec_type
+            || !yeelight::color_bulb(&member.model)
+            || !bulb.sole_owner
+            || bulb.owner != self.session.as_ref()?.user_id
+        {
+            return None;
+        }
+        let unique = !list
+            .members
+            .values()
+            .filter_map(|row| row.1.as_ref())
+            .any(|other| other.local.did != bulb.did && other.local.ip == bulb.ip);
+        unique.then(|| bulb.clone())
     }
 
     /// The owner checks session identity across await points. The signed

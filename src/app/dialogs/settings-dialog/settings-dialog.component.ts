@@ -2,13 +2,17 @@ import {
   ChangeDetectionStrategy,
   Component,
   effect,
+  inject,
+  input,
   model,
   output,
   signal,
   untracked,
 } from '@angular/core'
+import { AuthService } from '../../auth.service'
 import { command } from '../../command'
-import { IconComponent } from '../../icon/icon.component'
+import { ChevronComponent, IconComponent } from '../../icon/icon.component'
+import { platform } from '../../platform/platform'
 import { DialogDirective } from '../dialog.directive'
 
 export function formatBytes(bytes: number) {
@@ -37,6 +41,65 @@ export function formatBytes(bytes: number) {
             <span aria-hidden="true">✕</span>
           </button>
         </div>
+        @if (desktop) {
+          <div>
+            <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
+              <span id="route-title">Device control</span>
+              <div
+                role="group"
+                class="choice-row"
+                aria-labelledby="route-title"
+                aria-describedby="route-note"
+              >
+                @for (only of [false, true]; track only) {
+                  <button
+                    type="button"
+                    class="btn btn-sm rounded-full"
+                    [class]="auth.lanOnly() === only ? 'btn-primary' : 'btn-ghost'"
+                    [attr.aria-pressed]="auth.lanOnly() === only"
+                    [attr.aria-disabled]="choosing()"
+                    (click)="choose(only)"
+                  >
+                    {{ only ? 'LAN only' : 'Auto' }}
+                  </button>
+                }
+              </div>
+            </div>
+            <p id="route-note" class="secondary mt-1.5">
+              {{
+                auth.lanOnly()
+                  ? 'Uses only your home network. Devices that can’t be reached there are unavailable. Sign-in and the device list still use Xiaomi Cloud.'
+                  : 'Uses Xiaomi miIO when available on your local network, otherwise Xiaomi Cloud.'
+              }}
+            </p>
+            @if (problem()) {
+              <p role="alert" class="mt-1.5">{{ problem() }}</p>
+            }
+          </div>
+        }
+        @if (offersSetup()) {
+          <div class="device-links">
+            <button
+              type="button"
+              aria-haspopup="dialog"
+              [attr.aria-disabled]="cannotSetUp()"
+              [class.opacity-70]="cannotSetUp()"
+              (click)="openSetup(dialog)"
+            >
+              <app-icon class="size-[20px]" icon="lan" />
+              <span
+                >Set up LAN control<small>{{
+                  auth.lanOnly()
+                    ? 'Uses Xiaomi Cloud. Choose Auto first.'
+                    : setupBlocked()()
+                      ? 'Available once devices finish updating.'
+                      : 'Enable Yeelight LAN control for other apps.'
+                }}</small></span
+              >
+              <app-chevron class="-rotate-90" />
+            </button>
+          </div>
+        }
         <div>
           <div class="flex items-center justify-between gap-3">
             <span role="status">
@@ -67,10 +130,17 @@ export function formatBytes(bytes: number) {
     </dialog>
   `,
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [IconComponent, DialogDirective],
+  imports: [ChevronComponent, IconComponent, DialogDirective],
 })
 export class SettingsDialogComponent {
+  auth = inject(AuthService)
+  desktop = platform.supportsLocalLights
   visible = model(false)
+  // Some listed light has the setting that the batch setup turns on.
+  offersSetup = input(false)
+  // Read again at the click, which can come before the next render.
+  setupBlocked = input<() => boolean>(() => false)
+  setup = output()
   // Controls based on the removed data no longer work.
   cleared = output()
 
@@ -79,6 +149,8 @@ export class SettingsDialogComponent {
   busy = signal(false)
   failed = signal(false)
   private measurement = 0
+  choosing = signal(false)
+  problem = signal('')
 
   constructor() {
     effect(() => {
@@ -101,6 +173,31 @@ export class SettingsDialogComponent {
     this.size.set(undefined)
     const size = await command<number>('cache_size').catch(() => null)
     if (measurement === this.measurement) this.size.set(size)
+  }
+
+  cannotSetUp() {
+    return this.auth.lanOnly() || this.choosing() || this.setupBlocked()()
+  }
+
+  // Close first, so focus is back on the page before setup takes it.
+  openSetup(dialog: HTMLDialogElement) {
+    if (this.cannotSetUp()) return
+    dialog.close()
+    this.visible.set(false)
+    this.setup.emit()
+  }
+
+  // The same choice again is another try to save it.
+  async choose(only: boolean) {
+    if (this.choosing() || (this.auth.lanOnly() === only && !this.problem())) return
+    this.choosing.set(true)
+    this.problem.set(
+      await this.auth.setLanOnly(only).then(
+        (saved) => (saved ? '' : 'Could not save this choice. It applies until the app closes.'),
+        () => 'Could not change this. Try again.'
+      )
+    )
+    this.choosing.set(false)
   }
 
   async clear() {

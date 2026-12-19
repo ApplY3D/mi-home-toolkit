@@ -20,7 +20,7 @@ import { DeviceControls } from './device-controls'
 import { DeviceDetailsComponent } from './device-details.component'
 import { DeviceReadingsComponent } from './device-readings.component'
 import { DeviceThumbnailComponent } from './device-thumbnail.component'
-import { type Layout, isGroup } from './device-view'
+import { type Layout, isGroup, shareKeys } from './device-view'
 import { Layouts, type Scope } from './layouts'
 import { PropertyControlComponent } from './property-control.component'
 import { ShortcutOrderComponent } from './shortcut-order.component'
@@ -112,6 +112,9 @@ export class DeviceComponent {
   controls = computed(() => {
     const device = this.currentDevice()
     if (!device) return null
+    // Changing the allowed route replaces the card's state. Nothing queued,
+    // granted or still running under the other choice can reach the new one.
+    const route = this.mi.auth.lanOnly()
     return new DeviceControls(
       device,
       this.mi,
@@ -121,7 +124,8 @@ export class DeviceComponent {
       () =>
         !this.destroy.destroyed &&
         this.currentDevice() === device &&
-        this.mi.auth.session()?.id === this.mi.sessionId
+        this.mi.auth.session()?.id === this.mi.sessionId &&
+        this.mi.auth.lanOnly() === route
     )
   })
 
@@ -130,6 +134,23 @@ export class DeviceComponent {
       const card = this.controls()
       const revision = this.mi.auth.session()?.revision
       untracked(() => card?.revisionChanged(revision))
+    })
+    // One saved layout serves a bulb at home and away. The first cloud report
+    // moves an older choice to the shared keys.
+    afterRenderEffect(() => {
+      const view = this.controls()?.reported()
+      const scope = this.scope()
+      const order = this.order()
+      if (!view || !scope || !order) return
+      const shared = shareKeys(
+        order,
+        view.sections.flatMap((section) => section.fields)
+      )
+      if (shared === order) return
+      untracked(() => {
+        this.layouts.set(scope, shared)
+        this.order.set(shared)
+      })
     })
     afterRenderEffect(() => {
       const title = this.title()?.nativeElement
@@ -184,7 +205,9 @@ export class DeviceComponent {
         this.visible = true
         queueMicrotask(() => this.resume())
       }
+      const unwatch = this.mi.watch(card.device, () => card.bulbChanged())
       cleanup(() => {
+        unwatch()
         observer?.disconnect()
         card.dispose()
       })
@@ -263,8 +286,7 @@ export class DeviceComponent {
   command(card: DeviceControls) {
     if (
       this.controls() !== card ||
-      card.group ||
-      !card.device.isOnline ||
+      !card.hasRaw ||
       card.rawBlocked() ||
       !this.panel() ||
       !this.details()
@@ -277,6 +299,11 @@ export class DeviceComponent {
   async refreshDevice(afterCommand = false) {
     const card = this.controls()
     if (!card || card.working() || card.pending() || (this.manual() && !afterCommand)) return
+    // A bulb that answers at home needs no cloud to report its status.
+    if (card.lanOnly || (card.local() === 'Active' && !afterCommand)) {
+      this.refreshFailed.set(false)
+      return card.refresh('manual')
+    }
     card.cancelEdit()
     card.refreshingDevice.set(true)
     try {
