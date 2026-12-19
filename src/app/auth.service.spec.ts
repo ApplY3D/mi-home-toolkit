@@ -1548,6 +1548,125 @@ describe('desktop sign-in and devices', () => {
     return { page, fixture }
   }
 
+  it('counts a verified local reading even when cloud inventory says offline', async () => {
+    vi.stubGlobal('IntersectionObserver', undefined)
+    try {
+      const desk = { ...light, localControl: true, isOnline: false }
+      vi.mocked(MiService.prototype.getReadings).mockResolvedValue({
+        kind: 'Available',
+        verifySpec: false,
+        truncated: false,
+        local: 'Active',
+        services: [],
+        lights: [
+          {
+            field: 'Power',
+            state: { kind: 'Value', value: true, choice: null },
+            control: { ticket: 'on', domain: { kind: 'Toggle' } },
+          },
+        ],
+      })
+      ipc.mockReturnValueOnce(first).mockReturnValueOnce([desk])
+      await auth.login(credentials)
+      const fixture = TestBed.createComponent(DevicesPageComponent)
+      const page: HTMLElement = fixture.nativeElement
+      await expect.poll(() => !!page.querySelector('article [role=switch]')).toBe(true)
+      await fixture.whenStable()
+      expect(page.textContent).toContain('1 of 1 online')
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('filters cards locally, keeps the full setup list and clears search in place', async () => {
+    const { page, fixture } = await renderLampList()
+    const search = page.querySelector<HTMLInputElement>('[aria-label="Search devices"]')!
+    const cards = [...page.querySelectorAll<HTMLElement>('app-device')]
+    const filter = async (value: string) => {
+      search.value = value
+      search.dispatchEvent(new Event('input'))
+      await fixture.whenStable()
+      return cards.map((card) => card.hidden)
+    }
+    expect(await filter('  deSK ')).toEqual([false, true])
+    expect(page.textContent).toContain('2 of 2 online')
+    expect(await filter('COLOR4')).toEqual([false, false])
+    expect(await filter('192.0.2.1')).toEqual([false, false])
+    expect(await filter('dummy-id')).toEqual([false, true])
+    expect(await filter(light.tokenRef)).toEqual([true, true])
+    expect(page.textContent).toContain('No matching devices.')
+    page.querySelector<HTMLButtonElement>('[aria-label="Clear search"]')!.click()
+    await fixture.whenStable()
+    expect(document.activeElement).toBe(search)
+    expect(search.value).toBe('')
+    expect(await filter('hall')).toEqual([true, false])
+    search.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+    await fixture.whenStable()
+    expect(cards.every((card) => !card.hidden)).toBe(true)
+    expect([...page.querySelectorAll('app-device')]).toEqual(cards)
+    expect(ipc.mock.calls.filter(([cmd]) => cmd === 'get_devices')).toHaveLength(1)
+    await filter('hall')
+    const setup = await openSettings(page, fixture)
+    setup.click()
+    await expect.poll(() => !!button(page, 'Turn on for 2 lights')).toBe(true)
+  })
+
+  it('waits for a change to settle before hiding its card from search', async () => {
+    vi.stubGlobal('IntersectionObserver', undefined)
+    try {
+      vi.mocked(MiService.prototype.getReadings).mockResolvedValue({
+        kind: 'Available',
+        verifySpec: false,
+        truncated: false,
+        services: [],
+        lights: [
+          {
+            field: 'Power',
+            state: { kind: 'Value', value: true, choice: null },
+            control: { ticket: 'on', domain: { kind: 'Toggle' } },
+          },
+        ],
+      })
+      const reply = pending<{ kind: 'Rejected' }>()
+      const send = vi.spyOn(MiService.prototype, 'setLight').mockReturnValue(reply.promise)
+      const { page, fixture } = await renderLampList()
+      const card = page.querySelector<HTMLElement>('app-device')!
+      const power = () => card.querySelector<HTMLButtonElement>('article [role=switch]')
+      await expect.poll(() => !!power()).toBe(true)
+      power()!.click()
+      await expect.poll(() => send.mock.calls.length).toBe(1)
+      const search = page.querySelector<HTMLInputElement>('[aria-label="Search devices"]')!
+      search.value = 'hall'
+      search.dispatchEvent(new Event('input'))
+      fixture.detectChanges()
+      expect(card.hidden).toBe(false)
+      reply.resolve({ kind: 'Rejected' })
+      await expect.poll(() => card.hidden).toBe(true)
+      expect(send).toHaveBeenCalledTimes(1)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('searches refreshed values and drops stale results when an identity is ambiguous', async () => {
+    const { page, fixture } = await renderLampList()
+    const search = page.querySelector<HTMLInputElement>('[aria-label="Search devices"]')!
+    const card = page.querySelector<HTMLElement>('app-device')!
+    search.value = 'desk'
+    search.dispatchEvent(new Event('input'))
+    await fixture.whenStable()
+    ipc.mockResolvedValueOnce([{ ...light, name: 'Лампа' }])
+    card.querySelector<HTMLButtonElement>('[aria-label="Refresh device"]')!.click()
+    await expect.poll(() => card.hidden).toBe(true)
+    search.value = 'ЛАМПА'
+    search.dispatchEvent(new Event('input'))
+    await fixture.whenStable()
+    expect(card.hidden).toBe(false)
+    queries.setQueryData(['devices', first.id], [light, { ...light, name: 'Лампа' }])
+    await expect.poll(() => card.hidden).toBe(true)
+    expect(page.querySelectorAll('app-device')).toHaveLength(1)
+  })
+
   it('keeps setup blocked after closing a command until its refresh finishes', async () => {
     const update = pending<unknown[]>()
     const { page, fixture } = await renderLampList()

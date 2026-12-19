@@ -1,6 +1,6 @@
 import { DestroyRef, Injectable, inject } from '@angular/core'
 import type { Device, Readings } from '../types'
-import { localBulb } from './device-view'
+import { answersAtHome, localBulb } from './device-view'
 
 // User confirmations first, then first reads of visible cards, then renewals
 // and optional LAN status.
@@ -33,7 +33,8 @@ export class ReadQueue {
   private pending = new Map<string, Task>()
   private active = new Map<string, boolean>()
   private overtaken = 0
-  private opening?: { local: Set<string>; waiting?: boolean }
+  private opening?: { waiting?: boolean }
+  private local = new Set<string>()
   private destroy = inject(DestroyRef)
   private last = new Map<string, { device: string; scope: string; readings: Readings }>()
 
@@ -61,8 +62,14 @@ export class ReadQueue {
     const current = new Map<string, Device | null>()
     for (const device of devices) current.set(device.did, current.has(device.did) ? null : device)
     for (const did of this.last.keys()) this.replace(did, current.get(did))
-    const local = new Set(devices.filter(localBulb).map((d) => d.did))
-    this.opening = local.size ? { local } : undefined
+    this.local.clear()
+    for (const device of current.values()) {
+      if (!device || !answersAtHome(device)) continue
+      const view = this.last.get(device.did)?.readings
+      if (localBulb(device) || (view?.kind === 'Available' && view.local === 'Active'))
+        this.local.add(device.did)
+    }
+    this.opening = this.local.size ? {} : undefined
   }
 
   replace(did: string, device?: Device | null) {
@@ -125,6 +132,9 @@ export class ReadQueue {
         undefined
       )
       if (!next) return
+      if (next[1].priority === 'visible') {
+        next = ready.find(([did, t]) => t.priority === 'visible' && this.local.has(did)) ?? next
+      }
       if (reads >= shared) {
         if (reads > shared || next[1].priority !== 'interactive') return
       } else if (next === ready[0] || this.overtaken >= overtakes) {
@@ -135,23 +145,18 @@ export class ReadQueue {
       // slot to a visible local candidate before two catalog reads occupy both.
       const opening = this.opening
       if (opening && next[1].priority === 'visible') {
-        if (opening.local.has(next[0])) this.opening = undefined
+        if (this.local.has(next[0])) this.opening = undefined
         else if (reads) {
-          const bulb = ready.find(([did, t]) => t.priority === 'visible' && opening.local.has(did))
-          if (!bulb) {
-            // Intersection observers for the other cards run in this same turn.
-            if (!opening.waiting) {
-              opening.waiting = true
-              setTimeout(() => {
-                if (this.opening !== opening) return
-                this.opening = undefined
-                this.drain()
-              }, 0)
-            }
-            return
+          // Intersection observers for the other cards run in this same turn.
+          if (!opening.waiting) {
+            opening.waiting = true
+            setTimeout(() => {
+              if (this.opening !== opening) return
+              this.opening = undefined
+              this.drain()
+            }, 0)
           }
-          this.opening = undefined
-          next = bulb
+          return
         }
       }
       const [did, task] = next

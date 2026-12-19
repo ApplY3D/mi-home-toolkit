@@ -314,6 +314,40 @@ describe('a bulb that answers at home', () => {
     expect(house.readLanControl).not.toHaveBeenCalled()
   })
 
+  it('offers Kelvin presets only in the expanded panel and can restore a stored white', async () => {
+    const { host, open, advance, card } = await render()
+    const presets = () => [
+      ...host.querySelectorAll<HTMLButtonElement>('[aria-label$="presets"] button'),
+    ]
+    expect(presets()).toHaveLength(0)
+    await open()
+    expect(presets().map((button) => button.textContent.trim())).toEqual([
+      '2700 K',
+      '4000 K',
+      '5000 K',
+      '6500 K',
+    ])
+    presets()[1].click()
+    await advance()
+    expect(house.state.white).toBe(true)
+    presets()[1].click()
+    await advance()
+    expect(house.sent).toEqual(['local Temperature 4000'])
+    card().refreshingDevice.set(true)
+    await advance()
+    expect(presets()[0].getAttribute('aria-disabled')).toBe('true')
+    presets()[0].click()
+    await advance()
+    expect(house.sent).toHaveLength(1)
+  })
+
+  it('offers no presets while the light is off', async () => {
+    house.set({ Power: false })
+    const { host, open } = await render()
+    await open()
+    expect(host.querySelector('[aria-label$="presets"]')).toBeNull()
+  })
+
   it('recalls an exact custom color and white temperature from the bulb', async () => {
     const rgb = 0xc659a0
     house.set({ Rgb: rgb, Temperature: 2743, white: true })
@@ -759,6 +793,43 @@ describe('a bulb that answers at home', () => {
     expect(card().local()).toBe('Active')
   })
 
+  it('shows just firmware and the last listed Wi-Fi signal without requesting more data', async () => {
+    const { host, open, button, advance } = await render({
+      ...bulb,
+      pid: '0',
+      rssi: -54,
+      extra: { fw_version: '2.0.8_0022', private: 'never-display' },
+    })
+    await open()
+    button('Device info')!.click()
+    await advance()
+    const data = host.querySelector('.device-data')!.textContent
+    expect(data).toContain('2.0.8_0022')
+    expect(data).toContain('-54 dBm')
+    expect(data).not.toContain('never-display')
+    expect(house.reads).toEqual(['home'])
+  })
+
+  it.each([
+    ['0', 0],
+    ['0', -130],
+    ['0', -55.5],
+    ['3', -55],
+  ] as const)('omits unreliable diagnostics for pid %s and RSSI %s', async (pid, rssi) => {
+    const { host, open, button, advance } = await render({
+      ...bulb,
+      pid,
+      rssi,
+      extra: { fw_version: '1.2.3 private data' },
+    })
+    await open()
+    button('Device info')!.click()
+    await advance()
+    const data = host.querySelector('.device-data')!.textContent
+    expect(data).not.toContain('Firmware')
+    expect(data).not.toContain('Wi-Fi signal')
+  })
+
   it('refreshes the reported values and connection in place as the route changes', async () => {
     house.home = false
     const { host, open, button, advance } = await render()
@@ -770,7 +841,7 @@ describe('a bulb that answers at home', () => {
     const data = host.querySelector('.device-data')!
     const details = host.querySelector('details')!
     const refresh = host.querySelector<HTMLButtonElement>('[aria-label="Refresh reported values"]')!
-    expect(data.textContent).toContain('Xiaomi Cloud')
+    expect(data.textContent).toContain('Xiaomi Cloud (local unavailable)')
     expect(details.open).toBe(false)
     house.home = true
     house.set({ Brightness: 32 })
@@ -779,6 +850,7 @@ describe('a bulb that answers at home', () => {
     await advance()
     expect(details.open).toBe(false)
     expect(data.textContent).toContain('Local (miIO)')
+    expect(data.textContent).not.toContain('local unavailable')
     expect(details.textContent).toContain('32%')
     details.open = true
     house.home = false

@@ -427,6 +427,44 @@ describe('device cards', () => {
     )
   })
 
+  it('filters presets by each light channel’s range and step and uses its own ticket', async () => {
+    const lamp = { ...bulb, model: 'yeelink.light.lamp15' }
+    const control = (ticket: string, min: number, max: number, step: number) => ({
+      ticket,
+      domain: { kind: 'Range', min, max, step },
+    })
+    mi.getReadings.mockResolvedValue({
+      ...available,
+      services: [],
+      lights: [
+        { field: 'Temperature', state: value(3500), control: control('main', 3000, 5500, 500) },
+        {
+          field: 'BackgroundTemperature',
+          state: value(2900),
+          control: control('ambient', 2700, 6500, 200),
+        },
+      ],
+    })
+    mi.setLight.mockResolvedValue({ kind: 'Rejected' })
+    const { open, settle } = await render(lamp)
+    const panel = await open()
+    const presets = (channel: string) => [
+      ...panel.querySelectorAll<HTMLButtonElement>(
+        `[aria-label^="${channel}"][aria-label$="presets"] button`
+      ),
+    ]
+    expect(presets('Main').map((b) => b.textContent.trim())).toEqual(['4000 K', '5000 K'])
+    expect(presets('Ambient').map((b) => b.textContent.trim())).toEqual(['2700 K', '6500 K'])
+    presets('Ambient')[0].click()
+    await settle()
+    expect(mi.setLight).toHaveBeenCalledExactlyOnceWith(
+      lamp,
+      'BackgroundTemperature',
+      'ambient',
+      2700
+    )
+  })
+
   it('keeps both read-only fan speed labels and exposes no speed controls', async () => {
     const levels = ['Gear Fan Level', 'Stepless Fan Level'].map((label, i) => ({
       piid: 4 + i * 2,

@@ -44,6 +44,42 @@ describe('read queue', () => {
     expect(order.at(-1)).toBe('cloud2')
   })
 
+  it('serves both visible local bulbs beside a slow catalog read', async () => {
+    queue.prune(
+      ['bulb1', 'bulb2'].map(
+        (did) => ({ did, model: 'yeelink.light.color5', localControl: true }) as Device
+      )
+    )
+    read('cloud1', 'visible', 11_000)
+    read('cloud2', 'visible', 11_000)
+    read('bulb1', 'visible', 100)
+    read('bulb2', 'visible', 100)
+    await vi.advanceTimersByTimeAsync(250)
+    expect(order).toContain('bulb2')
+  })
+
+  it('prioritizes a previously verified local MIoT device', async () => {
+    const fan = {
+      did: 'fan',
+      model: 'example.fan.wifi',
+      localControl: true,
+      isOnline: true,
+    } as Device
+    queue.remember(fan, 's', {
+      kind: 'Available',
+      local: 'Active',
+      truncated: false,
+      verifySpec: false,
+      services: [],
+    })
+    queue.prune([fan])
+    read('cloud1', 'visible', 11_000)
+    read('cloud2', 'visible', 11_000)
+    read('fan', 'visible', 100)
+    await vi.advanceTimersByTimeAsync(250)
+    expect(order).toContain('fan')
+  })
+
   it('leaves no slot idle for an offscreen bulb', async () => {
     queue.prune([{ did: 'bulb', model: 'yeelink.light.color5', localControl: true } as Device])
     read('cloud1')
