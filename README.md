@@ -81,12 +81,14 @@ shows the switch only when the setting is off. Use **Device info** to turn
 it off again or **Set up LAN control** to enable it for several lights.
 Leave it off unless another app needs it. Local miIO works independently.
 
-Open **Readings & actions** to see supported lighting controls. Adjust a value
-and choose **Apply**. The toolkit sends one change and checks the reported
-value once if the cloud acknowledges it. Cloud data may be cached. Check the
-light itself if the result is uncertain. On devices with both MIoT and
-Yeelight controls, choose **Refresh readings** after a MIoT change to
-update the Yeelight controls.
+Open a device to see its controls. When a local bulb reports a previous color
+or white temperature, choose **Use previous color** or **Use white** to
+restore it. The bulb remembers the value. This shortcut requires a local
+connection and won't send a cloud command if the bulb disconnects.
+
+Adjust a slider and release it to send the change. The card keeps your
+choice visible while it checks the device. Cloud reports can lag behind.
+If the result is uncertain, check the device or refresh its status.
 
 ![Devices screen](.github/images/devices-screen.png)
 ![Execute command](.github/images/execute-command.png)

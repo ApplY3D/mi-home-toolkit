@@ -314,6 +314,86 @@ describe('a bulb that answers at home', () => {
     expect(house.readLanControl).not.toHaveBeenCalled()
   })
 
+  it('recalls an exact custom color and white temperature from the bulb', async () => {
+    const rgb = 0xc659a0
+    house.set({ Rgb: rgb, Temperature: 2743, white: true })
+    const { open, button, advance, card } = await render()
+    expect(button('Use previous color')).toBeUndefined()
+    await open()
+    const action = button('Use previous color')!
+    expect(action.type).toBe('button')
+    action.focus()
+    action.click()
+    action.click()
+    await advance()
+    expect(card().local()).toBe('Active')
+    expect(house.sent).toEqual(['local Rgb ' + rgb])
+    const white = button('Use white')!
+    expect(white).toBe(action)
+    expect(white.textContent).toContain('2743 K')
+    expect(document.activeElement).toBe(white)
+    white.click()
+    await advance()
+    expect(house.sent).toEqual(['local Rgb ' + rgb, 'local Temperature 2743'])
+    expect(button('Use previous color')).toBe(action)
+  })
+
+  it('does not transfer a remembered mode to a different route', async () => {
+    const { open, button, advance } = await render()
+    await open()
+    house.home = false
+    button('Use white')!.click()
+    await advance(5000)
+    expect(house.sent).toEqual([])
+    expect(house.setProperty).not.toHaveBeenCalled()
+    expect(button('Use white')).toBeUndefined()
+  })
+
+  it('drops a queued recall if the refreshed ticket belongs to the cloud', async () => {
+    house.readLanControl.mockImplementationOnce(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 2000))
+      return { kind: 'Available', enabled: true, ticket: 'lan' }
+    })
+    const { open, button, advance, card } = await render()
+    await open()
+    await advance(1500)
+    expect(card().checkingLan()).toBe(true)
+    button('Use white')!.click()
+    expect(card().pending()).toBe(true)
+    house.home = false
+    house.set({ Temperature: 3000 })
+    card().reload()
+    await advance(5000)
+    expect(house.sent).toEqual([])
+    expect(card().message()).toContain('not sent')
+    expect(button('Use white')).toBeUndefined()
+  })
+
+  it('offers no previous mode when the bulb is off or has no single inactive mode', async () => {
+    house.set({ Power: false })
+    const { open, button, advance } = await render()
+    await open()
+    expect(button('Use white')).toBeUndefined()
+    house.set({ Power: true })
+    const view = house.local()
+    for (const row of view.lights!) if (row.field === 'Rgb') row.inactive = true
+    house.getReadings.mockResolvedValueOnce(view)
+    changed()
+    await advance(300)
+    expect(button('Use white')).toBeUndefined()
+    expect(button('Use previous color')).toBeUndefined()
+    // In a scene, one of the two inactive values may be missing.
+    const partial = house.local()
+    const rgb = partial.lights!.find((row) => row.field === 'Rgb')!
+    rgb.inactive = true
+    rgb.state = { kind: 'Unavailable' }
+    delete rgb.control
+    house.getReadings.mockResolvedValueOnce(partial)
+    changed()
+    await advance(300)
+    expect(button('Use white')).toBeUndefined()
+  })
+
   it('switches to a stored color from its preset button', async () => {
     house.set({ Rgb: 0xffac44, white: true })
     const { host, advance, field } = await render()

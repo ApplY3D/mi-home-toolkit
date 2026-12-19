@@ -1,7 +1,7 @@
-import { Component, input } from '@angular/core'
+import { Component, computed, input } from '@angular/core'
 import type { DeviceControls } from './device-controls'
 import { DeviceActionsComponent } from './device-actions.component'
-import { fixedWidth, format, granted, rgbHex, shortcutLabel } from './device-view'
+import { fixedWidth, format, granted, remembered, rgbHex, shortcutLabel } from './device-view'
 import { LanControlComponent } from './lan-control.component'
 import { PropertyControlComponent } from './property-control.component'
 
@@ -37,7 +37,25 @@ import { PropertyControlComponent } from './property-control.component'
             </section>
           }
         }
-        @if (view.snapshot.lights?.length) {
+        @if (previousMode(); as mode) {
+          <button
+            type="button"
+            class="btn w-full"
+            [attr.aria-disabled]="card.busy() || card.locked() || card.stale()"
+            (click)="card.write(mode.field, mode.value, 'recall')"
+          >
+            @if (mode.color) {
+              <span
+                aria-hidden="true"
+                class="size-5 shrink-0 rounded-full border border-base-content/20"
+                [style.background-color]="mode.color"
+              ></span>
+              Use previous color
+            } @else {
+              Use white · {{ mode.value }} K
+            }
+          </button>
+        } @else if (view.snapshot.lights?.length && view.snapshot.local !== 'Active') {
           <p class="secondary">Color and warmth can change the lighting mode.</p>
         }
       } @else {
@@ -135,6 +153,25 @@ import { PropertyControlComponent } from './property-control.component'
 export class DeviceReadingsComponent {
   controls = input.required<DeviceControls>()
   expanded = input(false)
+  previousMode = computed(() => {
+    const view = this.controls().reported()
+    if (view?.snapshot.local !== 'Active' || !view.lit) return
+    // A scene can leave both settings inactive. Only offer a definite switch.
+    const inactive = view.sections.flatMap((section) => section.fields).filter(remembered)
+    if (inactive.length !== 1) return
+    const field = inactive[0]
+    const state = field.reported.state
+    if (
+      !granted(field) ||
+      field.passive ||
+      state.kind !== 'Value' ||
+      typeof state.value !== 'number'
+    )
+      return
+    if (field.hint === 'Temperature') return { field, value: state.value, color: '' }
+    const color = field.hint === 'Rgb' && rgbHex(state.value)
+    return color && state.value ? { field, value: state.value, color } : undefined
+  })
   format = format
   rgbHex = rgbHex
   granted = granted

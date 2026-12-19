@@ -46,6 +46,8 @@ type Choice = {
   sent?: Value
   // The bulb's own connection already failed once before this value was sent.
   retried?: boolean
+  // A previous mode belongs to one local report. Never replay it on a new view.
+  recall?: boolean
   // Made at the gesture. An old or foreign choice is never sent.
   stamp: GrantStamp
 }
@@ -630,7 +632,7 @@ export class DeviceControls {
     for (const [key, choice] of next) {
       const field = fields.get(key)
       const state = field?.reported.state
-      if (!field || state?.kind !== 'Value') {
+      if (!field || state?.kind !== 'Value' || (choice.recall && choice.sent === undefined)) {
         next.delete(key)
         dropped.push(choice)
         continue
@@ -789,7 +791,9 @@ export class DeviceControls {
           return
         }
         this.message.set('')
-        if (result?.kind === 'Unsent' && !(choice.retried && wanted())) {
+        // Returning to a stored mode depends on what this bulb reported.
+        // A cloud reading cannot confirm which value is inactive.
+        if (result?.kind === 'Unsent' && !((choice.retried || choice.recall) && wanted())) {
           // Nothing left this computer. Read again, which picks the route that
           // works now, and send what is still wanted there. Once per choice.
           const now = this.choices().get(key)
@@ -937,12 +941,15 @@ export class DeviceControls {
 
   // Show the choice at once and send it when this device is free. A newer
   // value for the same field replaces one that was not sent.
-  write(field: Field, value: Value) {
+  write(field: Field, value: Value, intent: 'set' | 'recall' = 'set') {
     const snapshot = this.readings()
+    const recall = intent === 'recall'
     const { key, hint } = field
     const { state } = field.row
     if (
       this.locked() ||
+      (recall &&
+        (this.busy() || this.stale() || this.local() !== 'Active' || !remembered(field))) ||
       !this.inView() ||
       snapshot?.kind !== 'Available' ||
       !rows(this.device, snapshot).some(([, row]) => row === field.reported) ||
@@ -980,6 +987,7 @@ export class DeviceControls {
       next.set(key, {
         key,
         label: shortcutLabel(field),
+        recall,
         value,
         sent,
         stamp: new GrantStamp(this.mi),

@@ -369,6 +369,18 @@ impl Hub {
             self.failed(a);
             return (Unsent, None);
         };
+        // A request for the stored value recalls the opposite mode. Mode 3
+        // also marks it inactive, but cannot authorize either shortcut.
+        if value(&previous.state, field).as_ref() == Some(wanted) {
+            let expected = match field {
+                LightField::Rgb => Mode::White,
+                LightField::Temperature => Mode::Rgb,
+                _ => return (Invalid, None),
+            };
+            if previous.state.mode != Some(expected) || fresh.mode != Some(expected) {
+                return (Stale, None);
+            }
+        }
         if fresh.power != previous.state.power
             || value(&fresh, field) != value(&previous.state, field)
             || inactive(&fresh, field) != inactive(&previous.state, field)
