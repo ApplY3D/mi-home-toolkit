@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Number, Value};
 use sha2::{Digest, Sha256};
 use std::iter;
+#[cfg(not(target_arch = "wasm32"))]
+use std::net::Ipv4Addr;
 use uuid::Uuid;
 use web_time::{SystemTime, UNIX_EPOCH};
 
@@ -126,6 +128,7 @@ pub struct Device {
     #[serde(rename = "isOnline")]
     is_online: bool,
     latitude: String,
+    #[serde(default)]
     localip: String,
     longitude: String,
     mac: String,
@@ -186,15 +189,38 @@ pub struct Device {
 
 /// Native inventory credential. Never serialize, log or persist it.
 #[cfg(not(target_arch = "wasm32"))]
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Copy)]
 pub struct LocalDevice {
-    owner: String,
-    pub did: String,
-    pub ip: String,
-    pub token: String,
-    token_ref: Option<Uuid>,
+    pub did: u32,
+    pub ip: Ipv4Addr,
+    pub token: [u8; 16],
     pub revision: u64,
-    sole_owner: bool,
+}
+
+// Reveal remains available even when the row cannot be contacted locally.
+#[cfg(not(target_arch = "wasm32"))]
+struct LocalMember {
+    owner: String,
+    token: String,
+    token_ref: Option<Uuid>,
+    endpoint: Option<LocalDevice>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn local_address(text: &str) -> Option<Ipv4Addr> {
+    text.parse().ok().filter(Ipv4Addr::is_private)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn local_token(text: &str) -> Option<[u8; 16]> {
+    if text.len() != 32 || !text.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut out = [0; 16];
+    for (i, v) in out.iter_mut().enumerate() {
+        *v = u8::from_str_radix(&text[2 * i..2 * i + 2], 16).ok()?;
+    }
+    (out != [0; 16] && out != [255; 16]).then_some(out)
 }
 
 // Keep identifiers as exact strings across both IPC boundaries.
@@ -227,22 +253,34 @@ impl Device {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn local(&mut self, revision: u64) -> LocalDevice {
-        // Only accepted, unambiguous inventory rows get a reference. It
-        // expires on refresh even if the same DID and model come back.
+    fn local(&mut self, revision: u64) -> LocalMember {
         self.token_ref = (!self.token.is_empty()).then(Uuid::new_v4);
-        LocalDevice {
+        LocalMember {
             owner: self.uid.to_string(),
-            did: self.did.clone(),
-            ip: self.localip.clone(),
+            endpoint: self.endpoint(revision),
             token: std::mem::take(&mut self.token),
             token_ref: self.token_ref,
-            revision,
-            // Recorded values for a Wi-Fi device in its owner's own list.
-            sole_owner: self.share_flag.as_i64() == Some(0)
-                && self.pid == "0"
-                && self.parent_id.is_empty(),
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn endpoint(&self, revision: u64) -> Option<LocalDevice> {
+        let did = self.did.parse::<u32>().ok()?;
+        if did == 0
+            || did == u32::MAX
+            || did.to_string() != self.did
+            || self.share_flag.as_i64() != Some(0)
+            || self.pid != "0"
+            || !self.parent_id.is_empty()
+        {
+            return None;
+        }
+        Some(LocalDevice {
+            did,
+            ip: local_address(&self.localip)?,
+            token: local_token(&self.token)?,
+            revision,
+        })
     }
 }
 
@@ -322,18 +360,11 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
         inventory.apply(country, device_ids, &mut devices.list);
         // Even rejected or superseded rows must leave the desktop list stripped.
         #[cfg(not(target_arch = "wasm32"))]
-        for device in &mut devices.list {
-            device.local_control = self
-                .local_device(
-                    country,
-                    &miot::ReadTarget {
-                        did: device.did.clone(),
-                        model: device.model.clone(),
-                        spec_type: device.spec_type.clone(),
-                    },
-                )
-                .is_some_and(|b| !b.token.is_empty());
-            device.token = String::new();
+        {
+            self.mark_local(country, &mut devices.list);
+            for device in &mut devices.list {
+                device.token = String::new();
+            }
         }
         Ok(devices.list)
     }

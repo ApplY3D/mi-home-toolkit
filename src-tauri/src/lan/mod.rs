@@ -224,18 +224,14 @@ impl Hub {
         lock.try_lock_owned().ok()
     }
 
-    pub fn access(&self, device: LocalDevice) -> Option<Access> {
-        let did = device.did.parse::<u32>().ok()?;
-        if did == 0 || did == u32::MAX || did.to_string() != device.did {
-            return None;
-        }
-        Some(Access {
+    pub fn access(&self, device: LocalDevice) -> Access {
+        Access {
             epoch: self.shared().epoch,
             revision: device.revision,
-            did,
-            ip: policy::address(&device.ip)?,
-            token: packet::token(&device.token)?,
-        })
+            did: device.did,
+            ip: device.ip,
+            token: device.token,
+        }
     }
     pub fn retire(&self) {
         self.shared().retire();

@@ -38,7 +38,7 @@ pub struct ReadTarget {
 struct Member {
     row_ref: uuid::Uuid,
     #[cfg(not(target_arch = "wasm32"))]
-    local: crate::LocalDevice,
+    local: crate::LocalMember,
     model: String,
     spec_type: Option<String>,
     online: bool,
@@ -376,23 +376,7 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let mut snapshot = list.snapshot.clone();
-            let mut addresses = HashMap::new();
-            for member in list.members.values().filter_map(|row| row.1.as_ref()) {
-                *addresses.entry(&member.local.ip).or_insert(0) += 1;
-            }
-            for device in &mut snapshot.devices {
-                device.local_control = self
-                    .local_member(
-                        &list,
-                        country,
-                        &ReadTarget {
-                            did: device.did.clone(),
-                            model: device.model.clone(),
-                            spec_type: device.spec_type.clone(),
-                        },
-                    )
-                    .is_some_and(|b| !b.token.is_empty() && addresses.get(&b.ip) == Some(&1));
-            }
+            self.mark_local_rows(&list, country, &mut snapshot.devices);
             snapshot
         }
     }
@@ -442,22 +426,39 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn local_device(&self, country: &str, target: &ReadTarget) -> Option<crate::LocalDevice> {
         let list = self.inventory.list.lock().unwrap();
-        let bulb = self.local_member(&list, country, target)?;
-        let unique = !list
-            .members
-            .values()
-            .filter_map(|row| row.1.as_ref())
-            .any(|other| other.local.did != bulb.did && other.local.ip == bulb.ip);
-        unique.then(|| bulb.clone())
+        self.local_member(&list, country, target)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn local_member<'a>(
+    pub(crate) fn mark_local(&self, country: &str, devices: &mut [Device]) {
+        let list = self.inventory.list.lock().unwrap();
+        self.mark_local_rows(&list, country, devices);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn mark_local_rows(&self, list: &List, country: &str, devices: &mut [Device]) {
+        for d in devices {
+            d.local_control = self
+                .local_member(
+                    list,
+                    country,
+                    &ReadTarget {
+                        did: d.did.clone(),
+                        model: d.model.clone(),
+                        spec_type: d.spec_type.clone(),
+                    },
+                )
+                .is_some_and(|endpoint| endpoint.revision == d.order);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn local_member(
         &self,
-        list: &'a List,
+        list: &List,
         country: &str,
         target: &ReadTarget,
-    ) -> Option<&'a crate::LocalDevice> {
+    ) -> Option<crate::LocalDevice> {
         let member = list.members.get(&target.did)?.1.as_ref()?;
         let bulb = &member.local;
         if list.country != country
@@ -465,12 +466,13 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
             || member.model != target.model
             || member.spec_type != target.spec_type
             || (!target.legacy_light() && !target.miot_candidate())
-            || !bulb.sole_owner
             || bulb.owner != self.session.as_ref()?.user_id
         {
             return None;
         }
-        Some(bulb)
+        // A lease can be reused. The signed, unique DID selects the endpoint.
+        // The connected peer must prove that DID and token on every read.
+        bulb.endpoint
     }
 
     /// The owner checks session identity across await points. The signed

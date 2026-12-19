@@ -26,16 +26,6 @@ pub fn header(bytes: &[u8], did: u32) -> Option<u32> {
     }
     Some(u32::from_be_bytes(bytes[12..16].try_into().ok()?))
 }
-pub fn token(text: &str) -> Option<[u8; 16]> {
-    if text.len() != 32 || !text.bytes().all(|c| c.is_ascii_hexdigit()) {
-        return None;
-    }
-    let mut out = [0; 16];
-    for (i, v) in out.iter_mut().enumerate() {
-        *v = u8::from_str_radix(&text[2 * i..2 * i + 2], 16).ok()?;
-    }
-    (out != [0; 16] && out != [255; 16]).then_some(out)
-}
 pub struct Codec {
     did: u32,
     token: [u8; 16],
