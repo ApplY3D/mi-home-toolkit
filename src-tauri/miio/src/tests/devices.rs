@@ -163,3 +163,46 @@ async fn transient_inventory_failures_allow_three_explicit_reads_in_one_session(
         );
     }
 }
+
+#[test]
+fn only_private_ipv4() {
+    assert!(crate::local_address("192.168.1.20").is_some());
+    for bad in [
+        "",
+        "8.8.8.8",
+        "127.0.0.1",
+        "169.254.1.1",
+        "0xc0.168.1.1",
+        "192.168.01.1",
+        "192.168.1",
+        "192.168.1.20:80",
+        "::1",
+        "bulb.local",
+    ] {
+        assert_eq!(crate::local_address(bad), None, "{bad}");
+    }
+}
+
+#[tokio::test]
+async fn local_candidates_match_on_the_direct_list_and_snapshot() {
+    let mut valid = device("1", "Bulb", "yeelink.light.color5", false);
+    valid["localip"] = json!("192.168.1.20");
+    valid["token"] = json!("aA".repeat(16));
+    let mut missing = valid.clone();
+    missing["did"] = json!("2");
+    missing.as_object_mut().unwrap().remove("localip");
+    let mut bad = valid.clone();
+    bad["did"] = json!("3");
+    bad["token"] = json!("0".repeat(32));
+    let mi = authenticated(vec![inventory(vec![valid, missing, bad])]);
+    let list = mi.get_devices(None, Some("ru")).await.unwrap();
+    for rows in [list, mi.inventory_snapshot("ru").devices] {
+        assert_eq!(rows.len(), 3);
+        for (index, row) in rows.iter().enumerate() {
+            assert_eq!(row.local_control, index == 0);
+            assert!(row.token.is_empty());
+        }
+    }
+    assert!(mi.inventory_snapshot("us").devices.is_empty());
+    mi.transport.finish();
+}

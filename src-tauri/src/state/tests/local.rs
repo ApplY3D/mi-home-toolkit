@@ -545,21 +545,79 @@ async fn only_the_owners_own_wifi_bulb_is_ever_local() {
         ("token", json!("")),
         ("token", json!("invalid")),
         ("token", json!("0".repeat(32))),
+        ("token", json!("f".repeat(32))),
+        ("token", json!("z".repeat(32))),
+        ("did", json!("0100000001")),
+        ("did", json!("4294967295")),
+        ("did", json!("0")),
         ("model", json!("yeelink.light.color7")),
     ] {
         let mut changed = device(DID, BULB);
         changed[field] = value;
         rig.cloud.lock().unwrap().inventory = vec![changed];
-        rig.list().await;
+        let rows = rig.state.get_devices(rig.info.id).await.unwrap();
+        assert!(
+            serde_json::to_value(rows).unwrap()[0]
+                .get("localControl")
+                .is_none(),
+            "{field}"
+        );
         assert!(rig.read().await.get("local").is_none(), "{field}");
     }
     rig.cloud.lock().unwrap().inventory = vec![device(DID, BULB), device(DID, BULB)];
-    rig.list().await;
-    assert!(rig.read().await.get("local").is_none());
-    rig.cloud.lock().unwrap().inventory = vec![device(DID, BULB), device("123456789", BULB)];
-    rig.list().await;
+    let rows = rig.state.get_devices(rig.info.id).await.unwrap();
+    for row in rows {
+        assert!(serde_json::to_value(row)
+            .unwrap()
+            .get("localControl")
+            .is_none());
+    }
     assert!(rig.read().await.get("local").is_none());
     assert_eq!(rig.home.connects(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn reused_lease_requires_the_selected_device_to_authenticate() {
+    for online in [false, true] {
+        let rig = Rig::new(false).await;
+        rig.state.set_lan_only(true);
+        let mut sibling = device("100000002", BULB);
+        sibling["isOnline"] = json!(online);
+        sibling["token"] = json!("22".repeat(16));
+        rig.cloud.lock().unwrap().inventory.push(sibling);
+        let rows = rig.state.get_devices(rig.info.id).await.unwrap();
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            let row = serde_json::to_value(row).unwrap();
+            assert_eq!(row["localControl"], true);
+            assert_eq!(row["token"], "");
+        }
+
+        let other = ReadTarget {
+            did: "100000002".into(),
+            ..target()
+        };
+        let report = rig.state.report(rig.info.id, &other, false).await.unwrap();
+        assert_eq!(serde_json::to_value(report).unwrap()["kind"], "LanOnly");
+        for behavior in [Behavior::OtherDevice, Behavior::WrongToken] {
+            let view = rig.local().await;
+            rig.behave(behavior);
+            assert_eq!(
+                rig.write(&view, Brightness, json!(51)).await["kind"],
+                "Unsent"
+            );
+            assert!(rig.sent().is_empty());
+            rig.behave(Behavior::Normal);
+            tokio::time::advance(Duration::from_secs(11)).await;
+        }
+        let view = rig.local().await;
+        assert_eq!(
+            rig.write(&view, Brightness, json!(51)).await["kind"],
+            "Acknowledged"
+        );
+        assert_eq!(rig.sent(), ["set_bright 51"]);
+        assert_eq!(rig.calls(), 0);
+    }
 }
 
 #[tokio::test(start_paused = true)]

@@ -49,7 +49,7 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
         let Session { client, info } = state.session(id)?;
         Ok(client
             .local_device(&info.country, target)
-            .and_then(|b| self.lan.access(b)))
+            .map(|b| self.lan.access(b)))
     }
 
     /// Read the device itself when possible, otherwise the cloud at once. With

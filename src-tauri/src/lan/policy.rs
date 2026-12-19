@@ -1,7 +1,6 @@
 //! What may be contacted and what may be sent. Nothing here does either.
 use miio::miot::{Domain, LightField};
 use serde_json::{json, Value};
-use std::net::Ipv4Addr;
 
 pub const WARMTH: (u32, u32) = (1700, 6500);
 
@@ -40,8 +39,4 @@ pub fn command(field: LightField, value: &Value) -> Option<(&'static str, Value)
     };
     // The duration is ignored for a sudden change but has a 30 ms minimum.
     Some((method, json!([value, "sudden", 30])))
-}
-
-pub fn address(text: &str) -> Option<Ipv4Addr> {
-    text.parse().ok().filter(Ipv4Addr::is_private)
 }

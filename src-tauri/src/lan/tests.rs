@@ -50,24 +50,6 @@ fn only_bounded_absolute_setters_exist() {
     }
 }
 #[test]
-fn only_private_ipv4() {
-    assert!(policy::address("192.168.1.20").is_some());
-    for bad in [
-        "",
-        "8.8.8.8",
-        "127.0.0.1",
-        "169.254.1.1",
-        "0xc0.168.1.1",
-        "192.168.01.1",
-        "192.168.1",
-        "192.168.1.20:80",
-        "::1",
-        "bulb.local",
-    ] {
-        assert_eq!(policy::address(bad), None, "{bad}");
-    }
-}
-#[test]
 fn status_requires_matching_token_device_request_timestamp_and_integrity() {
     let codec = Codec::new(1, [1; 16]);
     let signed = codec.encode(100, &json!({"id":7,"result":["on"]}));
