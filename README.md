@@ -5,19 +5,20 @@
 
 </div>
 
-A versatile tool for managing Mi Home smart devices.
+Control compatible Mi Home devices from your computer. The desktop app
+can reach devices directly on your home network or use Xiaomi Cloud.
 
 ## Features
 
-- View device information such as IP address, device ID and masked token
-- Read, enable and disable LAN Control on supported Yeelight devices
-- Execute device commands
-- Handle login for 2FA-enabled Xiaomi accounts
-- Solve captcha during login
+- Sign in with a password or QR code and complete Xiaomi verification.
+- Search devices, check readings and choose shortcuts for each card.
+- Adjust supported lights and fans, including brightness, color and fan speed.
+- Inspect device details, reveal a token or send a raw command.
+- Manage the separate Yeelight LAN control setting on supported lights.
 
 ## Usage
 
-### 1. Login
+### 1. Sign in
 
 Sign in with your Xiaomi account and choose the server location for your devices.
 Leave **Remember me** unchecked to use the session only until the app closes.
@@ -48,7 +49,7 @@ Search **Devices** by name, model, IP address or device ID. Press Escape in
 the search field to show all devices again. Search filters the current list
 on this computer.
 
-Open a light to pick a white temperature under **Warmth**. The presets match
+Open a light to pick a color temperature under **Warmth**. The presets match
 the range and step each light supports. **Device info** shows the connection
 used for the last reading, plus firmware and Wi-Fi signal when available.
 Refresh the device list to update those last two values.
@@ -108,44 +109,66 @@ Adjust a slider and release it to send the change. The card keeps your
 choice visible while it checks the device. Cloud reports can lag behind.
 If the result is uncertain, check the device or refresh its status.
 
-![Devices screen](.github/images/devices-screen.png)
-![Execute command](.github/images/execute-command.png)
+![Device cards with light controls, a fan, a plug and sensor readings](.github/images/devices-screen.png)
+
+### 3. Troubleshooting
+
+- **Device info → Reported values** shows the last device report. Use the
+  refresh button there to check whether a change took effect.
+- **Settings → Clear cache** removes downloaded device specifications and the
+  model catalog. The app fetches them again as needed. Saved accounts, card
+  layouts and the device control preference stay in place.
+- **Device info → Send raw command** is for advanced use. Selecting an example
+  fills in the method and parameters. Only **Send** runs the command. Check
+  both fields first, as some commands can change device settings.
+
+![A read command example for a plug, ready to inspect before sending](.github/images/execute-command.png)
 
 ## Download
 
 [Releases](../../releases)
 
-## Install dependencies
+## Development
 
-```sh
-pnpm i
-```
+Install the project dependencies with `pnpm install --frozen-lockfile`.
 
-MiHomeToolkit Windows / MacOS app.
-
-## Run on dev mode
+### Desktop
 
 ```sh
 pnpm tauri dev
-```
-
-## Build
-
-```sh
 pnpm tauri build
 ```
 
-### Generate icons scripts
+### Browser
+
+The browser build uses Xiaomi Cloud through a trusted local proxy at
+`http://localhost:1304`. The proxy must support the request and response
+headers used by the [browser transport](wasm-adapter/src/transport.rs).
+The app keeps sessions in memory. Saved accounts and direct local control
+are desktop features.
+
+With `wasm-pack` and the `wasm32-unknown-unknown` Rust target installed,
+use the browser scripts to start development or build the web app.
 
 ```sh
-sh generate-icns.sh <path-to-icon 1024x1024px>
-sh generate-ico.sh <path-to-icon 1024x1024px>
+pnpm start:browser
+pnpm build:browser
 ```
 
-## Why desktop app?
+### Tests
 
-Desktop supports direct local device control and saved accounts. The browser
-build uses Xiaomi Cloud through a proxy and keeps the session in memory.
+```sh
+pnpm test --watch=false
+pnpm test:browser
+cargo test --locked --workspace --manifest-path src-tauri/Cargo.toml
+```
+
+### Generate icons
+
+```sh
+bash generate_icns.sh icon-1024.png
+bash generate_ico.sh icon-1024.png
+```
 
 ## Similar projects
 
