@@ -1728,3 +1728,129 @@ async fn local_light_batches_preserve_property_ids_and_expire_without_reloading(
     assert!(!view.current(&catalog, &change.target));
     assert_eq!(transport.finish().len(), 2);
 }
+
+fn local_lamp() -> crate::miot::ReadTarget {
+    crate::miot::ReadTarget {
+        did: "100000001".into(),
+        model: MODEL.into(),
+        spec_type: Some(URN.into()),
+    }
+}
+
+#[tokio::test]
+async fn local_registry_outage_keeps_original_age_and_backoff_but_never_survives_restart() {
+    let target = local_lamp();
+    let store = FakeStore::default();
+    let mut catalog = store.open(0);
+    let transport = ScriptedTransport::new(vec![
+        response(200, INDEX),
+        response(200, SPEC),
+        response(503, "offline"),
+    ]);
+    let before = catalog
+        .local_plan(&transport, &target, false, true)
+        .await
+        .unwrap();
+    catalog.clock = Some(START + 7 * DAY - 30);
+    assert!(
+        catalog
+            .inspect(&transport, MODEL, Some(URN), true)
+            .await
+            .unwrap()
+            .unwrap()
+            .stale
+    );
+    for seconds in [0, 29, 30, 59] {
+        catalog.clock = Some(START + 7 * DAY - 30 + seconds);
+        assert_eq!(before.current(&catalog, &target), seconds < 30);
+        assert_eq!(
+            catalog
+                .local_plan(&transport, &target, false, true)
+                .await
+                .is_some(),
+            seconds < 30
+        );
+    }
+    assert_eq!(transport.count(), 3);
+    // The same stored bytes cannot authorize a local plan in another process.
+    transport.append_failure(TransportError::Connection);
+    assert!(store
+        .open(7 * DAY - 1)
+        .local_plan(&transport, &target, false, true)
+        .await
+        .is_none());
+    catalog.clock = Some(START + 7 * DAY + 30);
+    transport.append_response(response(200, INDEX));
+    let recovered = catalog
+        .local_plan(&transport, &target, false, true)
+        .await
+        .unwrap();
+    assert!(!before.current(&catalog, &target));
+    assert!(recovered.current(&catalog, &target));
+    assert_eq!(transport.finish().len(), 5);
+}
+
+#[tokio::test]
+async fn registry_outage_cannot_override_a_spec_failure_or_invalid_registry() {
+    let target = local_lamp();
+    for failure in ["spec", "invalid", "malformed", "withdrawn"] {
+        let catalog = FakeStore::default().open(0);
+        let transport = ScriptedTransport::new(vec![response(200, INDEX), response(200, SPEC)]);
+        let plan = catalog
+            .local_plan(&transport, &target, false, true)
+            .await
+            .unwrap();
+        match failure {
+            "spec" => {
+                transport.append_response(response(200, INDEX));
+                transport.append_response(response(503, "offline"));
+            }
+            "invalid" => transport.append_response(response(404, "missing")),
+            "malformed" => transport.append_response(response(200, "{")),
+            _ => transport.append_response(response(200, &INDEX.replace(MODEL, "other.model"))),
+        }
+        let _ = catalog.inspect(&transport, MODEL, Some(URN), true).await;
+        assert!(!plan.current(&catalog, &target));
+        transport.append_failure(TransportError::Timeout);
+        let _ = catalog.inspect(&transport, "other.peer", None, true).await;
+        assert!(!plan.current(&catalog, &target));
+        assert!(
+            catalog
+                .local_plan(&transport, &target, false, true)
+                .await
+                .is_none(),
+            "{failure}"
+        );
+        transport.finish();
+    }
+}
+
+#[tokio::test]
+async fn registry_outage_does_not_extend_the_local_spec_lifetime() {
+    let target = local_lamp();
+    let mut catalog = FakeStore::default().open(0);
+    let transport = ScriptedTransport::new(vec![
+        response(200, INDEX),
+        response(200, SPEC),
+        response(200, INDEX),
+        response(503, "offline"),
+    ]);
+    catalog
+        .local_plan(&transport, &target, false, true)
+        .await
+        .unwrap();
+    catalog.clock = Some(START + 30 * DAY - 1);
+    let plan = catalog
+        .local_plan(&transport, &target, false, true)
+        .await
+        .unwrap();
+    let _ = catalog.inspect(&transport, "other.peer", None, true).await;
+    assert!(plan.current(&catalog, &target));
+    catalog.clock = Some(START + 30 * DAY);
+    assert!(!plan.current(&catalog, &target));
+    assert!(catalog
+        .local_plan(&transport, &target, false, true)
+        .await
+        .is_none());
+    transport.finish();
+}

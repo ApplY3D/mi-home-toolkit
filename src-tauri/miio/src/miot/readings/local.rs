@@ -30,6 +30,20 @@ impl Rows {
     }
 }
 
+impl Selection {
+    fn local_eligible(&self, catalog: &Catalog<impl Store>, target: &ReadTarget) -> bool {
+        self.index.verified
+            && self.record.verified
+            && (!self.stale || self.registry_stale)
+            && self.bound_to(
+                catalog.now(),
+                target,
+                self.entry.record.ready(),
+                catalog.index.local_registry(self.registry_stale),
+            )
+    }
+}
+
 pub struct Plan(Selection);
 
 impl<S: Store> Catalog<S> {
@@ -57,7 +71,7 @@ impl<S: Store> Catalog<S> {
         let spec = &selection.record.data.spec;
         // Stay on the cloud when switching would lose an action or a
         // separately mapped Yeelight control.
-        if !selection.eligible(self, target)
+        if !selection.local_eligible(self, target)
             || (!only
                 && (actions::supported(spec) || !yeelight::lights(target, Some(spec)).is_empty()))
         {
@@ -77,7 +91,7 @@ impl<S: Store> Catalog<S> {
 
 impl Plan {
     pub fn current(&self, catalog: &Catalog<impl Store>, target: &ReadTarget) -> bool {
-        self.0.eligible(catalog, target)
+        self.0.local_eligible(catalog, target)
     }
 
     pub fn batches(&self, target: &ReadTarget) -> Vec<Value> {
@@ -191,7 +205,11 @@ pub struct View {
 
 impl View {
     pub fn current(&self, catalog: &Catalog<impl Store>, target: &ReadTarget) -> bool {
-        self.snapshot.fresh(catalog) && self.snapshot.eligible(catalog, target)
+        self.snapshot.fresh(catalog)
+            && self
+                .snapshot
+                .selection()
+                .is_some_and(|s| s.local_eligible(catalog, target))
     }
 
     pub fn unchanged(&self, services: &[ReadingService]) -> bool {

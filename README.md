@@ -99,6 +99,11 @@ match from the device list. Actions still require the cloud. Local MIoT
 control has been tested with simulated devices. Firmware support varies,
 even when the same properties work in Xiaomi Cloud.
 
+If the public registry goes offline, local MIoT control can continue with
+a registry and specification verified since the app started. Their original
+expiry dates still apply. After a restart, a cache clear or a failed check
+of the specification itself, the app needs to verify the mapping again.
+
 The classic color bulb mapping covers `yeelink.light.color3`, `color4` and
 `color5`. Firmware must answer the local status request. Only supported
 values receive controls. The card checks again after a change and refreshes

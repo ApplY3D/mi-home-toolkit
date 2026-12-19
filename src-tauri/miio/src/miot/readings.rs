@@ -6,7 +6,10 @@ mod controls;
 pub mod local;
 mod policy;
 mod yeelight;
-use super::{spec, Catalog, Property, Selection, Store, Unavailable, INDEX_TTL, SPEC_TTL};
+use super::{
+    spec, Catalog, Index, Property, Published, Record, Selection, Store, Unavailable, INDEX_TTL,
+    SPEC_TTL,
+};
 use crate::{Device, HttpTransport, MiCloudProtocol, SessionExpired};
 pub use actions::{ActionControl, ActionInput, ActionKind, ActionResult, Argument, Invocation};
 pub use controls::{Change, Check, Control, Domain, WriteResult};
@@ -312,7 +315,7 @@ impl Selection {
     }
 
     // A fresh mapping can still support signed reads during a catalog outage.
-    // It can never issue controls or validate a mutation. A registry that was
+    // It cannot authorize cloud controls or cloud writes. A registry that was
     // reused unchanged plays no part, even if another model's lookup failed.
     fn readable<S: Store>(&self, catalog: &Catalog<S>, target: &ReadTarget) -> bool {
         use super::Failure::Outage;
@@ -332,26 +335,34 @@ impl Selection {
     }
 
     fn current<S: Store>(&self, catalog: &Catalog<S>, target: &ReadTarget) -> bool {
-        let now = catalog.now();
-        let selected = &self.record;
-        !selected.retry
-            && selected.fresh(now, SPEC_TTL)
+        self.bound_to(
+            catalog.now(),
+            target,
+            self.entry.record.ready_for(self.stale),
+            catalog.index.ready_for(self.stale),
+        )
+    }
+
+    fn bound_to(
+        &self,
+        now: u64,
+        target: &ReadTarget,
+        record: Option<Arc<Record<Published>>>,
+        index: Option<Arc<Record<Index>>>,
+    ) -> bool {
+        record.is_some_and(|r| Arc::ptr_eq(&self.record, &r))
+            && index.is_some_and(|i| Arc::ptr_eq(&self.index, &i))
+            && !self.record.retry
+            && self.record.fresh(now, SPEC_TTL)
+            && !self.index.retry
+            && self.index.fresh(now, INDEX_TTL)
             && self
-                .entry
-                .record
-                .ready_for(self.stale)
-                .is_some_and(|p| Arc::ptr_eq(&p, selected))
-            && catalog.index.ready_for(self.stale).is_some_and(|index| {
-                Arc::ptr_eq(&self.index, &index)
-                    && !index.retry
-                    && index.fresh(now, INDEX_TTL)
-                    && index
-                        .data
-                        .resolve(&target.model, target.spec_type.as_deref())
-                        .ok()
-                        .flatten()
-                        == Some(&selected.data.release)
-            })
+                .index
+                .data
+                .resolve(&target.model, target.spec_type.as_deref())
+                .ok()
+                .flatten()
+                == Some(&self.record.data.release)
     }
 }
 
