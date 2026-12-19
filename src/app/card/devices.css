@@ -65,7 +65,7 @@ button.device-opener:hover .device-name {
   text-underline-offset: 3px;
 }
 .device-name + .secondary,
-.modal-box app-lan-control .lan-row small,
+.modal-box .lan-row small,
 .device-links small,
 .disclosure small {
   display: block;

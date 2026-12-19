@@ -85,7 +85,12 @@ export class DeviceDetailsComponent {
     if (!this.destroy.destroyed) this.specLink.set(result)
   }
 
+  ngOnInit() {
+    this.card().showInfo(true)
+  }
+
   ngOnDestroy() {
+    this.card().showInfo(false)
     clearTimeout(this.slow)
   }
 

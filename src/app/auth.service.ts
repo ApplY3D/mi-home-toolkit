@@ -33,6 +33,8 @@ type Startup = {
   accounts: Account[]
   restore: string | null
   warning: boolean
+  // Desktop only.
+  lanOnly?: boolean
 }
 
 @Injectable({ providedIn: 'root' })
@@ -64,10 +66,14 @@ export class AuthService {
   prompt = signal<Prompt | null>(null)
   qr = signal<QrProgress | { kind: 'Ready' | 'Loading' | 'Stopped' } | null>(null)
   notice = signal('')
+  // One choice for every account: devices are never reached by the cloud. The
+  // backend enforces it. The app starts with it, before it reads any device.
+  lanOnly = signal(false)
 
   async init() {
     const sequence = this.sequence
     const startup = await command<Startup>('frontend_ready')
+    if (startup.frontend >= this.frontend) this.lanOnly.set(!!startup.lanOnly)
     if (sequence !== this.sequence || startup.frontend < this.frontend) return
     this.resetAttempt()
     this.frontend = startup.frontend
@@ -95,9 +101,18 @@ export class AuthService {
     }
   }
 
+  /** Applies at once. False if the choice is lost when the app closes. */
+  async setLanOnly(only: boolean) {
+    const saved = await command<boolean>('set_lan_only', { only })
+    this.lanOnly.set(only)
+    return saved
+  }
+
   // Check the public device catalog while sign-in and the device list are still
   // loading. A failure only means that the first card checks it instead.
   private prepareCatalog() {
+    // Local bulb commands need no catalog. Device info can fetch it on demand.
+    if (this.lanOnly()) return
     command('prepare_catalog').catch(() => {})
   }
 

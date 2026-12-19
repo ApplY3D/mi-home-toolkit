@@ -90,7 +90,15 @@ fn clear(dir: &Path) -> io::Result<()> {
     }
     for slot in Slot::all() {
         let files = files(dir, slot);
-        if files.iter().all(|path| path.symlink_metadata().is_err()) {
+        let mut present = false;
+        for path in &files {
+            match path.symlink_metadata() {
+                Ok(_) => present = true,
+                Err(error) if !is_missing(&error) => return Err(error),
+                _ => {}
+            }
+        }
+        if !present {
             continue;
         }
         let lock = dir.join(format!("{}.lock", slot.number()));
@@ -203,6 +211,27 @@ mod tests {
         fs::create_dir_all(cache.join("3.json/nested")).unwrap();
         assert!(!store.clear().await);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clear_reports_inaccessible_cache_entries() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("miot-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let file = dir.join("0.json");
+        fs::write(&file, "cached").unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o600)).unwrap();
+        // Privileged test runners may still be able to search the directory.
+        let denied = file
+            .symlink_metadata()
+            .is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied);
+        let result = clear(&dir);
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+        if denied {
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        }
     }
 
     #[cfg(unix)]

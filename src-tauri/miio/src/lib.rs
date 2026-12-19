@@ -123,6 +123,12 @@ pub struct Device {
     )]
     lan_control: bool,
     #[serde(
+        skip_deserializing,
+        rename = "localControl",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    local_control: bool,
+    #[serde(
         default,
         deserialize_with = "spec_hint",
         skip_serializing_if = "Option::is_none"
@@ -143,8 +149,21 @@ pub struct Device {
     share_flag: Number,
     show_mode: Number,
     ssid: String,
+    #[serde(default)]
     token: String,
     uid: Number,
+}
+
+/// Native inventory credential. Never serialize, log or persist it.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, PartialEq)]
+pub struct LocalBulb {
+    owner: String,
+    pub did: String,
+    pub ip: String,
+    pub token: String,
+    pub revision: u64,
+    sole_owner: bool,
 }
 
 // Keep identifiers as exact strings across both IPC boundaries.
@@ -174,6 +193,21 @@ impl Device {
 
     pub fn matches_id(&self, did: &str) -> bool {
         self.did == did
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn local(&self, revision: u64) -> LocalBulb {
+        LocalBulb {
+            owner: self.uid.to_string(),
+            did: self.did.clone(),
+            ip: self.localip.clone(),
+            token: self.token.clone(),
+            revision,
+            // Recorded values for a Wi-Fi device in its owner's own list.
+            sole_owner: self.share_flag.as_i64() == Some(0)
+                && self.pid == "0"
+                && self.parent_id.is_empty(),
+        }
     }
 }
 
@@ -251,6 +285,21 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
             }
         }
         inventory.apply(country, device_ids, &devices.list);
+        // The signed native inventory is the only consumer of device tokens.
+        #[cfg(not(target_arch = "wasm32"))]
+        for device in &mut devices.list {
+            device.local_control = self
+                .local_bulb(
+                    country,
+                    &miot::ReadTarget {
+                        did: device.did.clone(),
+                        model: device.model.clone(),
+                        spec_type: device.spec_type.clone(),
+                    },
+                )
+                .is_some_and(|b| !b.token.is_empty());
+            device.token = String::new();
+        }
         Ok(devices.list)
     }
 

@@ -2,13 +2,19 @@
   @let device = card.device;
   @let view = card.view();
   @let power = view?.power;
-  @let offline = !device.isOnline || card.readings()?.kind === 'Offline';
+  @let offline = card.offline();
   @let summary =
-    card.group
-      ? view?.summary || 'State unavailable'
-      : offline
-        ? 'Offline'
-        : view?.summary || 'Online';
+    card.lanOnly
+      ? !card.online
+        ? 'Unavailable with LAN only'
+        : offline
+          ? 'Unavailable'
+          : view?.summary || 'Checking…'
+      : card.group
+        ? view?.summary || 'State unavailable'
+        : offline
+          ? 'Offline'
+          : view?.summary || 'Online';
   <article class="device-card" [attr.aria-label]="device.name">
     <div class="flex items-center gap-1">
       <h2 class="min-w-0 grow">
@@ -28,21 +34,23 @@
           >Group</span
         >
       }
-      <button
-        #refreshCard
-        class="icon-button"
-        type="button"
-        aria-label="Refresh device"
-        [attr.aria-disabled]="card.busy()"
-        [attr.aria-busy]="card.busy()"
-        (click)="refreshDevice()"
-      >
-        @if (card.busy()) {
-          <span class="loading loading-spinner size-[18px]"></span>
-        } @else {
-          <app-icon class="size-[18px]" icon="refresh" />
-        }
-      </button>
+      @if (card.online || !card.lanOnly) {
+        <button
+          #refreshCard
+          class="icon-button"
+          type="button"
+          aria-label="Refresh device"
+          [attr.aria-disabled]="card.busy()"
+          [attr.aria-busy]="card.busy()"
+          (click)="refreshDevice()"
+        >
+          @if (card.busy()) {
+            <span class="loading loading-spinner size-[18px]"></span>
+          } @else {
+            <app-icon class="size-[18px]" icon="refresh" />
+          }
+        </button>
+      }
       @if (power) {
         <app-property-control
           class="shrink-0"
@@ -101,7 +109,7 @@
               <h2 #title tabindex="-1">
                 {{ device.name }}<small>{{ summary }}</small>
               </h2>
-              @if (device.isOnline && !card.group) {
+              @if (card.online && !card.group) {
                 <button
                   #refreshPanel
                   type="button"
@@ -184,7 +192,7 @@
                 <span
                   >Device info<small
                     >Network, {{ card.hasLan ? 'LAN control, ' : '' }}spec{{
-                      device.isOnline ? ', raw command' : ''
+                      card.hasRaw ? ', raw command' : ''
                     }}</small
                   ></span
                 >

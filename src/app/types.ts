@@ -7,6 +7,7 @@ export type Device = {
   family_id: number
   isOnline: boolean
   lanControl?: boolean
+  localControl?: boolean
   latitude: string
   localip: string
   longitude: string
@@ -90,7 +91,8 @@ export type Reading = {
 }
 
 export type WriteResult =
-  | { kind: 'Busy' | 'Stale' | 'Invalid' | 'Rejected' | 'Unknown' | 'Renewed' }
+  // Unsent means the bulb's own connection failed before anything was sent.
+  | { kind: 'Busy' | 'Stale' | 'Invalid' | 'Rejected' | 'Unknown' | 'Renewed' | 'Unsent' }
   | {
       kind: 'Acknowledged'
       pending: boolean
@@ -98,6 +100,8 @@ export type WriteResult =
         | { kind: 'Matched'; state: ReadingState; ticket?: string }
         | { kind: 'Different'; state: ReadingState }
         | { kind: 'Unavailable' | 'Renewed' }
+      // The next complete view after a change on the bulb's own connection.
+      view?: Readings
     }
 
 export type LanControl =
@@ -116,16 +120,22 @@ export type LightReading = {
     | 'BackgroundRgb'
   state: ReadingState
   control?: Control
+  // A remembered value the light does not currently show.
+  inactive?: boolean
 }
 
 export type Readings =
   | {
       kind: 'Busy' | 'NoSpec' | 'Unsupported' | 'Offline' | 'Stale' | 'SpecUnavailable' | 'Renewed'
     }
+  // Only local control is allowed, and this device did not answer that way.
+  | { kind: 'LanOnly'; local?: 'Standby' }
   | {
       kind: 'Available'
       truncated: boolean
       verifySpec: boolean
+      // A bulb that can be, is, or currently isn't controlled at home.
+      local?: 'Active' | 'Standby'
       services: ReadingService[]
       lights?: LightReading[]
     }

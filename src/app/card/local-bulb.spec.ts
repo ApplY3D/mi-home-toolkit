@@ -1,0 +1,778 @@
+import { signal } from '@angular/core'
+import { TestBed } from '@angular/core/testing'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { AuthService } from '../auth.service'
+import { MiService } from '../mi.service'
+import { platform } from '../platform/platform'
+import type { Device, LightReading, Readings, WriteResult } from '../types'
+import { DeviceComponent } from './device.component'
+import type { Field, Layout } from './device-view'
+import { Layouts, type Scope } from './layouts'
+import { ReadQueue } from './read-queue'
+
+const bulb = {
+  did: '1',
+  model: 'yeelink.light.color5',
+  name: 'Desk lamp',
+  isOnline: true,
+  lanControl: true,
+  localControl: true,
+  spec_type: 'urn:test:color5:1',
+} as Device
+type Name = 'Power' | 'Brightness' | 'Temperature' | 'Rgb'
+type State = Record<Name, number | boolean> & { white: boolean }
+
+// The native side of one bulb. Each read issues tickets for one route only,
+// and either route refuses the other's tickets.
+class House {
+  state: State = { Power: true, Brightness: 64, Temperature: 4000, Rgb: 0xff8000, white: false }
+  home = true
+  wan = true
+  lanSetting = true
+  fail?: 'Unsent' | 'Unknown'
+  sent: string[] = []
+  reads: string[] = []
+  // Runs once, while a change is on its way or right after it failed.
+  during?: () => void
+  private serial = 0
+  private tickets = new Map<string, Name>()
+
+  private ticket(route: string, name: Name) {
+    const ticket = route + '-' + ++this.serial
+    this.tickets.set(ticket, name)
+    return ticket
+  }
+
+  local(): Extract<Readings, { kind: 'Available' }> {
+    this.tickets.clear()
+    const { white, ...state } = this.state
+    const row = (field: Name, domain: object): LightReading =>
+      ({
+        field,
+        state: { kind: 'Value', value: state[field], choice: null },
+        ...((field === 'Power' || state.Power) && {
+          control: { ticket: this.ticket('local', field), domain },
+        }),
+        ...((field === 'Rgb' ? white : field === 'Temperature' && !white) && { inactive: true }),
+      }) as LightReading
+    return {
+      kind: 'Available',
+      truncated: false,
+      verifySpec: false,
+      local: 'Active',
+      services: [],
+      lights: [
+        row('Power', { kind: 'Toggle' }),
+        row('Brightness', { kind: 'Range', min: 1, max: 100, step: 1 }),
+        row('Temperature', { kind: 'Range', min: 1700, max: 6500, step: 1 }),
+        row('Rgb', { kind: 'Rgb' }),
+      ],
+    }
+  }
+
+  private cloud(): Readings {
+    this.tickets.clear()
+    const row = (piid: number, hint: Name, domain: object) => ({
+      piid,
+      hint,
+      label: hint,
+      unit: null,
+      state: { kind: 'Value', value: this.state[hint], choice: null },
+      control: { ticket: this.ticket('cloud', hint), domain },
+    })
+    return {
+      kind: 'Available',
+      truncated: false,
+      verifySpec: false,
+      local: 'Standby',
+      services: [
+        {
+          siid: 2,
+          label: 'Light',
+          properties: [
+            row(1, 'Power', { kind: 'Toggle' }),
+            row(2, 'Brightness', { kind: 'Range', min: 1, max: 100, step: 1 }),
+            row(3, 'Temperature', { kind: 'Range', min: 1700, max: 6500, step: 1 }),
+          ],
+        },
+      ],
+      lights: [
+        {
+          field: 'Rgb',
+          state: { kind: 'Value', value: this.state.Rgb, choice: null },
+          control: { ticket: this.ticket('cloud', 'Rgb'), domain: { kind: 'Rgb' } },
+        },
+      ],
+    } as Readings
+  }
+
+  lanOnly = signal(false)
+  getReadings = vi.fn(async () => {
+    const local = this.home
+    this.reads.push(local ? 'home' : 'cloud')
+    if (local) return this.local()
+    if (this.lanOnly()) {
+      return { kind: 'LanOnly', local: 'Standby' } as Readings
+    }
+    if (!this.wan) throw Error('offline')
+    return this.cloud()
+  })
+
+  private async write(route: string, name: Name, ticket: string, value: number | boolean) {
+    const during = this.during
+    this.during = undefined
+    if (!ticket.startsWith(route) || this.tickets.get(ticket) !== name)
+      return { kind: 'Stale' } as WriteResult
+    this.tickets.clear()
+    if (route === 'local' && (this.fail === 'Unsent' || !this.home)) {
+      during?.()
+      return { kind: 'Unsent' } as WriteResult
+    }
+    this.sent.push(route + ' ' + name + ' ' + value)
+    this.set({ [name]: value })
+    if (name === 'Rgb') this.state.white = false
+    if (name === 'Temperature') this.state.white = true
+    during?.()
+    await Promise.resolve()
+    if (this.fail) return { kind: this.fail } as WriteResult
+    const state = { kind: 'Value', value, choice: null }
+    return {
+      kind: 'Acknowledged',
+      pending: false,
+      check: { kind: 'Matched', state },
+      ...(route === 'local' && { view: this.local() }),
+    } as WriteResult
+  }
+
+  setLight = vi.fn((_: Device, name: Name, ticket: string, value: number | boolean) =>
+    this.write(ticket.split('-')[0], name, ticket, value)
+  )
+  setProperty = vi.fn(
+    (_: Device, siid: number, piid: number, ticket: string, value: number | boolean) => {
+      expect(siid).toBe(2)
+      return this.write(
+        'cloud',
+        (['Power', 'Brightness', 'Temperature'] as const)[piid - 1],
+        ticket,
+        value
+      )
+    }
+  )
+  readLanControl = vi.fn(async () => {
+    if (!this.wan) throw Error('offline')
+    return { kind: 'Available', enabled: this.lanSetting, ticket: 'lan' }
+  })
+  set(state: Partial<State>) {
+    this.state = { ...this.state, ...state }
+  }
+}
+
+describe('a bulb that answers at home', () => {
+  const session = signal<{
+    id: number
+    revision: number
+    country: string
+    profile: string | null
+  } | null>(null)
+  const scope: Scope = {
+    profile: 'p',
+    country: 'de',
+    did: bulb.did,
+    model: bulb.model,
+    spec: bulb.spec_type,
+    group: false,
+  }
+  const visible = new Map<Element, (on: boolean) => void>()
+  let house: House
+  let changed: () => void
+  const unwatch = vi.fn()
+
+  beforeEach(() => {
+    vi.useFakeTimers()
+    vi.stubGlobal(
+      'IntersectionObserver',
+      class {
+        constructor(private callback: (entries: { isIntersecting: boolean }[]) => void) {}
+        observe(target: Element) {
+          visible.set(target, (on) => this.callback([{ isIntersecting: on }]))
+        }
+        disconnect() {}
+      }
+    )
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response('<svg></svg>'))
+    localStorage.clear()
+    session.set({ id: 1, revision: 0, country: 'de', profile: 'p' })
+    house = new House()
+    unwatch.mockClear()
+    TestBed.configureTestingModule({
+      providers: [
+        ReadQueue,
+        {
+          provide: MiService,
+          useFactory: () =>
+            Object.assign(house, {
+              sessionId: 1,
+              auth: { session, lanOnly: house.lanOnly },
+              getDevice: vi.fn(async () => {
+                if (!house.wan) throw Error('offline')
+                return { ...bulb }
+              }),
+              watch: (_: Device, listener: () => void) => {
+                changed = listener
+                return unwatch
+              },
+            }),
+        },
+      ],
+    })
+    TestBed.inject(Layouts).keep(['p'])
+  })
+  afterEach(() => {
+    TestBed.resetTestingModule()
+    vi.useRealTimers()
+    vi.restoreAllMocks()
+    vi.unstubAllGlobals()
+    visible.clear()
+  })
+
+  async function render() {
+    const fixture = TestBed.createComponent(DeviceComponent)
+    const host: HTMLElement = fixture.nativeElement
+    const advance = async (ms = 0) => {
+      await vi.advanceTimersByTimeAsync(ms)
+      fixture.detectChanges()
+      await vi.advanceTimersByTimeAsync(0)
+      fixture.detectChanges()
+    }
+    fixture.componentRef.setInput('device', bulb)
+    fixture.detectChanges()
+    visible.get(host)!(true)
+    await advance()
+    const card = () => fixture.componentInstance.controls()!
+    const field = (hint: string): Field =>
+      card()
+        .view()!
+        .sections.flatMap((s) => s.fields)
+        .find((f) => f.hint === hint)!
+    const button = (label: string) =>
+      [...host.querySelectorAll('button')].find((b) => b.textContent.includes(label))
+    const open = async () => {
+      host.querySelector<HTMLElement>('article [aria-haspopup]')!.click()
+      await advance()
+    }
+    return {
+      fixture,
+      host,
+      advance,
+      card,
+      field,
+      button,
+      open,
+      write: (hint: string, value: number | boolean) => card().write(field(hint), value),
+      shown: () =>
+        card()
+          .onCard()
+          .map(({ field, full }) => [field.key, !!full]),
+      show: (on: boolean) => visible.get(host)!(on),
+      edit: async () => {
+        await open()
+        button('Edit card')!.click()
+        await advance()
+      },
+    }
+  }
+  const stored = () => TestBed.inject(Layouts).get(scope)
+
+  it('changes every setting at home from the answer alone, without the cloud', async () => {
+    house.wan = false
+    const { write, advance, card, field } = await render()
+    expect(card().view()!.summary).toBe('On')
+    write('Brightness', 20)
+    await advance()
+    write('Temperature', 2700)
+    await advance()
+    expect(field('Rgb').idle).toBe(true)
+    // The light stores this color, so choosing it again switches to it.
+    write('Rgb', 0xff8000)
+    await advance()
+    expect(field('Rgb').idle).toBe(false)
+    write('Power', false)
+    await advance()
+    expect(house.sent).toEqual([
+      'local Brightness 20',
+      'local Temperature 2700',
+      'local Rgb 16744448',
+      'local Power false',
+    ])
+    expect(card().view()!.summary).toBe('Off')
+    expect(card().message()).toBe('')
+    expect(card().busy()).toBe(false)
+    // No confirmation reads and no check of the setting this answer proves.
+    await advance(20_000)
+    expect(house.reads).toEqual(['home'])
+    expect(house.readLanControl).not.toHaveBeenCalled()
+  })
+
+  it('switches to a stored color from its preset button', async () => {
+    house.set({ Rgb: 0xffac44, white: true })
+    const { host, advance, field } = await render()
+    expect(host.querySelector('.chosen')).toBeNull()
+    host.querySelector<HTMLElement>('article [aria-label*="Amber"]')!.click()
+    await advance()
+    expect(house.sent).toEqual(['local Rgb 16755780'])
+    expect(field('Rgb').idle).toBe(false)
+  })
+
+  it('sends only the last of several quick values, each on the newest ticket', async () => {
+    const { write, advance, field } = await render()
+    for (const value of [10, 20, 30, 40]) write('Brightness', value)
+    write('Temperature', 3000)
+    await advance()
+    expect(house.sent).toEqual([
+      'local Brightness 10',
+      'local Brightness 40',
+      'local Temperature 3000',
+    ])
+    expect(field('Brightness').row.state).toMatchObject({ value: 40 })
+  })
+
+  it('makes one cloud change when the connection fails before anything is sent', async () => {
+    const { write, advance, card } = await render()
+    house.home = false
+    write('Brightness', 50)
+    await advance()
+    expect(house.sent).toEqual(['cloud Brightness 50'])
+    expect(house.setLight).toHaveBeenCalledTimes(1)
+    expect(house.setProperty).toHaveBeenCalledTimes(1)
+    await advance(20_000)
+    expect(house.sent).toHaveLength(1)
+    expect(card().message()).toBe('')
+    expect(card().pending()).toBe(false)
+  })
+
+  for (const during of ['send', 'read'] as const) {
+    it('sends only the newer choice if it arrives during the fallback ' + during, async () => {
+      const { write, advance } = await render()
+      house.home = false
+      const choose = () => write('Brightness', 70)
+      if (during === 'send') house.during = choose
+      else {
+        const read = house.getReadings.getMockImplementation()!
+        house.getReadings.mockImplementationOnce(async () => {
+          choose()
+          return read()
+        })
+      }
+      write('Brightness', 50)
+      await advance(20_000)
+      expect(house.sent).toEqual(['cloud Brightness 70'])
+    })
+  }
+
+  for (const end of ['session', 'hidden', 'late'] as const) {
+    it('never falls back once the choice is no longer current, ' + end, async () => {
+      const { write, advance, show, card } = await render()
+      house.home = false
+      if (end === 'late') {
+        const read = house.getReadings.getMockImplementation()!
+        house.getReadings.mockImplementationOnce(async () => {
+          await new Promise((yes) => setTimeout(yes, 16_000))
+          return read()
+        })
+      } else
+        house.during = () =>
+          end === 'hidden' ? show(false) : session.set({ ...session()!, id: 2, revision: 1 })
+      write('Brightness', 50)
+      await advance(30_000)
+      if (end === 'hidden') show(true)
+      await advance(30_000)
+      expect(house.sent).toEqual([])
+      if (end !== 'session') expect(card().message()).toContain('not sent')
+    })
+  }
+
+  it('gives up after the second connection that sends nothing', async () => {
+    const { write, advance, card } = await render()
+    house.fail = 'Unsent'
+    write('Brightness', 50)
+    await advance(20_000)
+    expect(house.setLight).toHaveBeenCalledTimes(2)
+    expect(house.sent).toEqual([])
+    expect(card().message()).toBe('Brightness · Device unreachable. Nothing sent.')
+    expect(card().pending()).toBe(false)
+  })
+
+  it('never repeats a change whose answer was lost, and reads what happened', async () => {
+    const { write, advance, card, field } = await render()
+    house.fail = 'Unknown'
+    write('Brightness', 50)
+    await advance(60_000)
+    expect(house.sent).toEqual(['local Brightness 50'])
+    expect(house.setProperty).not.toHaveBeenCalled()
+    expect(card().message()).toContain('Delivery uncertain')
+    expect(field('Brightness').row.state).toMatchObject({ value: 50 })
+  })
+
+  it('gathers outside changes into one read and shows them', async () => {
+    const { advance, card, field } = await render()
+    for (let level = 1; level <= 20; level++) {
+      house.set({ Brightness: level })
+      changed()
+      await advance(10)
+    }
+    expect(house.reads.length).toBe(1)
+    await advance(250)
+    expect(house.reads.length).toBe(2)
+    expect(field('Brightness').row.state).toMatchObject({ value: 20 })
+    expect(card().message()).toBe('')
+    await advance(30_000)
+    expect(house.reads.length).toBe(2)
+  })
+
+  it('keeps an outside change away from a control in use until it is released', async () => {
+    const { host, advance, field } = await render()
+    const slider = host.querySelector<HTMLInputElement>('article input[type=range]')!
+    const pointer = { pointerId: 1, isPrimary: true, bubbles: true }
+    slider.dispatchEvent(new PointerEvent('pointerdown', pointer))
+    house.set({ Power: true, Temperature: 3500 })
+    changed()
+    await advance(1000)
+    expect(house.reads).toEqual(['home'])
+    slider.dispatchEvent(new PointerEvent('pointercancel', pointer))
+    await advance(10)
+    expect(house.reads).toEqual(['home', 'home'])
+    expect(field('Temperature').row.state).toMatchObject({ value: 3500 })
+  })
+
+  it('reads a change that happened offscreen when the card returns', async () => {
+    const { advance, show, field } = await render()
+    show(false)
+    house.set({ Brightness: 5 })
+    changed()
+    await advance(1000)
+    expect(house.reads).toHaveLength(1)
+    show(true)
+    await advance()
+    expect(house.reads).toHaveLength(2)
+    expect(field('Brightness').row.state).toMatchObject({ value: 5 })
+  })
+
+  it('moves between home and cloud by itself and stops listening at the end', async () => {
+    const { advance, card, write, fixture } = await render()
+    house.home = false
+    changed()
+    await advance(300)
+    expect(card().local()).toBe('Standby')
+    write('Brightness', 30)
+    await advance(5000)
+    house.home = true
+    changed()
+    await advance(300)
+    expect(card().local()).toBe('Active')
+    write('Brightness', 31)
+    await advance()
+    expect(house.sent).toEqual(['cloud Brightness 30', 'local Brightness 31'])
+    expect(card().message()).toBe('')
+    fixture.destroy()
+    expect(unwatch).toHaveBeenCalledTimes(1)
+  })
+
+  it('refreshes at home while the internet is down, and recovers after both were', async () => {
+    house.wan = false
+    const { host, advance, card } = await render()
+    const refresh = host.querySelector<HTMLElement>('[aria-label="Refresh device"]')!
+    refresh.click()
+    await advance()
+    expect(host.textContent).not.toContain('Device request failed')
+    expect(house.reads).toEqual(['home', 'home'])
+    house.home = false
+    changed()
+    await advance(300)
+    expect(host.textContent).toContain('Couldn’t get device status')
+    house.home = true
+    changed()
+    await advance(300)
+    expect(card().local()).toBe('Active')
+  })
+
+  it('reads the LAN setting at home only while Device info is open', async () => {
+    const { host, open, button, advance } = await render()
+    expect(host.querySelector('article')!.textContent).toContain('Local · miIO')
+    expect(host.querySelector('article app-lan-control')).toBeNull()
+    await open()
+    expect(house.readLanControl).not.toHaveBeenCalled()
+    button('Device info')!.click()
+    await advance()
+    expect(house.readLanControl).toHaveBeenCalledTimes(1)
+    expect(host.querySelector('dialog app-lan-control [role=switch]')).not.toBeNull()
+    button('Back')!.click()
+    await advance(300_000)
+    expect(house.readLanControl).toHaveBeenCalledTimes(1)
+  })
+
+  it('uses miIO without enabling the separate Yeelight protocol', async () => {
+    house.lanSetting = false
+    const { open, button, advance, card, host } = await render()
+    await open()
+    expect(card().local()).toBe('Active')
+    expect(button('Allow direct')).toBeUndefined()
+    button('Device info')!.click()
+    await advance()
+    expect(host.querySelector('dialog [role=switch]')?.getAttribute('aria-checked')).toBe('false')
+    expect(house.sent).toEqual([])
+  })
+
+  describe('with LAN only', () => {
+    const start = async (device: Partial<Device> = {}) => {
+      house.lanOnly.set(true)
+      const view = await render()
+      const replace = async () => {
+        view.fixture.componentRef.setInput('device', { ...bulb, ...device })
+        await view.advance()
+        visible.get(view.host)!(true)
+        await view.advance()
+      }
+      if (Object.keys(device).length) {
+        house.reads.length = 0
+        await replace()
+      }
+      return { ...view, text: () => view.host.querySelector('article')!.textContent }
+    }
+
+    it('controls the bulb even if the cloud calls it offline, and never asks for its LAN setting', async () => {
+      const { write, advance, card, open, button, host } = await start({ isOnline: false })
+      expect(card().local()).toBe('Active')
+      write('Brightness', 20)
+      await advance()
+      expect(house.sent).toEqual(['local Brightness 20'])
+      await open()
+      button('Device info')!.click()
+      await advance(1000)
+      expect(house.readLanControl).not.toHaveBeenCalled()
+      const panel = host.querySelector('dialog')!
+      expect(panel.querySelector('app-lan-control')).toBeNull()
+      expect(panel.textContent).toContain('This light answers on this network')
+      expect(button('Send raw command')).toBeUndefined()
+      host.querySelector<HTMLElement>('[aria-label="Refresh device"]')!.click()
+      await advance()
+      expect(TestBed.inject(MiService).getDevice).not.toHaveBeenCalled()
+    })
+
+    it('says plainly when the bulb is out of reach, and recovers by itself', async () => {
+      const { write, advance, card, text, button } = await start()
+      house.home = false
+      write('Brightness', 50)
+      await advance(20_000)
+      expect(house.sent).toEqual([])
+      expect(house.setProperty).not.toHaveBeenCalled()
+      expect(text()).toContain('Unavailable')
+      expect(text()).toContain('Can’t reach this light on the home network')
+      expect(card().message()).toContain('not sent')
+      const reads = house.reads.length
+      button('Retry status')!.click()
+      await advance()
+      expect(house.reads).toHaveLength(reads + 1)
+      expect(house.getReadings.mock.lastCall).toEqual([bulb, true])
+      house.home = true
+      changed()
+      await advance(300)
+      expect(card().local()).toBe('Active')
+      expect(text()).not.toContain('Unavailable')
+      expect(house.sent).toEqual([])
+    })
+
+    for (const device of [{ localControl: false }, { did: 'group.1' }])
+      it('reads nothing from another device and says why, ' + JSON.stringify(device), async () => {
+        const { text, host, open, button, advance } = await start(device)
+        await advance(60_000)
+        expect(text()).toContain('Unavailable with LAN only')
+        expect(host.querySelector('article [aria-label="Refresh device"]')).toBeNull()
+        expect(host.querySelector('article app-lan-control')).toBeNull()
+        await open()
+        expect(button('Send raw command')).toBeUndefined()
+        expect(house.reads).toEqual([])
+        expect(house.readLanControl).not.toHaveBeenCalled()
+      })
+  })
+
+  describe('changing the route', () => {
+    it('drops waiting choices and reads each light again', async () => {
+      const { write, advance, card, field } = await render()
+      const before = card()
+      house.during = () => {
+        write('Brightness', 70)
+        house.lanOnly.set(true)
+      }
+      write('Brightness', 50)
+      await advance(20_000)
+      expect(card()).not.toBe(before)
+      expect(house.sent).toEqual(['local Brightness 50'])
+      expect(house.reads).toEqual(['home', 'home'])
+      expect(field('Brightness').row.state).toMatchObject({ value: 50 })
+      expect(card().pending()).toBe(false)
+      house.home = false
+      house.lanOnly.set(false)
+      await advance(20_000)
+      expect(card().local()).toBe('Standby')
+      expect(house.sent).toHaveLength(1)
+      write('Brightness', 30)
+      await advance(5000)
+      expect(house.sent).toEqual(['local Brightness 50', 'cloud Brightness 30'])
+    })
+
+    it('never shows a cloud read that finishes after LAN only was chosen', async () => {
+      house.home = false
+      const { advance, card, host } = await render()
+      const read = house.getReadings.getMockImplementation()!
+      let finish!: () => void
+      house.getReadings.mockImplementationOnce(async () => {
+        const late = await read()
+        await new Promise<void>((yes) => (finish = yes))
+        return late
+      })
+      card().refresh('manual')
+      await advance()
+      house.lanOnly.set(true)
+      await advance()
+      // The last cloud view is not even a placeholder.
+      expect(card().view()).toBeNull()
+      finish()
+      await advance()
+      expect(card().readings()).toEqual({ kind: 'LanOnly', local: 'Standby' })
+      expect(host.querySelector('article')!.textContent).toContain('Unavailable')
+    })
+  })
+
+  describe('one layout', () => {
+    const old: Layout = [{ key: '2-3', full: true }, { key: '9-9' }, { key: 'Rgb' }, { key: '2-2' }]
+    const shared: Layout = [
+      { key: 'Temperature', full: true },
+      { key: '9-9' },
+      { key: 'Rgb' },
+      { key: 'Brightness' },
+    ]
+    const visit = async (view: Awaited<ReturnType<typeof render>>, home: boolean) => {
+      house.home = home
+      changed()
+      await view.advance(300)
+      expect(view.card().local()).toBe(home ? 'Active' : 'Standby')
+    }
+
+    it('moves an older choice to the shared keys and keeps it across routes', async () => {
+      TestBed.inject(Layouts).set(scope, old)
+      house.home = false
+      const view = await render()
+      const shown = [
+        ['Temperature', true],
+        ['Rgb', false],
+        ['Brightness', false],
+      ]
+      expect(view.shown()).toEqual(shown)
+      expect(stored()).toEqual(shared)
+      for (const home of [true, false, true]) {
+        await visit(view, home)
+        expect(view.shown()).toEqual(shown)
+        expect(stored()).toEqual(shared)
+      }
+    })
+
+    it('keeps an empty card empty and the default card default', async () => {
+      TestBed.inject(Layouts).set(scope, [])
+      const view = await render()
+      for (const home of [false, true]) {
+        await visit(view, home)
+        expect(view.shown()).toEqual([])
+        expect(stored()).toEqual([])
+      }
+      view.fixture.componentInstance.save(null)
+      await view.advance()
+      const defaults = view.shown()
+      expect(defaults.map(([key]) => key)).toEqual(['Rgb', 'Brightness', 'Temperature'])
+      for (const home of [false, true]) {
+        await visit(view, home)
+        expect(view.shown()).toEqual(defaults)
+        expect(stored()).toBeNull()
+      }
+    })
+
+    it('writes nothing for an unchanged Done at home, and keeps keys only the cloud shows', async () => {
+      TestBed.inject(Layouts).set(scope, shared)
+      const view = await render()
+      const write = vi.spyOn(Storage.prototype, 'setItem')
+      await view.edit()
+      view.button('Done')!.click()
+      await view.advance()
+      expect(write).not.toHaveBeenCalled()
+      await view.edit()
+      const tile = view.host.querySelector<HTMLElement>('[data-key="Brightness"]')!
+      tile.click()
+      await view.advance()
+      tile.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', cancelable: true }))
+      await view.advance()
+      view.button('Done')!.click()
+      await view.advance()
+      const moved = ['Temperature', '9-9', 'Brightness', 'Rgb']
+      expect(stored()!.map(({ key }) => key)).toEqual(moved)
+      expect(stored()![0].full).toBe(true)
+      await visit(view, false)
+      expect(view.shown().map(([key]) => key)).toEqual(['Temperature', 'Brightness', 'Rgb'])
+    })
+
+    it('keeps a setting that is off the report for a while', async () => {
+      TestBed.inject(Layouts).set(scope, shared)
+      const view = await render()
+      house.set({ Power: false })
+      changed()
+      await view.advance(300)
+      // Painted as off, in place and at the same width.
+      expect(view.shown()).toHaveLength(3)
+      view.write('Power', true)
+      await view.advance()
+      expect(view.shown()[0]).toEqual(['Temperature', true])
+      expect(stored()).toEqual(shared)
+    })
+
+    it('leaves ambiguous cloud settings on their published keys', async () => {
+      house.home = false
+      const read = house.getReadings.getMockImplementation()!
+      house.getReadings.mockImplementation(async () => {
+        const data = structuredClone(await read()) as Extract<Readings, { kind: 'Available' }>
+        data.services.push({ ...structuredClone(data.services[0]), siid: 3, label: 'Other' })
+        return data
+      })
+      TestBed.inject(Layouts).set(scope, old)
+      const view = await render()
+      expect(stored()).toEqual(old)
+      expect(view.shown().map(([key]) => key)).toEqual(['2-3', 'Rgb', '2-2'])
+    })
+  })
+})
+
+describe('refreshing local lights', () => {
+  const supported = platform.supportsLocalLights
+  afterEach(() => {
+    platform.supportsLocalLights = supported
+    vi.useRealTimers()
+  })
+
+  it('polls only eligible native lights and stops with the card', () => {
+    vi.useFakeTimers()
+    TestBed.configureTestingModule({
+      providers: [
+        MiService,
+        { provide: AuthService, useValue: { session: signal({ id: 1, revision: 0 }) } },
+      ],
+    })
+    const mi = TestBed.inject(MiService)
+    const changed = vi.fn()
+    platform.supportsLocalLights = true
+    const stop = mi.watch(bulb, changed)
+    mi.watch({ ...bulb, localControl: false }, changed)
+    platform.supportsLocalLights = false
+    mi.watch(bulb, changed)
+    vi.advanceTimersByTime(30_000)
+    stop()
+    vi.advanceTimersByTime(60_000)
+    expect(changed).toHaveBeenCalledTimes(1)
+  })
+})

@@ -1,0 +1,142 @@
+//! Prefer verified local miIO. Only Auto can fall back to a cloud read.
+use super::*;
+use crate::lan::Access;
+use miio::miot::{ActionResult, Change, Invocation, LightChange, WriteResult};
+
+#[derive(Serialize)]
+pub enum Local {
+    /// No verified local answer this time.
+    Standby,
+    /// The bulb itself answered.
+    Active,
+}
+
+#[derive(Serialize)]
+pub struct Report {
+    #[serde(flatten)]
+    pub readings: Readings,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local: Option<Local>,
+}
+
+#[derive(Serialize)]
+pub struct Written {
+    #[serde(flatten)]
+    pub result: WriteResult,
+    /// The whole next view of a local change, with fresh tickets.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub view: Option<Report>,
+}
+
+impl From<WriteResult> for Written {
+    fn from(result: WriteResult) -> Self {
+        Self { result, view: None }
+    }
+}
+
+impl Report {
+    fn active(readings: Readings) -> Self {
+        Self {
+            readings,
+            local: Some(Local::Active),
+        }
+    }
+}
+
+impl<T: HttpTransport + Clone + 'static> AppState<T> {
+    fn access(&self, id: u64, target: &ReadTarget) -> Result<Option<Access>> {
+        let state = self.inner.lock().unwrap();
+        let Session { client, info } = state.session(id)?;
+        Ok(client
+            .local_bulb(&info.country, target)
+            .and_then(|b| self.lan.access(b)))
+    }
+
+    /// Read the bulb itself when possible, otherwise the cloud at once. With
+    /// LAN only the cloud part answers without any request.
+    pub async fn report(&self, id: u64, target: &ReadTarget, refresh_spec: bool) -> Result<Report> {
+        let cloud = |readings| Report {
+            readings,
+            local: None,
+        };
+        let Some(_guard) = self.lan.exclusive(&target.did) else {
+            return Ok(cloud(Readings::Busy));
+        };
+        let Some(access) = self.access(id, target)? else {
+            let readings = self.get_readings(id, target, refresh_spec).await?;
+            return Ok(cloud(readings));
+        };
+        let current = || matches!(self.access(id, target), Ok(Some(now)) if now == access);
+        let local = self.lan.read(&access, refresh_spec, current).await;
+        if self.access(id, target)?.as_ref() != Some(&access) {
+            return Ok(cloud(Readings::Stale));
+        }
+        if let Some(readings) = local {
+            let state = self.inner.lock().unwrap();
+            state.session(id)?.client.retire_cloud_view(target);
+            return Ok(Report::active(readings));
+        }
+        let readings = self.get_readings(id, target, refresh_spec).await?;
+        Ok(Report {
+            readings,
+            local: Some(Local::Standby),
+        })
+    }
+
+    /// A local ticket never reaches the cloud, and a cloud ticket never
+    /// reaches the bulb. `Unsent` lets the card read again and choose anew.
+    pub async fn change_light(&self, id: u64, change: &LightChange) -> Result<Written> {
+        let LightChange {
+            target,
+            field,
+            ticket,
+            value,
+        } = change;
+        let Some(_guard) = self.lan.exclusive(&target.did) else {
+            return Ok(WriteResult::Busy.into());
+        };
+        if !Hub::issued(ticket) {
+            return self.set_light(id, change).await.map(Written::from);
+        }
+        let Some(access) = self.access(id, target)? else {
+            return Ok(WriteResult::Stale.into());
+        };
+        let current = || matches!(self.access(id, target), Ok(Some(now)) if now == access);
+        let (result, readings) = self
+            .lan
+            .write(&access, *field, ticket, value, current)
+            .await;
+        self.inner.lock().unwrap().session(id)?;
+        Ok(Written {
+            result,
+            view: readings.map(Report::active),
+        })
+    }
+
+    pub async fn change_property(&self, id: u64, change: &Change) -> Result<WriteResult> {
+        let Some(_guard) = self.lan.exclusive(&change.target.did) else {
+            return Ok(WriteResult::Busy);
+        };
+        self.set_property(id, change).await
+    }
+
+    pub async fn run_action(&self, id: u64, invocation: &Invocation) -> Result<ActionResult> {
+        let Some(_guard) = self.lan.exclusive(&invocation.target.did) else {
+            return Ok(ActionResult::Busy);
+        };
+        self.invoke_action(id, invocation).await
+    }
+
+    pub async fn run_command(
+        &self,
+        id: u64,
+        did: &str,
+        method: &str,
+        params: Option<&str>,
+    ) -> Result<Value> {
+        let Some(_guard) = self.lan.exclusive(did) else {
+            return Err(CommandError::RequestFailed);
+        };
+        self.call_device(id, did, method, params).await
+    }
+}

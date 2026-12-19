@@ -18,7 +18,7 @@ import type { DeviceControls } from './device-controls'
         class="lan-row"
         role="switch"
         [attr.aria-label]="'LAN control · ' + card.device.name"
-        aria-description="Allows control by apps on the same local network."
+        aria-description="Allows Yeelight apps on your local network to control this light. Xiaomi miIO works independently."
         [attr.aria-checked]="lan.enabled"
         [attr.aria-disabled]="card.busy() || card.checkingLan()"
         [attr.aria-busy]="card.changingLan()"
@@ -26,7 +26,10 @@ import type { DeviceControls } from './device-controls'
       >
         <span class="min-w-0 grow"
           >LAN control
-          <small [class.sr-only]="!info()">Allows control by apps on the same local network.</small>
+          <small [class.sr-only]="!info()"
+            >Allows Yeelight apps on your local network to control this light. Xiaomi miIO works
+            independently.</small
+          >
         </span>
         @if (card.changingLan()) {
           <small>{{ lan.enabled ? 'Turning off…' : 'Turning on…' }}</small>

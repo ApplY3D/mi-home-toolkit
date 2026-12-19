@@ -46,7 +46,12 @@ pub enum WriteResult {
     Rejected,
     Unknown,
     Renewed,
-    Acknowledged { pending: bool, check: Check },
+    /// Only a local connection can prove that nothing was sent.
+    Unsent,
+    Acknowledged {
+        pending: bool,
+        check: Check,
+    },
 }
 
 #[derive(Serialize)]

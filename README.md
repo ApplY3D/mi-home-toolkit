@@ -9,7 +9,7 @@ A versatile tool for managing Mi Home smart devices.
 
 ## Features
 
-- View device information, such as `token`, `ip`, `did`
+- View device information such as IP address and device ID
 - Read, enable and disable LAN Control on supported Yeelight devices
 - Execute device commands
 - Handle login for 2FA-enabled Xiaomi accounts
@@ -44,9 +44,34 @@ retry from the account picker or sign in again.
 
 ### 2. Use the app
 
-On supported Wi-Fi Yeelight cards, choose **Read LAN Control**. Firmware
-support varies. Enable or Disable appears only after Xiaomi Cloud reports
-the current setting. Enabling it allows control from the local network.
+On desktop, choose **Settings → Device control**. The choice applies to every
+account and survives restarts.
+
+- **Auto** tries Xiaomi miIO on the local network first. If a local read fails,
+  it uses Xiaomi Cloud. A change can switch routes only if the app knows the
+  command was never sent. A missing acknowledgement never triggers a replay.
+- **LAN only** uses local miIO or shows the device as unavailable. Sign-in and
+  the device list still use Xiaomi Cloud. The public catalog loads only if
+  you request specifications. The browser build is cloud-only.
+
+Compatible individually owned Wi-Fi color bulbs use the existing Xiaomi
+device token automatically. The desktop app keeps it in native memory and
+does not send it to the webview. macOS may ask for local network access.
+The app uses the private address from the device list, checks that it is on
+a directly connected subnet and verifies the bulb's reply before each change.
+There is no network scan or router identification. Refresh the device list
+if the bulb has moved to a new address.
+
+The shared color bulb mapping covers `yeelink.light.color3`, `color4` and
+`color5`. Firmware must answer the local status request. Only supported
+values receive controls. The card checks again after a change and refreshes
+about every 30 seconds while visible. Changes from another app can take
+until the next refresh to appear because miIO does not provide the previous
+push notifications.
+
+**Set up LAN control** and the switch in **Device info** manage the separate
+Yeelight LAN setting through Xiaomi Cloud. Leave it off unless another app
+needs it. This toolkit's local miIO control works independently.
 
 Open **Readings & actions** to see supported lighting controls. Adjust a value
 and choose **Apply**. The toolkit sends one change and checks the reported

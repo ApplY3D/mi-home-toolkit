@@ -15,13 +15,16 @@ import type { MiService } from '../mi.service'
 import { ReadQueue } from './read-queue'
 import { writeMessage } from './write-message'
 import {
+  answersAtHome,
   type Field,
   format,
   granted,
   isGroup,
   type Layout,
   present,
+  remembered,
   resolveLayout,
+  rowKey,
   shortcutLabel,
   supportsLan,
 } from './device-view'
@@ -30,7 +33,8 @@ import { GrantStamp, renewBefore } from './grant'
 type Snapshot = Extract<Readings, { kind: 'Available' }>
 type Row = Reading | LightReading
 type Value = number | boolean
-type Grant = { ticket: string; value: unknown }
+// A stored value is one the light does not show, so choosing it is a change.
+type Grant = { ticket: string; value: unknown; stored?: boolean }
 
 // The last deliberate value for one field. It stays on screen until a report
 // shows it, or until it can no longer be confirmed or sent.
@@ -40,6 +44,8 @@ type Choice = {
   value: Value
   // The last value sent for this field that no report has shown yet.
   sent?: Value
+  // The bulb's own connection already failed once before this value was sent.
+  retried?: boolean
   // Made at the gesture. An old or foreign choice is never sent.
   stamp: GrantStamp
 }
@@ -52,22 +58,25 @@ export const confirmWithin = 12_000
 // A choice that waits longer than this for its turn is not sent.
 export const sendWithin = 15_000
 const slow = 3000
+// One read serves all the changes a bulb reports within this time.
+const gather = 250
 
 // A light shows one of these at a time, so the last choice replaces the others.
 const modes = new Set<Field['hint']>(['Rgb', 'Temperature', 'Mode'])
 
-function rows(snapshot: Snapshot) {
+// One key per setting, whichever route reported it.
+function rows(device: Device, snapshot: Snapshot) {
   return [
     ...(snapshot.lights ?? []).map((row): [string, Row] => [row.field, row]),
     ...snapshot.services.flatMap((s) =>
-      s.properties.map((row): [string, Row] => [s.siid + '-' + row.piid, row])
+      s.properties.map((row): [string, Row] => [rowKey(device, snapshot, s.siid, row), row])
     ),
   ]
 }
 
 // Paint the chosen values over the report. Grants still follow the report.
-function showing(data: Snapshot, choices: ReadonlyMap<string, Choice>) {
-  const reported = new Map(choices.size ? rows(data) : [])
+function showing(device: Device, data: Snapshot, choices: ReadonlyMap<string, Choice>) {
+  const reported = new Map(choices.size ? rows(device, data) : [])
   const painted = new Map<Row, Row>()
   for (const { key, value } of choices.values()) {
     const row = reported.get(key)
@@ -81,6 +90,9 @@ function showing(data: Snapshot, choices: ReadonlyMap<string, Choice>) {
   }
   return painted
 }
+
+// The light stores this value but shows another mode.
+const unshown = (field: Field) => field.idle || remembered(field)
 
 export class DeviceControls {
   readings = signal<Readings | null | undefined>(undefined)
@@ -100,7 +112,7 @@ export class DeviceControls {
   locked = computed(
     () =>
       this.group ||
-      !this.device.isOnline ||
+      !this.online ||
       this.manual() ||
       this.refreshingDevice() ||
       this.exclusive() ||
@@ -108,14 +120,16 @@ export class DeviceControls {
   )
   // Raw commands have their own per-device exclusion in the dialog. Never
   // offer one beside a read, a send or an unconfirmed choice.
-  rawBlocked = computed(() => this.working() || this.checkingLan() || this.pending())
+  rawBlocked = computed(
+    () => this.lanOnly || this.working() || this.checkingLan() || this.pending()
+  )
   message = signal('')
   stale = signal(false)
   view = computed(() => {
     const read = this.readings()
-    const data = read === undefined && this.device.isOnline ? this.recall() : read
+    const data = read === undefined && this.online ? this.recall() : read
     return data?.kind === 'Available'
-      ? present(this.device, data, showing(data, this.choices()))
+      ? present(this.device, data, showing(this.device, data, this.choices()))
       : null
   })
   // Device info, diagnostics and renewal use only what the device reported.
@@ -123,11 +137,36 @@ export class DeviceControls {
     const data = this.readings()
     return data?.kind === 'Available' ? present(this.device, data) : null
   })
+  // How this bulb was last reached at home, if it can be.
+  local = computed(() => {
+    const data = this.readings()
+    return data?.kind === 'Available' || data?.kind === 'LanOnly' ? data.local : undefined
+  })
+  // Nothing to control now, and a read already found that or is pointless.
+  offline = computed(() => {
+    const data = this.readings()
+    return (
+      !this.online ||
+      data?.kind === 'Offline' ||
+      (this.lanOnly && data !== undefined && data?.kind !== 'Available')
+    )
+  })
   get group() {
     return isGroup(this.device)
   }
+  get lanOnly() {
+    return this.mi.auth.lanOnly()
+  }
+  // Whether a read can succeed. With LAN only, the cloud's word does not count.
+  get online() {
+    return answersAtHome(this.device) || (!this.lanOnly && this.device.isOnline)
+  }
+  // The setting on the light itself is read and changed through the cloud.
   get hasLan() {
-    return supportsLan(this.device)
+    return !this.lanOnly && supportsLan(this.device)
+  }
+  get hasRaw() {
+    return !this.lanOnly && !this.group && this.device.isOnline
   }
   onCard = computed(() => {
     const view = this.view()
@@ -141,6 +180,7 @@ export class DeviceControls {
       data === null ||
       (data?.kind === 'Available' && data.verifySpec) ||
       ['Busy', 'Renewed', 'SpecUnavailable', 'Stale'].includes(data?.kind ?? '') ||
+      data?.kind === 'LanOnly' ||
       (lan && lan.kind !== 'Available')
     )
   })
@@ -160,6 +200,11 @@ export class DeviceControls {
   private generation = 0
   // A confirmation was cut short. The next visible moment reads again.
   private unread = false
+  // The bulb reported a change that no read has shown yet.
+  private changed = false
+  private gathering?: ReturnType<typeof setTimeout>
+  // Device info is open. Only then does a bulb at home need its LAN setting.
+  private info = false
   // A finished read waits here for the end of a gesture.
   private held?: () => void
   private waits: number[] = []
@@ -177,10 +222,10 @@ export class DeviceControls {
     private current: () => boolean
   ) {}
 
-  // The account, server and client revision a placeholder belongs to.
+  // The account, server, client revision and allowed route of a placeholder.
   private scope() {
     const session = this.mi.auth.session()
-    return JSON.stringify([this.mi.sessionId, session?.revision, session?.country])
+    return JSON.stringify([this.mi.sessionId, session?.revision, session?.country, this.lanOnly])
   }
 
   private recall() {
@@ -188,6 +233,7 @@ export class DeviceControls {
   }
 
   dispose() {
+    clearTimeout(this.gathering)
     this.hidden()
   }
 
@@ -295,12 +341,29 @@ export class DeviceControls {
     return choices.map((c) => c.label).join(', ') + ' · Last change not sent. Choose again.'
   }
 
+  // The bulb changed, arrived or left at home. Read it once things settle.
+  bulbChanged() {
+    this.changed = true
+    this.gathering ??= setTimeout(() => {
+      this.gathering = undefined
+      if (!this.pending()) this.schedule()
+    }, gather)
+  }
+
+  showInfo(open: boolean) {
+    this.info = open
+    if (this.local() !== 'Active') return
+    this.forgetLan()
+    if (!this.pending()) this.schedule()
+  }
+
   // Only successful, actionable views need a replacement before the grants expire.
   // While a gesture is in progress, leave its exact snapshot intact until expiry.
   private schedule() {
     clearTimeout(this.timer)
     if (!this.inView() || this.busy() || this.held) return
     if (this.unread) return this.refresh()
+    if (this.changed && !this.gathering && !this.edit) return this.refresh('renew')
     const view = this.reported()
     // Either channel can stay usable while the other is read-only or unavailable.
     // Count real grants only, never a sleeping or decorative row.
@@ -317,6 +380,7 @@ export class DeviceControls {
     if (hasControls) waits.push(this.edit ? remaining : remaining - renewBefore)
     const lan = this.lan()
     if (
+      this.tracksLan() &&
       !this.checkingLan() &&
       !this.edit &&
       (lan?.kind === 'Available' || (lan?.kind === 'Busy' && !this.lanRechecked))
@@ -338,7 +402,7 @@ export class DeviceControls {
     const background = mode === 'renew'
     const confirm = mode === 'confirm'
     if (confirm !== this.pending() || this.working() || this.manual()) return
-    if (!this.device.isOnline || !this.inView()) return
+    if (!this.online || !this.inView()) return
     this.cancel?.()
     this.cancelLan?.()
     if (!confirm) this.dropEdit()
@@ -349,6 +413,7 @@ export class DeviceControls {
       (previous?.kind === 'NoSpec' ||
         previous?.kind === 'Stale' ||
         previous?.kind === 'SpecUnavailable' ||
+        previous?.kind === 'LanOnly' ||
         (previous?.kind === 'Available' && previous.verifySpec))
     if (manual) this.message.set('')
     // Failed LAN checks wait for Retry status. Nothing polls them.
@@ -371,6 +436,7 @@ export class DeviceControls {
         if (!confirm) this.dropEdit()
         this.operating.set(true)
         this.stale.set(false)
+        this.changed = false
         this.retire()
         try {
           await this.read(force, generation)
@@ -403,17 +469,20 @@ export class DeviceControls {
         .catch(() => null)
       if (!live()) return
       if (result?.kind === 'Renewed' || !stamp.current()) continue
-      const publish = () => {
-        if (live()) this.publish(result, stamp)
-      }
-      if (!this.edit) return publish()
-      // Never replace a field under the pointer or an open picker.
-      this.held = publish
-      clearTimeout(this.timer)
-      this.timer = setTimeout(() => this.cancelEdit(), stamp.remaining())
-      return
+      return this.install(result, stamp, live)
     }
     this.expired()
+  }
+
+  private install(result: Readings | null, stamp: GrantStamp, live: () => boolean) {
+    const publish = () => {
+      if (live()) this.publish(result, stamp)
+    }
+    if (!this.edit) return publish()
+    // Never replace a field under the pointer or an open picker.
+    this.held = publish
+    clearTimeout(this.timer)
+    this.timer = setTimeout(() => this.cancelEdit(), stamp.remaining())
   }
 
   private publish(result: Readings | null, stamp: GrantStamp) {
@@ -429,13 +498,22 @@ export class DeviceControls {
     this.unread = false
     this.grants.clear()
     if (data?.kind === 'Available')
-      for (const [key, { control, state }] of rows(data))
+      for (const [key, row] of rows(this.device, data)) {
+        const { control, state } = row
+        const stored = 'field' in row && row.inactive
         if (control?.ticket && state.kind === 'Value')
-          this.grants.set(key, { ticket: control.ticket, value: state.value })
+          this.grants.set(key, { ticket: control.ticket, value: state.value, stored })
+      }
     if (offline || this.lanStamp?.revision !== stamp.revision) this.forgetLan()
     this.readings.set(data)
+    if (!this.tracksLan()) this.forgetLan()
     this.queue.remember(this.device, this.scope(), data)
     this.reconcile()
+  }
+
+  // Yeelight LAN control is a separate setting. Read it on demand when using miIO.
+  private tracksLan() {
+    return this.hasLan && (this.info || this.local() !== 'Active')
   }
 
   private forgetLan() {
@@ -462,7 +540,7 @@ export class DeviceControls {
     const due = (this.lanStamp?.remaining() ?? 0) <= renewBefore
     const recheck = lan?.kind === 'Busy' && !this.lanRechecked
     if (
-      !this.hasLan ||
+      !this.tracksLan() ||
       this.checkingLan() ||
       this.edit ||
       this.readings() === undefined ||
@@ -535,9 +613,10 @@ export class DeviceControls {
         continue
       }
       // A stored color can match while the light still reports white light.
-      const shown = state.value === choice.sent && !field?.idle
+      const stored = field && unshown(field)
+      const shown = state.value === choice.sent && !stored
       const sent = shown ? undefined : choice.sent
-      if (sent === undefined && state.value === choice.value && !field?.idle) next.delete(key)
+      if (sent === undefined && state.value === choice.value && !stored) next.delete(key)
       else if (sent === undefined && !this.grants.has(key)) {
         next.delete(key)
         dropped.push({ ...choice, sent })
@@ -556,7 +635,7 @@ export class DeviceControls {
       const state = field?.reported.state
       const known = !timeout && field && state?.kind === 'Value'
       // A newer choice that equals the report needed nothing more.
-      if (known && state.value === choice.value && !field.idle) return []
+      if (known && state.value === choice.value && !unshown(field)) return []
       const text = !known
         ? 'Change unconfirmed. Check the device.'
         : field.idle
@@ -600,7 +679,8 @@ export class DeviceControls {
     const granted = this.remaining() > 0 ? this.grants : new Map<string, Grant>()
     for (const choice of unsent) {
       const grant = granted.get(choice.key)
-      if (grant && grant.value !== choice.value) return this.dispatch(choice, grant)
+      if (grant && (grant.value !== choice.value || grant.stored))
+        return this.dispatch(choice, grant)
     }
     if (unsent.some((c) => !granted.has(c.key))) return this.refresh('confirm')
     const wait = this.waits.shift()
@@ -619,19 +699,29 @@ export class DeviceControls {
     else choices.set(choice.key, { ...choice, value: choice.sent })
   }
 
-  // The only place that sends a property choice. Pick one route before any
-  // send. `wanted` turns false once a newer choice or a hidden card replaces
-  // this one. Return null only if nothing was sent for that reason.
+  // The only place that sends a property choice. The report that granted the
+  // ticket decides the route, and the backend never sends it on the other one.
+  // `wanted` turns false once a newer choice or a hidden card replaces this
+  // one. Return null only if nothing was sent for that reason.
   private async transmit(
     key: string,
     ticket: string,
     value: Value,
-    _wanted: () => boolean
+    wanted: () => boolean
   ): Promise<WriteResult | null> {
-    const [siid, piid] = key.split('-').map(Number)
-    return piid === undefined
-      ? this.mi.setLight(this.device, key as LightReading['field'], ticket, value)
-      : this.mi.setProperty(this.device, siid, piid, ticket, value)
+    if (!wanted()) return null
+    const field = this.field(key)
+    if (!field) return { kind: 'Stale' }
+    if ('field' in field.reported)
+      return this.mi.setLight(this.device, field.reported.field, ticket, value)
+    const [siid, piid] = (field.published ?? key).split('-').map(Number)
+    return this.mi.setProperty(this.device, siid, piid, ticket, value)
+  }
+
+  private field(key: string) {
+    return this.reported()
+      ?.sections.flatMap((s) => s.fields)
+      .find((f) => f.key === key)
   }
 
   private dispatch(choice: Choice, grant: Grant) {
@@ -651,11 +741,12 @@ export class DeviceControls {
         // another MIoT switch or brightness stays valid beside a MIoT change.
         const unused = new Map(this.grants)
         for (const id of unused.keys())
-          if (id === key || !key.includes('-') || !this.independent(id)) this.grants.delete(id)
+          if (id === key || !this.published(key) || !this.independent(id)) this.grants.delete(id)
         const notice = setTimeout(() => {
           if (live()) this.message.set(label + ' · Still sending…')
         }, slow)
         const wanted = () => live() && this.choices().get(key)?.value === value
+        const stamp = new GrantStamp(this.mi)
         const result = await this.transmit(key, grant.ticket, value, wanted).catch(
           (): WriteResult => ({ kind: 'Unknown' })
         )
@@ -663,18 +754,26 @@ export class DeviceControls {
         this.operating.set(false)
         if (!this.current()) return
         if (!live()) {
+          if (result?.kind === 'Unsent') this.message.set(this.unsent([choice]))
           this.retire()
           this.unread = true
           return
         }
         this.message.set('')
+        if (result?.kind === 'Unsent' && !(choice.retried && wanted())) {
+          // Nothing left this computer. Read again, which picks the route that
+          // works now, and send what is still wanted there. Once per choice.
+          const now = this.choices().get(key)
+          if (now) this.set({ ...now, sent: choice.sent, retried: now.value === value })
+          return this.retire()
+        }
         if (!result && !wanted()) {
           const now = this.choices().get(key)
           if (now) this.set({ ...now, sent: choice.sent })
           this.grants = unused
           return
         }
-        this.settle(choice, value, result ?? { kind: 'Unknown' })
+        this.settle(choice, value, result ?? { kind: 'Unknown' }, stamp)
       },
       () => (this.unread ? this.resume() : this.advance())
     )
@@ -694,14 +793,18 @@ export class DeviceControls {
     this.choices.update((all) => new Map(all).set(choice.key, choice))
   }
 
-  private independent(key: string) {
-    const field = this.reported()
-      ?.sections.flatMap((s) => s.fields)
-      .find((f) => f.key === key)
-    return key.includes('-') && (field?.hint === 'Power' || field?.hint === 'Brightness')
+  // A MIoT property, not a setting of the light itself.
+  private published(key: string) {
+    const row = this.field(key)?.reported
+    return !!row && !('field' in row)
   }
 
-  private settle({ key, label }: Choice, value: Value, result: WriteResult) {
+  private independent(key: string) {
+    const hint = this.field(key)?.hint
+    return this.published(key) && (hint === 'Power' || hint === 'Brightness')
+  }
+
+  private settle({ key, label }: Choice, value: Value, result: WriteResult, stamp: GrantStamp) {
     if (result.kind !== 'Acknowledged' || result.check.kind === 'Renewed') {
       // Anything chosen after an uncertain or refused change is not sent.
       const later = [...this.choices().values()].some((c) => c.value !== c.sent)
@@ -712,6 +815,13 @@ export class DeviceControls {
         label + ' · ' + writeMessage(result) + (later ? ' Later changes were not sent.' : '')
       )
       return
+    }
+    if (result.view && stamp.current()) {
+      // The bulb answered with its whole state. Nothing is left to confirm.
+      const generation = this.generation
+      this.grants.clear()
+      this.waits = []
+      return this.install(result.view, stamp, () => this.inView() && generation === this.generation)
     }
     const matched = result.check.kind === 'Matched' && !result.pending
     const ticket = result.check.kind === 'Matched' && matched && result.check.ticket
@@ -728,7 +838,7 @@ export class DeviceControls {
   }
 
   private send(label: string, operation: () => Promise<WriteResult | ActionResult>, lan = false) {
-    if (this.group || !this.inView() || this.busy() || !this.device.isOnline) return
+    if (this.group || !this.inView() || this.busy() || !this.online) return
     if ((lan ? (this.lanStamp?.remaining() ?? 0) : this.remaining()) <= 0) {
       this.message.set('Updating settings. Choose again when ready.')
       this.refresh()
@@ -806,11 +916,13 @@ export class DeviceControls {
       this.locked() ||
       !this.inView() ||
       snapshot?.kind !== 'Available' ||
-      !rows(snapshot).some(([, row]) => row === field.reported) ||
+      !rows(this.device, snapshot).some(([, row]) => row === field.reported) ||
       field.passive ||
       !granted(field) ||
       state.kind !== 'Value' ||
-      (this.choices().get(key)?.value ?? state.value) === value
+      (this.choices().has(key)
+        ? this.choices().get(key)?.value === value
+        : state.value === value && !remembered(field))
     )
       return
     if (!this.busy() && !this.held && this.remaining() <= 0) {
@@ -834,7 +946,7 @@ export class DeviceControls {
       sent !== undefined ||
       reported.state.kind !== 'Value' ||
       reported.state.value !== value ||
-      field.idle
+      unshown(field)
     )
       next.set(key, {
         key,

@@ -4,6 +4,7 @@ import {
   computed,
   ElementRef,
   inject,
+  linkedSignal,
   signal,
   untracked,
   viewChild,
@@ -40,6 +41,7 @@ import { supportsLan } from '../card/device-view'
           <app-chevron />
         </button>
         <button
+          #settingsButton
           type="button"
           class="icon-button ml-auto sm:ml-0"
           aria-label="Settings"
@@ -67,40 +69,29 @@ import { supportsLan } from '../card/device-view'
           <h1 class="text-xl font-semibold">Devices</h1>
           @if (deviceComponents().length) {
             <span role="status" class="text-sm tabular-nums text-base-content/75">
-              {{ onlineCount() }} of {{ deviceComponents().length }} online
+              {{
+                authService.lanOnly()
+                  ? 'LAN only'
+                  : onlineCount() + ' of ' + deviceComponents().length + ' online'
+              }}
             </span>
           }
         </div>
-        <div class="flex min-w-0 flex-wrap gap-2">
-          @if (hasLan()) {
-            <button
-              #lanButton
-              type="button"
-              class="btn"
-              aria-haspopup="dialog"
-              [disabled]="lanBlocked() || !!commands.pendingDevices().length"
-              (click)="!lanBlocked() && lanRequested.set(true)"
-            >
-              <app-icon icon="lan" class="size-4 shrink-0" />
-              LAN control
-            </button>
+        <button
+          type="button"
+          class="btn"
+          aria-label="Refresh devices"
+          [attr.aria-disabled]="devicesQuery.isFetching()"
+          [attr.aria-busy]="devicesQuery.isFetching()"
+          (click)="!devicesQuery.isFetching() && devicesQuery.refetch()"
+        >
+          @if (devicesQuery.isFetching()) {
+            <span class="loading loading-spinner size-4"></span>
+          } @else {
+            <app-icon class="size-4" icon="refresh" />
           }
-          <button
-            type="button"
-            class="btn"
-            aria-label="Refresh devices"
-            [attr.aria-disabled]="devicesQuery.isFetching()"
-            [attr.aria-busy]="devicesQuery.isFetching()"
-            (click)="!devicesQuery.isFetching() && devicesQuery.refetch()"
-          >
-            @if (devicesQuery.isFetching()) {
-              <span class="loading loading-spinner size-4"></span>
-            } @else {
-              <app-icon class="size-4" icon="refresh" />
-            }
-            Refresh
-          </button>
-        </div>
+          Refresh
+        </button>
       </div>
       @if (authService.notice(); as notice) {
         <div role="alert" class="alert alert-warning">
@@ -145,7 +136,13 @@ import { supportsLan } from '../card/device-view'
       <app-lan-setup [inventory]="lanDevices" (closed)="closeLan($event)" />
     }
     <app-set-country-dialog [(visible)]="changeCountryDialogVisible" />
-    <app-settings-dialog [(visible)]="settingsVisible" (cleared)="reloadCards()" />
+    <app-settings-dialog
+      [(visible)]="settingsVisible"
+      [offersSetup]="hasLan()"
+      [setupBlocked]="lanBlocked"
+      (setup)="lanRequested.set(true)"
+      (cleared)="reloadCards()"
+    />
 
     <app-execute-command-dialog
       #commands
@@ -182,8 +179,15 @@ class DeviceListComponent {
 
   deviceComponents = viewChildren(DeviceComponent)
 
-  lanRequested = signal(this.authService.takeLanSetup(this.miService.sessionId))
-  private lanButton = viewChild<ElementRef<HTMLButtonElement>>('lanButton')
+  private setupAtStart = this.authService.takeLanSetup(this.miService.sessionId)
+  // Setup works through the cloud. A change to or from LAN only drops the
+  // request, so nothing opens later by itself.
+  lanRequested = linkedSignal<boolean, boolean>({
+    source: this.authService.lanOnly,
+    computation: (only, previous) => !only && !previous && this.setupAtStart,
+  })
+  private settingsButton = viewChild<ElementRef<HTMLButtonElement>>('settingsButton')
+  private commands = viewChild(ExecuteCommandDialogComponent)
   hasLan = computed(() =>
     this.deviceComponents().some((card) => {
       const device = card.currentDevice()
@@ -212,8 +216,9 @@ class DeviceListComponent {
         controls.invalidate()
     }
     this.lanRequested.set(false)
+    // The server dialog also returns here when it closes.
+    this.settingsButton()?.nativeElement.focus()
     if (changeServer) this.changeCountryDialogVisible.set(true)
-    else this.lanButton()?.nativeElement.focus()
   }
 
   // Visible cards read again now, the others when they come into view.
@@ -264,6 +269,7 @@ class DeviceListComponent {
       this.devicesQuery.isFetching() ||
       this.changeCountryDialogVisible() ||
       !!this.executeCommandForDevice() ||
+      !!this.commands()?.pendingDevices().length ||
       this.refreshingDevice() ||
       this.deviceComponents().some((card) => card.panel())
   )
@@ -273,6 +279,7 @@ class DeviceListComponent {
       this.lanRequested() &&
       this.devicesQuery.isSuccess() &&
       !this.changeCountryDialogVisible() &&
+      !this.settingsVisible() &&
       !this.refreshingDevice()
   )
 

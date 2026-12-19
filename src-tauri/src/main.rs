@@ -2,12 +2,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod accounts;
+mod lan;
 mod state;
 
 use accounts::DesktopStore;
 use miio::{accounts::Account, Answer, Device, QrProgress, ReqwestTransport};
 use serde_json::Value;
-use state::{AppState, AttemptId, CommandError, Prompt, SessionInfo, Startup};
+use state::{AppState, AttemptId, CommandError, Prompt, Report, SessionInfo, Startup, Written};
 use std::sync::Arc;
 use tauri::{ipc::Channel, Manager, State};
 use tauri_plugin_log::{Builder, Target, TargetKind};
@@ -173,7 +174,7 @@ async fn invoke_action(
     session_id: u64,
     invocation: miio::miot::Invocation,
 ) -> Result<DeviceReply<miio::miot::ActionResult>, CommandError> {
-    let result = state.invoke_action(session_id, &invocation).await;
+    let result = state.run_action(session_id, &invocation).await;
     device_reply(&state, session_id, result).await
 }
 
@@ -192,8 +193,8 @@ async fn set_light(
     state: State<'_, AppState>,
     session_id: u64,
     change: miio::miot::LightChange,
-) -> Result<DeviceReply<miio::miot::WriteResult>, CommandError> {
-    let result = state.set_light(session_id, &change).await;
+) -> Result<DeviceReply<Written>, CommandError> {
+    let result = state.change_light(session_id, &change).await;
     device_reply(&state, session_id, result).await
 }
 
@@ -203,7 +204,7 @@ async fn set_property(
     session_id: u64,
     change: miio::miot::Change,
 ) -> Result<DeviceReply<miio::miot::WriteResult>, CommandError> {
-    let result = state.set_property(session_id, &change).await;
+    let result = state.change_property(session_id, &change).await;
     device_reply(&state, session_id, result).await
 }
 
@@ -213,8 +214,8 @@ async fn get_readings(
     session_id: u64,
     target: miio::miot::ReadTarget,
     refresh_spec: bool,
-) -> Result<DeviceReply<miio::miot::Readings>, CommandError> {
-    let result = state.get_readings(session_id, &target, refresh_spec).await;
+) -> Result<DeviceReply<Report>, CommandError> {
+    let result = state.report(session_id, &target, refresh_spec).await;
     device_reply(&state, session_id, result).await
 }
 
@@ -244,9 +245,14 @@ async fn call_device(
     params: Option<String>,
 ) -> Result<DeviceReply<Value>, CommandError> {
     let result = state
-        .call_device(session_id, &did, &method, params.as_deref())
+        .run_command(session_id, &did, &method, params.as_deref())
         .await;
     device_reply(&state, session_id, result).await
+}
+
+#[tauri::command]
+fn set_lan_only(state: State<'_, AppState>, only: bool) -> bool {
+    state.set_lan_only(only)
 }
 
 fn main() {
@@ -270,13 +276,16 @@ fn main() {
         .plugin(tauri_plugin_http::init())
         .plugin(tauri_plugin_shell::init())
         .setup(|app| {
+            let data = app.path().app_local_data_dir().ok();
             app.manage(tauri::async_runtime::block_on(AppState::new(
                 ReqwestTransport::new()?,
-                Arc::new(DesktopStore(app.path().app_local_data_dir().ok())),
+                Arc::new(DesktopStore(data.clone())),
                 app.path()
                     .app_cache_dir()
                     .ok()
                     .map(|dir| dir.join("public-miot")),
+                Arc::new(lan::System),
+                data,
             )));
             Ok(())
         })
@@ -303,7 +312,8 @@ fn main() {
             set_light,
             set_property,
             invoke_action,
-            call_device
+            call_device,
+            set_lan_only
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -162,27 +162,29 @@ import { IconComponent } from '../icon/icon.component'
             </label>
           </fieldset>
         }
-        <div class="relative flex items-center gap-1">
-          <label class="flex min-h-11 grow cursor-pointer items-center gap-2 text-sm">
-            <input
-              #setup
-              class="checkbox shrink-0"
-              type="checkbox"
-              aria-describedby="setup-tip"
-              [checked]="setupLan()"
-              [disabled]="
-                (auth.loading() && (!qr || qr.kind === 'Verifying')) ||
-                !!auth.forgetting()
-              "
-              (change)="setupLan.set(setup.checked)"
-            />
-            Set up LAN control after sign-in
-          </label>
-          <app-help-tip label="About LAN control setup" tipId="setup-tip">
-            After sign-in, pick the lights to turn it on for. Nothing changes until you
-            confirm.
-          </app-help-tip>
-        </div>
+        @if (!auth.lanOnly()) {
+          <div class="relative flex items-center gap-1">
+            <label class="flex min-h-11 grow cursor-pointer items-center gap-2 text-sm">
+              <input
+                #setup
+                class="checkbox shrink-0"
+                type="checkbox"
+                aria-describedby="setup-tip"
+                [checked]="setupLan()"
+                [disabled]="
+                  (auth.loading() && (!qr || qr.kind === 'Verifying')) ||
+                  !!auth.forgetting()
+                "
+                (change)="setupLan.set(setup.checked)"
+              />
+              Set up LAN control after sign-in
+            </label>
+            <app-help-tip label="About LAN control setup" tipId="setup-tip">
+              After sign-in, pick the lights to turn it on for. Nothing changes until
+              you confirm.
+            </app-help-tip>
+          </div>
+        }
       </div>
 
       @if (qr) {

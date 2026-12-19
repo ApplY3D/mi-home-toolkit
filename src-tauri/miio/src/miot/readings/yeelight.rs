@@ -19,7 +19,7 @@ use tokio::time::sleep;
 const LAMP: &str = "yeelink.light.lamp15";
 const LIMIT: usize = 8192;
 
-#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, Hash)]
 pub enum LightField {
     Lan,
     Power,
@@ -39,6 +39,9 @@ pub struct LightReading {
     pub state: ReadingState,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub control: Option<Control>,
+    /// A remembered value the light does not currently show.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub inactive: bool,
 }
 
 #[derive(Serialize)]
@@ -124,12 +127,19 @@ pub(crate) fn supports_lan(model: &str, did: &str) -> bool {
         )
 }
 
+pub(super) fn color_bulb(model: &str) -> bool {
+    matches!(
+        model,
+        "yeelink.light.color3" | "yeelink.light.color4" | "yeelink.light.color5"
+    )
+}
+
 pub(super) fn lights(target: &ReadTarget, spec: Option<&Specification>) -> Vec<LightField> {
     if !rpc_did(&target.did) {
         return vec![];
     }
     let mut fields = match target.model.as_str() {
-        "yeelink.light.color3" | "yeelink.light.color4" | "yeelink.light.color5" => {
+        model if color_bulb(model) => {
             vec![Power, Brightness, Temperature, Rgb]
         }
         "yeelink.light.strip2" => vec![Power, Brightness, Rgb],
@@ -374,6 +384,7 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
                     field,
                     state: ReadingState::Unavailable,
                     control: None,
+                    inactive: false,
                 };
                 if let Some(value) = read(field) {
                     let editable = match field {
