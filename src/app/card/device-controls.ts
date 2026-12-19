@@ -411,6 +411,19 @@ export class DeviceControls {
     return true
   }
 
+  // A confirmation may retire the ticket or hold a report during the
+  // burst. Keep the original deadline and field. Like a drag, release
+  // only queues a choice, which still needs a current grant to dispatch.
+  wheelGuard(field: Field) {
+    const stamp = this.stamp ?? new GrantStamp(this.mi)
+    return () =>
+      this.inView() &&
+      stamp.remaining() > 0 &&
+      !!this.view()?.sections.some((section) =>
+        section.fields.some((next) => next.reported === field.reported && !next.passive)
+      )
+  }
+
   endEdit(cancel: () => void) {
     if (this.edit !== cancel) return
     this.edit = undefined
