@@ -1197,6 +1197,54 @@ for (const failure of ['blocked', 'quota']) {
   })
 }
 
+test('the cache is measured and cleared on request, then downloaded again only when needed', async (t) => {
+  publicStorage(t)
+  const { calls, invoke, login } = await fixture(
+    t, sign(), direct(), token(),
+    response(index), response(spec),
+    response(index), response(spec)
+  )
+  assert.equal(await invoke('cache_size'), 0)
+  const { id: sessionId } = await login().result
+  await invoke('get_spec', { sessionId, model, specType })
+  const saved = await records(store => store.getAll())
+  const size = saved.reduce((total, text) => total + new TextEncoder().encode(text).length, 0)
+  assert.equal(saved.length, 2)
+  assert.equal(await invoke('cache_size'), size)
+  const before = calls.length
+  await invoke('clear_cache')
+  assert.equal(await invoke('cache_size'), 0)
+  assert.deepEqual(await records(store => store.getAllKeys()), [])
+  assert.equal(calls.length, before)
+  // The session stays. Memory was cleared as well, so both documents load again.
+  assert.equal((await invoke('get_spec', { sessionId, model, specType })).label, 'Lamp')
+  assert.equal(calls.length, before + 2)
+  assert.equal(await invoke('cache_size'), size)
+})
+
+test('a cache that cannot be opened is never reported as empty or cleared', async (t) => {
+  publicStorage(t)
+  t.mock.method(indexedDB, 'open', () => { throw new Error('private diagnostic') })
+  const { invoke } = await fixture(t)
+  await rejects(invoke('cache_size'), 'RequestFailed')
+  await rejects(invoke('clear_cache'), 'RequestFailed')
+})
+
+test('preparing the catalog is unsigned, shared with the first lookup and keeps the verified list', async (t) => {
+  const { calls, invoke, login } = await fixture(
+    t, sign(), direct(), token(), response(index), response(spec)
+  )
+  const { id: sessionId } = await login().result
+  const before = calls.length
+  const [, data] = await Promise.all([
+    invoke('prepare_catalog'),
+    invoke('get_spec', { sessionId, model, specType }),
+  ])
+  assert.equal(data.label, 'Lamp')
+  await invoke('prepare_catalog')
+  assert.equal(calls.length, before + 2)
+})
+
 test('concurrent manual refreshes recheck both documents, label outages and recover', async (t) => {
   publicStorage(t)
   const { invoke, login } = await fixture(

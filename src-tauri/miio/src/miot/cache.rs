@@ -43,6 +43,14 @@ impl<const N: usize> Specs<N> {
         entries.push((release.clone(), entry.clone()));
         Ok(entry)
     }
+
+    // Active entries still count against the limit, but lose their record.
+    pub fn clear(&self) {
+        self.0.lock().unwrap().retain(|(_, entry)| {
+            entry.record.clear();
+            Arc::strong_count(entry) > 1
+        });
+    }
 }
 
 pub(super) struct Entry<T> {
@@ -107,6 +115,19 @@ impl<T> Entry<T> {
                 self.state.lock().unwrap().value = value.map(Arc::new);
             })
             .await;
+    }
+
+    // Without a value there is no fallback left to guard, so the retry state
+    // goes too. A request already in flight can still supply a new value.
+    pub fn clear(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.value = None;
+        state.retry = Retry::None;
+        state.failed_at = None;
+    }
+
+    pub fn allow_retry(&self) {
+        self.state.lock().unwrap().failed_at = None;
     }
 
     pub fn current(&self) -> Option<Arc<T>> {

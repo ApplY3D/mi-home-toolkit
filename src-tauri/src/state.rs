@@ -761,6 +761,24 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
         Ok(self.inner.lock().unwrap().session(info.id)?.info.clone())
     }
 
+    // Public data only, outside `request`. It must not sign or renew anything,
+    // or spend the inventory that a sign-in has already verified.
+    pub async fn prepare_catalog(&self) {
+        self.catalog.prepare(&self.transport).await;
+    }
+
+    pub async fn cache_size(&self) -> Result<u64> {
+        self.catalog.size().await.ok_or(CommandError::RequestFailed)
+    }
+
+    pub async fn clear_cache(&self) -> Result<()> {
+        self.catalog
+            .clear()
+            .await
+            .then_some(())
+            .ok_or(CommandError::RequestFailed)
+    }
+
     // Gate delivery on the current session, but never sign, renew or touch
     // the verified inventory for a public lookup.
     pub async fn get_spec(

@@ -16,6 +16,7 @@ import { MiService } from '../mi.service'
 import { ChevronComponent, IconComponent } from '../icon/icon.component'
 import { AuthService } from '../auth.service'
 import { SetCountryDialogComponent } from '../dialogs/set-country-dialog/set-country-dialog.component'
+import { SettingsDialogComponent } from '../dialogs/settings-dialog/settings-dialog.component'
 import { injectQuery } from '@tanstack/angular-query-experimental'
 import { ExecuteCommandDialogComponent } from '../dialogs/execute-command-dialog/execute-command-dialog.component'
 import { Device } from '../types'
@@ -37,6 +38,16 @@ import { supportsLan } from '../card/device-view'
           <app-icon icon="server" class="size-4 shrink-0" />
           Server · {{ country() }}
           <app-chevron />
+        </button>
+        <button
+          type="button"
+          class="icon-button ml-auto sm:ml-0"
+          aria-label="Settings"
+          title="Settings"
+          aria-haspopup="dialog"
+          (click)="settingsVisible.set(true)"
+        >
+          <app-icon icon="settings" class="size-[18px]" />
         </button>
         <nav aria-label="Account" class="flex max-w-full flex-wrap items-center gap-1 sm:ml-auto">
           <a routerLink="/login" class="btn btn-ghost flex-wrap">
@@ -134,6 +145,7 @@ import { supportsLan } from '../card/device-view'
       <app-lan-setup [inventory]="lanDevices" (closed)="closeLan($event)" />
     }
     <app-set-country-dialog [(visible)]="changeCountryDialogVisible" />
+    <app-settings-dialog [(visible)]="settingsVisible" (cleared)="reloadCards()" />
 
     <app-execute-command-dialog
       #commands
@@ -154,6 +166,7 @@ import { supportsLan } from '../card/device-view'
     IconComponent,
     ChevronComponent,
     SetCountryDialogComponent,
+    SettingsDialogComponent,
     LanSetupDialogComponent,
     ExecuteCommandDialogComponent,
   ],
@@ -161,6 +174,7 @@ import { supportsLan } from '../card/device-view'
 class DeviceListComponent {
   executeCommandForDevice = signal<Device | null>(null)
   changeCountryDialogVisible = signal(false)
+  settingsVisible = signal(false)
 
   miService = inject(MiService)
   authService = inject(AuthService)
@@ -200,6 +214,11 @@ class DeviceListComponent {
     this.lanRequested.set(false)
     if (changeServer) this.changeCountryDialogVisible.set(true)
     else this.lanButton()?.nativeElement.focus()
+  }
+
+  // Visible cards read again now, the others when they come into view.
+  reloadCards() {
+    for (const card of this.deviceComponents()) card.controls()?.reload()
   }
 
   // A card's own read can find a device offline after the list was made.
