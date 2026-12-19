@@ -7,6 +7,8 @@ use std::future::Future;
 #[derive(Clone, Copy)]
 pub struct Slot(u8);
 
+const SPECS: u8 = 64;
+
 impl Slot {
     pub(super) const INDEX: Self = Self(0);
 
@@ -14,7 +16,12 @@ impl Slot {
     // multi-record updates. A collision is a miss, never an identity match.
     pub(super) fn spec(release: &Release) -> Self {
         let digest = Sha256::digest(format!("{}:{}", release.model, release.urn).as_bytes());
-        Self(1 + digest[0] % 64)
+        Self(1 + digest[0] % SPECS)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn all() -> impl Iterator<Item = Self> {
+        (0..=SPECS).map(Self)
     }
 
     pub fn number(self) -> u8 {
@@ -40,6 +47,10 @@ pub trait Store: MaybeSend + MaybeSync {
         previous: Option<String>,
         value: String,
     ) -> impl Future<Output = ()> + MaybeSend;
+    /// Bytes in use, or None if they cannot be measured.
+    fn size(&self) -> impl Future<Output = Option<u64>> + MaybeSend;
+    /// Whether every record is gone.
+    fn clear(&self) -> impl Future<Output = bool> + MaybeSend;
 }
 
 impl Store for () {
@@ -47,4 +58,10 @@ impl Store for () {
         None
     }
     async fn replace(&self, _: Slot, _: Option<String>, _: String) {}
+    async fn size(&self) -> Option<u64> {
+        Some(0)
+    }
+    async fn clear(&self) -> bool {
+        true
+    }
 }

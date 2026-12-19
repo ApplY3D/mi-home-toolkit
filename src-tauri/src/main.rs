@@ -103,6 +103,22 @@ fn get_countries() -> &'static [(&'static str, &'static str)] {
 }
 
 #[tauri::command]
+async fn prepare_catalog(state: State<'_, AppState>) -> Result<(), CommandError> {
+    state.prepare_catalog().await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn cache_size(state: State<'_, AppState>) -> Result<u64, CommandError> {
+    state.cache_size().await
+}
+
+#[tauri::command]
+async fn clear_cache(state: State<'_, AppState>) -> Result<(), CommandError> {
+    state.clear_cache().await
+}
+
+#[tauri::command]
 async fn set_country(
     state: State<'_, AppState>,
     session_id: u64,
@@ -275,6 +291,9 @@ fn main() {
             answer_challenge,
             logout,
             get_countries,
+            prepare_catalog,
+            cache_size,
+            clear_cache,
             set_country,
             get_device,
             get_devices,

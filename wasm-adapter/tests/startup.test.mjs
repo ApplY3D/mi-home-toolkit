@@ -40,6 +40,9 @@ test('the production browser bundle starts, signs in and signs out without persi
     inventory(),
   ]
   const requests = []
+  // Checked in the background from the first sign-in on, so its place among
+  // the signed requests is not fixed.
+  let registryChecks = 0
   window.fetch = async (input) => {
     const url = new URL(input, location.href)
     if (url.origin === location.origin) {
@@ -47,8 +50,12 @@ test('the production browser bundle starts, signs in and signs out without persi
       const type = url.pathname.endsWith('.wasm') ? 'application/wasm' : 'image/svg+xml'
       return new Response(bytes, { headers: { 'content-type': type } })
     }
-    requests.push(url.pathname)
     if (url.origin !== 'http://localhost:1304') throw new Error('Offline')
+    if (url.pathname === '/miot-spec-v2/instances') {
+      registryChecks++
+      return response({ instances: [{ model: lamp.model, version: 1, type: lamp.spec_type }] })
+    }
+    requests.push(url.pathname)
     return replies.shift()
   }
   for (const key of ['localStorage', 'sessionStorage']) {
@@ -79,7 +86,7 @@ test('the production browser bundle starts, signs in and signs out without persi
   assert.equal(document.querySelectorAll('input[type=checkbox]').length, 1)
   assert.equal(setup().checked, false)
   assert.doesNotMatch(document.body.innerText, /Remember me|Saved accounts/)
-  assert.deepEqual(requests, [])
+  assert.deepEqual([requests.length, registryChecks], [0, 0])
 
   const [email, password] = document.querySelectorAll('form input')
   email.value = 'sample@example.invalid'
@@ -154,7 +161,6 @@ test('the production browser bundle starts, signs in and signs out without persi
   // The first visible card reads automatically, even without a pinned release.
   replies.push(
     inventory({ ...lamp, spec_type: undefined }),
-    response({ instances: [{ model: lamp.model, version: 1, type: lamp.spec_type }] }),
     response({
       type: lamp.spec_type,
       services: [{
@@ -181,7 +187,7 @@ test('the production browser bundle starts, signs in and signs out without persi
   await waitFor(() => power()?.getAttribute('aria-disabled') === 'false')
   assert.equal(power().getAttribute('aria-checked'), 'false')
   assert.deepEqual(requests.slice(13), [
-    '/app/home/device_list', '/miot-spec-v2/instances', '/miot-spec-v2/instance', '/app/miotspec/prop/get',
+    '/app/home/device_list', '/miot-spec-v2/instance', '/app/miotspec/prop/get',
   ])
   assert.doesNotMatch(document.body.textContent, /dummy-token|dummy.light.demo/)
   const item = { did: lamp.did, siid: 2, piid: 1, code: 0 }
@@ -193,10 +199,10 @@ test('the production browser bundle starts, signs in and signs out without persi
   power().click()
   power().click()
   await waitFor(() =>
-    requests.length === 20 && power()?.getAttribute('aria-disabled') === 'false')
+    requests.length === 19 && power()?.getAttribute('aria-disabled') === 'false')
   assert.equal(power().getAttribute('aria-checked'), 'true')
   assert.doesNotMatch(document.body.textContent, /Reported value|matches|differs/)
-  assert.deepEqual(requests.slice(17), [
+  assert.deepEqual(requests.slice(16), [
     '/app/miotspec/prop/set', '/app/miotspec/prop/get', '/app/miotspec/prop/get',
   ])
   // A lagging check keeps the choice, and the control ready for another one,
@@ -207,13 +213,13 @@ test('the production browser bundle starts, signs in and signs out without persi
     response({ code: 0, result: [{ ...item, value: false }] })
   )
   power().click()
-  await waitFor(() => requests.length === 22)
+  await waitFor(() => requests.length === 21)
   assert.equal(power().getAttribute('aria-checked'), 'false')
   assert.equal(power().getAttribute('aria-disabled'), 'false')
-  await waitFor(() => requests.length === 23, 5000)
+  await waitFor(() => requests.length === 22, 5000)
   assert.equal(power().getAttribute('aria-checked'), 'false')
   assert.doesNotMatch(document.body.textContent, /Reported value|reports|differs/)
-  assert.deepEqual(requests.slice(20), [
+  assert.deepEqual(requests.slice(19), [
     '/app/miotspec/prop/set', '/app/miotspec/prop/get', '/app/miotspec/prop/get',
   ])
 
@@ -225,7 +231,7 @@ test('the production browser bundle starts, signs in and signs out without persi
   amount.value = '15'
   amount.dispatchEvent(new window.Event('input'))
   await waitFor(() => button('Confirm Brightness Up')?.disabled === false)
-  assert.equal(requests.length, 23)
+  assert.equal(requests.length, 22)
   replies.push(
     response({ code: 0, result: { did: lamp.did, miid: 0, siid: 2, aiid: 2, code: 0, out: [], exe_time: 24 } }),
     response({ code: 0, result: [{ ...item, value: true }] })
@@ -235,9 +241,9 @@ test('the production browser bundle starts, signs in and signs out without persi
   confirm.click()
   confirm.click()
   await waitFor(() => document.body.textContent.includes('Completion unconfirmed') &&
-    requests.length === 25 && power()?.getAttribute('aria-disabled') === 'false')
+    requests.length === 24 && power()?.getAttribute('aria-disabled') === 'false')
   assert.ok(document.activeElement === button('Brightness Up'))
-  assert.deepEqual(requests.slice(23), ['/app/miotspec/action', '/app/miotspec/prop/get'])
+  assert.deepEqual(requests.slice(22), ['/app/miotspec/action', '/app/miotspec/prop/get'])
   assert.doesNotMatch(document.body.textContent, /dummy-token|dummy.light.demo/)
   document.querySelector('dialog[open] [aria-label="Close"]').click()
   button('Sign out').click()
@@ -271,4 +277,6 @@ test('the production browser bundle starts, signs in and signs out without persi
   assert.deepEqual(requests.slice(before + 5), ['/app/home/rpc/d1', '/app/home/rpc/d1'])
   assert.doesNotMatch(document.body.innerText, /dummy-token|sample-token/)
   assert.equal(window.localStorage.length + window.sessionStorage.length, 0)
+  // Three sign-ins and all reads shared one check.
+  assert.equal(registryChecks, 1)
 })

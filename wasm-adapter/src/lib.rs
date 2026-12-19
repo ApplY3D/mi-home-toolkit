@@ -66,6 +66,9 @@ struct AttemptId {
 enum Command {
     FrontendReady,
     GetCountries,
+    PrepareCatalog,
+    CacheSize,
+    ClearCache,
     Login {
         attempt: AttemptId,
         email: String,
@@ -304,6 +307,17 @@ impl Browser {
                 }))
             }
             Command::GetCountries => output(&miio::COUNTRIES),
+            Command::PrepareCatalog => {
+                self.catalog.prepare(&BrowserTransport).await;
+                Ok(JsValue::UNDEFINED)
+            }
+            Command::CacheSize => output(&self.catalog.size().await.ok_or(RequestFailed)?),
+            Command::ClearCache => {
+                if !self.catalog.clear().await {
+                    return Err(RequestFailed);
+                }
+                Ok(JsValue::UNDEFINED)
+            }
             Command::Login {
                 attempt,
                 email,

@@ -2,7 +2,7 @@
 // Keep JSON as text so large integer bounds never pass through JS numbers.
 let retryAt = 0
 
-function transaction(key, limit, update) {
+function transaction(mode, run) {
   // A blocked database can stall every read and write in a lookup. After
   // one timeout, use memory for a minute before trying storage again.
   if (performance.now() < retryAt) return Promise.resolve()
@@ -34,25 +34,19 @@ function transaction(key, limit, update) {
       const db = open.result
       try {
         if (done) return
-        tx = db.transaction('records', update ? 'readwrite' : 'readonly')
+        tx = db.transaction('records', mode)
         const records = tx.objectStore('records')
-        const read = records.get(key)
         let value
         tx.onabort = fail
         tx.oncomplete = () => {
           clearTimeout(timer)
           resolve(value)
         }
-        read.onsuccess = () => {
+        const request = run.start(records)
+        request.onsuccess = () => {
           if (done) return
           try {
-            const text = read.result
-            if (typeof text === 'string' && text.length <= limit &&
-                new TextEncoder().encode(text).length <= limit) {
-              value = text
-            }
-            // Compare and replace in the same transaction across tabs.
-            if (update && update.previous === value) records.put(update.value, key)
+            value = run.finish(request.result, records)
           } catch {
             fail()
           }
@@ -66,10 +60,40 @@ function transaction(key, limit, update) {
   })
 }
 
+const bytes = (text) => new TextEncoder().encode(text).length
+
+const bounded = (text, limit) =>
+  typeof text === 'string' && text.length <= limit && bytes(text) <= limit ? text : undefined
+
 export function readRecord(key, limit) {
-  return transaction(key, limit)
+  return transaction('readonly', {
+    start: (records) => records.get(key),
+    finish: (text) => bounded(text, limit),
+  })
 }
 
+// Compare and replace in the same transaction across tabs.
 export function replaceRecord(key, limit, previous, value) {
-  return transaction(key, limit, { previous, value })
+  return transaction('readwrite', {
+    start: (records) => records.get(key),
+    finish(text, records) {
+      if (bounded(text, limit) === previous) records.put(value, key)
+    },
+  })
+}
+
+// Neither resolves to a value while storage is bypassed.
+export function measureRecords() {
+  return transaction('readonly', {
+    start: (records) => records.getAll(),
+    finish: (all) =>
+      all.reduce((total, text) => total + (typeof text === 'string' ? bytes(text) : 0), 0),
+  })
+}
+
+export function clearRecords() {
+  return transaction('readwrite', {
+    start: (records) => records.clear(),
+    finish: () => true,
+  })
 }

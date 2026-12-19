@@ -79,7 +79,9 @@ async fn signed_batch_keeps_service_local_keys_false_zero_choices_and_units() {
     assert_eq!(groups[1]["properties"][0]["state"]["value"], true);
     let requests = mi.transport.finish();
     assert_eq!(requests.len(), 4);
-    assert!(requests[1..3].iter().all(|r| r.headers.is_empty()));
+    assert!(requests[1..3]
+        .iter()
+        .all(|r| r.headers == [("Accept-Encoding".into(), "gzip".into())]));
     assert_request(
         &mi,
         &requests[3],

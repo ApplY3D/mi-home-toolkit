@@ -25,6 +25,22 @@ impl Store for FakeStore {
             records.insert(slot.number(), value);
         }
     }
+
+    async fn size(&self) -> Option<u64> {
+        Some(
+            self.0
+                .lock()
+                .unwrap()
+                .values()
+                .map(|v| v.len() as u64)
+                .sum(),
+        )
+    }
+
+    async fn clear(&self) -> bool {
+        self.0.lock().unwrap().clear();
+        true
+    }
 }
 
 impl FakeStore {
@@ -44,6 +60,112 @@ impl FakeStore {
         change(&mut record);
         *text = record.to_string();
     }
+}
+
+#[tokio::test]
+async fn preparing_shares_one_registry_check_with_the_first_controls() {
+    let (store, mi, target) = restored_lamp().await;
+    let before = mi.transport.count();
+    let catalog = store.open(1);
+    // A card joins the check, and the spec and device reads follow once.
+    mi.transport.append_response(response(200, INDEX));
+    mi.transport.append_response(response(200, SPEC));
+    mi.transport.append_response(response(200, ON));
+    let ((), view) = tokio::join!(
+        catalog.prepare(&mi.transport),
+        mi.read_properties(&catalog, "ru", &target, false, || true)
+    );
+    let view = serde_json::to_value(view.unwrap()).unwrap();
+    assert!(view.to_string().contains("\"ticket\""));
+    assert_eq!(mi.transport.count(), before + 3);
+    // Once verified in this process, preparing again sends nothing.
+    catalog.prepare(&mi.transport).await;
+    assert_eq!(mi.transport.count(), before + 3);
+    mi.transport.finish();
+}
+
+#[tokio::test]
+async fn a_failed_preparation_does_not_hold_back_the_first_lookup() {
+    for failure in [response(503, "unavailable"), response(200, "malformed")] {
+        let transport =
+            ScriptedTransport::new(vec![failure, response(200, INDEX), response(200, SPEC)]);
+        let catalog = FakeStore::default().open(0);
+        catalog.prepare(&transport).await;
+        assert_eq!(transport.count(), 1);
+        assert!(catalog
+            .lookup(&transport, MODEL, None)
+            .await
+            .unwrap()
+            .is_some());
+        transport.finish();
+    }
+}
+
+#[tokio::test]
+async fn clearing_removes_both_records_everywhere_and_ends_their_controls() {
+    let (store, mi, target) = restored_lamp().await;
+    let catalog = store.open(1);
+    for body in [INDEX, SPEC, ON] {
+        mi.transport.append_response(response(200, body));
+    }
+    let view = mi
+        .read_properties(&catalog, "ru", &target, false, || true)
+        .await
+        .unwrap();
+    let view = serde_json::to_value(view).unwrap();
+    let row = &view["services"][0]["properties"][0];
+    let ticket = row["control"]["ticket"].as_str().unwrap().to_owned();
+    let value = !row["state"]["value"].as_bool().unwrap();
+    assert!(catalog.size().await.unwrap() > 0);
+
+    assert!(catalog.clear().await);
+    assert_eq!(catalog.size().await, Some(0));
+    let before = mi.transport.count();
+    let change = serde_json::from_value(json!({
+        "target": {"did": "d1", "model": MODEL},
+        "siid": view["services"][0]["siid"], "piid": row["piid"],
+        "ticket": ticket, "value": value
+    }))
+    .unwrap();
+    let result = mi
+        .set_property(&catalog, "ru", &change, || true)
+        .await
+        .unwrap();
+    assert_eq!(serde_json::to_value(result).unwrap()["kind"], "Stale");
+    assert_eq!(mi.transport.count(), before);
+
+    // The next read downloads, checks and stores both again.
+    for body in [INDEX, SPEC, ON] {
+        mi.transport.append_response(response(200, body));
+    }
+    let view = mi
+        .read_properties(&catalog, "ru", &target, false, || true)
+        .await
+        .unwrap();
+    assert!(serde_json::to_string(&view).unwrap().contains("\"ticket\""));
+    assert!(catalog.size().await.unwrap() > 0);
+    mi.transport.finish();
+}
+
+#[tokio::test]
+async fn clearing_also_ends_an_outage_so_the_next_lookup_tries_again() {
+    let transport = ScriptedTransport::new(vec![
+        response(503, "unavailable"),
+        response(200, INDEX),
+        response(200, SPEC),
+    ]);
+    let catalog = FakeStore::default().open(0);
+    for _ in 0..2 {
+        assert!(catalog.lookup(&transport, MODEL, None).await.is_err());
+    }
+    assert_eq!(transport.count(), 1);
+    assert!(catalog.clear().await);
+    assert!(catalog
+        .lookup(&transport, MODEL, None)
+        .await
+        .unwrap()
+        .is_some());
+    transport.finish();
 }
 
 #[tokio::test]
@@ -1236,6 +1358,12 @@ async fn retry_joining_a_registry_outage_does_not_invalidate_restored_values() {
         }
         async fn replace(&self, slot: Slot, previous: Option<String>, value: String) {
             self.0.replace(slot, previous, value).await
+        }
+        async fn size(&self) -> Option<u64> {
+            self.0.size().await
+        }
+        async fn clear(&self) -> bool {
+            self.0.clear().await
         }
     }
     let mut catalog = Catalog::new(Slow(store.clone()));

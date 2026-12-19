@@ -3587,6 +3587,34 @@ describe('device cards', () => {
       expect(host.querySelector('app-shortcut-order')).not.toBeNull()
     })
 
+    it('reads again in place after the cache was cleared, and later if off screen', async () => {
+      const { host, fixture, settle, show } = await render()
+      const card = fixture.componentInstance.controls()!
+      const slider = () => host.querySelector<HTMLInputElement>('article input[type=range]')!
+      const before = slider()
+      const read = pending()
+      mi.getReadings.mockReturnValueOnce(read.promise)
+      card.reload()
+      await settle()
+      expect(mi.getReadings).toHaveBeenCalledTimes(2)
+      expect(slider()).toBe(before)
+      // The old ticket no longer works, so it must not be sent.
+      drag(slider(), 30)
+      await settle()
+      expect(mi.setProperty).not.toHaveBeenCalled()
+      expect(slider().value).toBe('64')
+      read.resolve(reading(70))
+      await expect.poll(() => slider().value).toBe('70')
+
+      show(false)
+      card.reload()
+      await settle()
+      expect(mi.getReadings).toHaveBeenCalledTimes(2)
+      show()
+      await settle()
+      expect(mi.getReadings).toHaveBeenCalledTimes(3)
+    })
+
     it('keeps the last controls inert while a replacement card reads, with no grant', async () => {
       const { host, find, settle, show } = await render()
       const read = pending()

@@ -2503,6 +2503,7 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "cookie_store 0.21.1",
+ "flate2",
  "getrandom 0.2.16",
  "gloo-timers",
  "hmac",

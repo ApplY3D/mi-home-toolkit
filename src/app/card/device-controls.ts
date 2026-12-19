@@ -217,6 +217,14 @@ export class DeviceControls {
     this.lanStamp = undefined
   }
 
+  // The data behind these grants is gone, e.g. after clearing the cache. Keep
+  // the view in place until the next read replaces it.
+  reload() {
+    this.retire()
+    this.unread = true
+    this.resume()
+  }
+
   // A sibling command can replace the client without replacing the account.
   // In-flight reads check the revision themselves before publishing.
   revisionChanged(revision?: number) {

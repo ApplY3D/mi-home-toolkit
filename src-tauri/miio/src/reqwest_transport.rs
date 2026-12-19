@@ -3,9 +3,10 @@ use crate::transport::{
 };
 use anyhow::anyhow;
 use cookie_store::{Cookie, CookieDomain};
+use flate2::read::GzDecoder;
 use reqwest::cookie::{CookieStore, Jar};
 use reqwest::{redirect, Client, Method, Url};
-use std::time::Duration;
+use std::{io::Read, time::Duration};
 
 impl CookieJar for Jar {
     fn add_cookie(&self, cookie: &str, url: &Url) {
@@ -31,7 +32,7 @@ impl CookieJar for Jar {
 /// whether to make another GET, even when the response contains a Location.
 #[derive(Clone)]
 pub struct ReqwestTransport {
-    client: Client,
+    pub(crate) client: Client,
 }
 
 impl ReqwestTransport {
@@ -111,6 +112,10 @@ impl HttpTransport for ReqwestTransport {
 
     async fn execute(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
         let limit = request.response_limit;
+        let gzip = request
+            .headers
+            .iter()
+            .any(|(name, value)| name == "Accept-Encoding" && value == "gzip");
         let response = self.prepare(request).send().await.map_err(|err| {
             if err.is_timeout() {
                 TransportError::Timeout
@@ -121,10 +126,40 @@ impl HttpTransport for ReqwestTransport {
             }
         })?;
         match limit {
-            Some(limit) => Self::receive_limited(response, limit).await,
+            Some(limit) => {
+                let mut response = Self::receive_limited(response, limit).await?;
+                if gzip {
+                    decode(&mut response, limit)?;
+                }
+                Ok(response)
+            }
             None => Self::receive(response).await,
         }
     }
+}
+
+// The checksum at the end also catches a body that was cut short.
+fn decode(response: &mut HttpResponse, limit: usize) -> Result<(), TransportError> {
+    let encoding = response
+        .headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-encoding"))
+        .map(|(_, value)| value.trim().to_ascii_lowercase());
+    match encoding.as_deref() {
+        None | Some("" | "identity") => return Ok(()),
+        Some("gzip") => {}
+        Some(_) => return Err(TransportError::Response),
+    }
+    let mut body = Vec::new();
+    GzDecoder::new(response.body.as_slice())
+        .take(limit as u64 + 1)
+        .read_to_end(&mut body)
+        .map_err(|_| TransportError::Response)?;
+    if body.len() > limit {
+        return Err(TransportError::Response);
+    }
+    response.body = body;
+    Ok(())
 }
 
 /// Install on every desktop log target. The cookie store logs non-Secure

@@ -1294,14 +1294,14 @@ async fn public_spec_is_unsigned_and_a_region_change_rejects_its_late_reply() {
     let (index, send) = app.next().await;
     assert_eq!(index.url, "https://miot-spec.org/miot-spec-v2/instances");
     assert_eq!(index.query, [("status".into(), "released".into())]);
-    assert!(index.headers.is_empty());
+    assert_eq!(index.headers, [("Accept-Encoding".into(), "gzip".into())]);
     let urn = "urn:miot-spec-v2:device:light:0000A001:dummy-demo:1";
     let catalog = json!({"instances":[{"model":"dummy.light.demo","version":1,"type":urn}]});
     assert!(send.send(response(&catalog.to_string())).is_ok());
     let (spec, send) = app.next().await;
     assert_eq!(spec.url, "https://miot-spec.org/miot-spec-v2/instance");
     assert_eq!(spec.query, [("type".into(), urn.into())]);
-    assert!(spec.headers.is_empty());
+    assert_eq!(spec.headers, index.headers);
     let next = app.state.set_country(id, "us".into()).await.unwrap();
     assert!(send.send(response(r#"{
         "type":"urn:miot-spec-v2:device:light:0000A001:dummy-demo:1",

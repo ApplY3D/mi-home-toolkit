@@ -117,7 +117,7 @@ async fn public_inspection_preserves_instance_ids_and_never_signs_or_replays_coo
             format!("https://miot-spec.org/miot-spec-v2/{path}")
         );
         assert_eq!(request.query, [(key.into(), value.into())]);
-        assert!(request.headers.is_empty());
+        assert_eq!(request.headers, [("Accept-Encoding".into(), "gzip".into())]);
         assert!(matches!(request.body, HttpBody::None));
         assert_eq!(request.response_limit, Some(limit));
     }

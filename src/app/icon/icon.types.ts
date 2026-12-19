@@ -9,3 +9,4 @@ export type Icon =
   | 'terminal'
   | 'lan'
   | 'server'
+  | 'settings'

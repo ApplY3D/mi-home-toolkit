@@ -1,3 +1,4 @@
+mod compression;
 mod cookies;
 mod devices;
 mod e2e_happy_path;

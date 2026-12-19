@@ -12,6 +12,10 @@ extern "C" {
         previous: Option<String>,
         value: String,
     ) -> Result<(), JsValue>;
+    #[wasm_bindgen(catch)]
+    async fn measureRecords() -> Result<JsValue, JsValue>;
+    #[wasm_bindgen(catch)]
+    async fn clearRecords() -> Result<JsValue, JsValue>;
 }
 
 pub struct IndexedDb;
@@ -26,5 +30,13 @@ impl Store for IndexedDb {
 
     async fn replace(&self, slot: Slot, previous: Option<String>, value: String) {
         let _ = replaceRecord(slot.number(), slot.limit(), previous, value).await;
+    }
+
+    async fn size(&self) -> Option<u64> {
+        Some(measureRecords().await.ok()?.as_f64()? as u64)
+    }
+
+    async fn clear(&self) -> bool {
+        clearRecords().await.is_ok_and(|cleared| cleared == true)
     }
 }

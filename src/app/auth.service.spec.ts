@@ -6,7 +6,9 @@ import { clearMocks, mockIPC } from '@tauri-apps/api/mocks'
 import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from 'vitest'
 import { loggedInGuardWithRedirect } from './app.routes'
 import { AuthService, Prompt } from './auth.service'
+import { DeviceControls } from './card/device-controls'
 import { Layouts } from './card/layouts'
+import { formatBytes } from './dialogs/settings-dialog/settings-dialog.component'
 import type { QrProgress } from './platform/types'
 import { MiService } from './mi.service'
 import { DevicesPageComponent } from './pages/devices-page.component'
@@ -33,6 +35,8 @@ describe('desktop sign-in and devices', () => {
   let queries: QueryClient
   let navigate: Mock<Router['navigateByUrl']>
   let ipc: Mock<Parameters<typeof mockIPC>[0]>
+  // Fire and forget, so it stays out of each test's scripted replies.
+  let prepare: Mock<() => unknown>
 
   const dispatch: Parameters<typeof mockIPC>[0] = async (command, args) => {
     const session = auth.session()
@@ -54,7 +58,9 @@ describe('desktop sign-in and devices', () => {
     // Card visibility and command-specific read counts are exercised in device.component.spec.
     vi.spyOn(MiService.prototype, 'getReadings').mockResolvedValue({ kind: 'Unsupported' })
     ipc = vi.fn()
+    prepare = vi.fn()
     mockIPC((command, args) => {
+      if (command === 'prepare_catalog') return prepare()
       if (command === 'frontend_ready') return { frontend: 7, session: null, accounts: [] }
       if (command === 'get_countries')
         return [
@@ -1346,6 +1352,7 @@ describe('desktop sign-in and devices', () => {
         return { frontend: 8, session: null, accounts: [saved], restore, warning: false }
       if (name === 'get_countries') return [['us', 'USA']]
       if (name === 'saved_accounts') return [saved]
+      if (name === 'prepare_catalog') return prepare()
       return dispatch(name, args)
     })
     return auth.init()
@@ -1727,6 +1734,118 @@ describe('desktop sign-in and devices', () => {
       expect(auth.takeLanSetup(auth.session()!.id)).toBe(false)
     })
   }
+
+  it('checks the public catalog during a restore or after sign-in, never when signed out', async () => {
+    expect(prepare).not.toHaveBeenCalled()
+    const restore = pending<Session>()
+    ipc.mockReturnValue(restore.promise)
+    prepare.mockRejectedValue({ kind: 'RequestFailed' })
+    const restored = auth.restore('saved')
+    await expect.poll(() => prepare.mock.calls.length).toBe(1)
+    restore.reject({ kind: 'RestoreFailed' })
+    await restored
+    expect(prepare).toHaveBeenCalledTimes(1)
+    // Its own failure is never shown.
+    expect(auth.notice()).toContain('Could not verify this account')
+
+    const login = pending<Session>()
+    ipc.mockReset().mockReturnValueOnce(login.promise)
+    const signedIn = auth.login(credentials)
+    await Promise.resolve()
+    expect(prepare).toHaveBeenCalledTimes(1)
+    // It does not hold up the device list.
+    prepare.mockReturnValue(new Promise(() => {}))
+    login.resolve(first)
+    await signedIn
+    expect(prepare).toHaveBeenCalledTimes(2)
+    expect(navigate).toHaveBeenCalledWith('/devices')
+    await auth.logout()
+    expect(prepare).toHaveBeenCalledTimes(2)
+  })
+
+  describe('settings', () => {
+    const setup = async () => {
+      const session = { ...first, account: null, warning: false }
+      auth.session.set(session)
+      let size: unknown = 2_345_678
+      let clear: unknown
+      ipc.mockImplementation((name) => {
+        if (name === 'get_devices')
+          return [{ did: '1', name: 'Desk lamp', model: 'dummy', isOnline: true }]
+        if (name === 'cache_size') return size
+        if (name === 'clear_cache') return clear
+        throw new Error('Unexpected ' + name)
+      })
+      const fixture = TestBed.createComponent(DevicesPageComponent)
+      const page: HTMLElement = fixture.nativeElement
+      await expect.poll(() => page.textContent).toContain('Desk lamp')
+      const calls = (name: string) => ipc.mock.calls.filter(([c]) => c === name).length
+      expect(calls('cache_size')).toBe(0)
+      page.querySelector<HTMLButtonElement>('header [aria-label=Settings]')!.click()
+      await fixture.whenStable()
+      const dialog = page.querySelector<HTMLDialogElement>('app-settings-dialog dialog')!
+      expect(dialog.open).toBe(true)
+      return {
+        fixture,
+        session,
+        dialog,
+        calls,
+        clear: button(dialog, 'Clear cache'),
+        reply: (next: { size?: unknown; clear?: unknown }) => {
+          if ('size' in next) size = next.size
+          if ('clear' in next) clear = next.clear
+        },
+      }
+    }
+
+    it('shows the measured size and clears only after a click, then reads visible cards again', async () => {
+      const { fixture, session, dialog, calls, clear, reply } = await setup()
+      await expect.poll(() => dialog.textContent).toContain('2.3 MB')
+      expect(calls('clear_cache')).toBe(0)
+      const reload = vi.spyOn(DeviceControls.prototype, 'reload')
+      const layouts = { ...localStorage }
+      const clearing = pending<void>()
+      reply({ clear: clearing.promise })
+      clear.click()
+      clear.click()
+      await fixture.whenStable()
+      expect(calls('clear_cache')).toBe(1)
+      expect(reload).not.toHaveBeenCalled()
+      reply({ size: 0 })
+      clearing.resolve()
+      await expect.poll(() => dialog.textContent).toContain('0 B')
+      await fixture.whenStable()
+      expect(reload).toHaveBeenCalledTimes(1)
+      expect(clear.getAttribute('aria-disabled')).toBe('true')
+      clear.click()
+      expect(calls('clear_cache')).toBe(1)
+      expect({ ...localStorage }).toEqual(layouts)
+      expect(auth.session()).toEqual(session)
+      button(dialog, '✕').click()
+      await fixture.whenStable()
+      expect(dialog.open).toBe(false)
+    })
+
+    it('never shows a failed clear or an unreadable size as empty', async () => {
+      const { fixture, dialog, clear, reply } = await setup()
+      await expect.poll(() => dialog.textContent).toContain('2.3 MB')
+      reply({ clear: Promise.reject({ kind: 'RequestFailed' }), size: 1_200 })
+      clear.click()
+      await expect.poll(() => dialog.textContent).toContain('Could not clear the cache')
+      expect(dialog.textContent).toContain('1 KB')
+      reply({ size: Promise.reject({ kind: 'RequestFailed' }), clear: undefined })
+      clear.click()
+      await expect.poll(() => dialog.textContent).toContain('Size unavailable')
+      await fixture.whenStable()
+      expect(dialog.textContent).not.toContain('Could not clear')
+    })
+
+    it('formats sizes without calling a partly full cache empty', () => {
+      expect([0, 1, 999, 1000, 999_499, 999_500, 2_100_000].map(formatBytes)).toEqual([
+        '0 B', '1 B', '999 B', '1 KB', '999 KB', '1.0 MB', '2.1 MB',
+      ])
+    })
+  })
 
   describe('a rejected password', () => {
     const typed = ' pass word '

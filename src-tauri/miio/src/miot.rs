@@ -277,6 +277,63 @@ impl<S: Store> Catalog<S> {
         }
     }
 
+    async fn initialize_index(&self) {
+        self.index
+            .initialize(async {
+                let mut record = self.read::<Index>(Slot::INDEX).await?;
+                record.data = record.data.validate().ok()?;
+                Some(record)
+            })
+            .await;
+    }
+
+    async fn load_index(&self, transport: &impl HttpTransport) -> Result<Record<Index>, Failure> {
+        self.refresh(Slot::INDEX, &self.index, async {
+            let request = HttpRequest::get(INSTANCES).query("status", "released");
+            let body = fetch(transport, request, INDEX_LIMIT).await?;
+            let index: Index = serde_json::from_slice(&body).map_err(|_| Failure::Transient)?;
+            index.validate()
+        })
+        .await
+    }
+
+    /// Make the registry check that the first controls need, before any card
+    /// asks for it. Later lookups join this request instead of repeating it.
+    pub async fn prepare(&self, transport: &impl HttpTransport) {
+        self.initialize_index().await;
+        let now = self.now();
+        let ready = self
+            .index
+            .get(
+                Lookup::Controls,
+                || self.now(),
+                |record, retry| {
+                    !retry && !record.retry && record.verified && record.fresh(now, INDEX_TTL)
+                },
+                self.load_index(transport),
+            )
+            .await;
+        // Nobody asked for this check, so its failure must not delay the first
+        // real lookup.
+        if !matches!(ready, Ok((_, false))) {
+            self.index.allow_retry();
+        }
+    }
+
+    /// Bytes of downloaded catalog data in storage.
+    pub async fn size(&self) -> Option<u64> {
+        self.store.size().await
+    }
+
+    /// Remove all downloaded catalog data. Controls based on it end here too,
+    /// and the next lookup downloads and checks what it needs.
+    pub async fn clear(&self) -> bool {
+        self.index.clear();
+        self.specs.clear();
+        *self.last_miss.lock().unwrap() = None;
+        self.store.clear().await
+    }
+
     pub async fn lookup(
         &self,
         transport: &impl HttpTransport,
@@ -324,20 +381,8 @@ impl<S: Store> Catalog<S> {
             return Ok(None);
         }
         let registry = &self.index;
-        registry
-            .initialize(async {
-                let mut record = self.read::<Index>(Slot::INDEX).await?;
-                record.data = record.data.validate().ok()?;
-                Some(record)
-            })
-            .await;
+        self.initialize_index().await;
         let now = self.now();
-        let load = self.refresh(Slot::INDEX, registry, async {
-            let request = HttpRequest::get(INSTANCES).query("status", "released");
-            let body = fetch(transport, request, INDEX_LIMIT).await?;
-            let index: Index = serde_json::from_slice(&body).map_err(|_| Failure::Transient)?;
-            index.validate()
-        });
         let (index, registry_stale) = registry
             .get(
                 mode,
@@ -356,7 +401,7 @@ impl<S: Store> Catalog<S> {
                         || record.fresh(now, HOUR)
                         || !self.check_miss(now)
                 },
-                load,
+                self.load_index(transport),
             )
             .await?;
         let Some(release) = index.data.resolve(model, hint)? else {
@@ -459,10 +504,17 @@ fn parse_spec(body: &[u8], expected: &str) -> Result<Specification, Failure> {
 
 async fn fetch(
     transport: &impl HttpTransport,
-    mut request: HttpRequest,
+    request: HttpRequest,
     limit: usize,
 ) -> Result<Vec<u8>, Failure> {
-    request.response_limit = Some(limit);
+    // The registry is about 2 MB of repetitive JSON. A browser negotiates
+    // compression itself. The limit applies to the decoded body.
+    #[cfg(not(target_arch = "wasm32"))]
+    let request = request.header("Accept-Encoding", "gzip");
+    let request = HttpRequest {
+        response_limit: Some(limit),
+        ..request
+    };
     // HTTP errors, interrupted/oversized reads and unexpected response
     // formats do not establish anything about the published identity.
     let response = transport

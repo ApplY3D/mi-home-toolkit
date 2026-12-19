@@ -77,6 +77,7 @@ export class AuthService {
     if (startup.warning) this.accounts.set(startup.accounts)
     else this.setAccounts(startup.accounts)
     this.replaceSession(startup.session)
+    if (startup.session) this.prepareCatalog()
     if (startup.warning) {
       this.notice.set(
         'Could not load saved accounts. You can still sign in with a password.'
@@ -92,6 +93,12 @@ export class AuthService {
     ) {
       void this.restore(startup.restore)
     }
+  }
+
+  // Check the public device catalog while sign-in and the device list are still
+  // loading. A failure only means that the first card checks it instead.
+  private prepareCatalog() {
+    command('prepare_catalog').catch(() => {})
   }
 
   countryName(code: string) {
@@ -225,10 +232,9 @@ export class AuthService {
   restore(accountId: string) {
     const attempt = this.begin()
     this.restoring.set(accountId)
-    return this.signIn(
-      attempt,
-      command<Session>('restore_account', { attempt, accountId })
-    )
+    const result = command<Session>('restore_account', { attempt, accountId })
+    this.prepareCatalog()
+    return this.signIn(attempt, result)
   }
 
   private async signIn(
@@ -269,6 +275,7 @@ export class AuthService {
     // QR preferences may change during scanning. Only the winning attempt
     // can hand setup to the next device list, never a restore or late approval.
     this.resetAttempt()
+    this.prepareCatalog()
     await this.switchSession(session, setupLan?.())
     if (this.sequence === attempt.sequence && this.session()?.id === session.id)
       await this.router.navigateByUrl('/devices')
