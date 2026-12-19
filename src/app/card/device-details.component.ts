@@ -15,7 +15,7 @@ import { platform } from '../platform/platform'
 import { specUrl } from '../platform/spec-url'
 import type { Readings } from '../types'
 import type { DeviceControls } from './device-controls'
-import { format } from './device-view'
+import { answersAtHome, format } from './device-view'
 import { LanControlComponent } from './lan-control.component'
 
 const flags = ['read', 'write', 'notify']
@@ -29,12 +29,14 @@ export function accessKey(access: string[] | undefined) {
   }
 }
 
-// Only copy model codes and numeric firmware versions, even when Device info
-// can display more. Never include report payloads, device names or identifiers.
-const modelCode = /^(?=.*[a-z])[a-z0-9]{1,20}(?:\.[a-z0-9][a-z0-9_-]{0,19}){2}$/i
-const firmwareVersion = /^v?\d{1,3}\.\d{1,3}\.\d{1,4}(?:_\d{1,6})?$/
+// Diagnostics contain only fixed labels and counts, never inventory or report strings.
+function count(value?: number) {
+  return value && Number.isSafeInteger(value) && value > 0 ? value : 0
+}
+
 const results = new Set<Readings['kind']>([
   'Available',
+  'ReadFailed',
   'Busy',
   'NoSpec',
   'Unsupported',
@@ -86,10 +88,23 @@ export class DeviceDetailsComponent {
   format = format
   accessKey = accessKey
   copyStatus = signal('')
+  localNote = computed(() => {
+    const card = this.card()
+    if (!platform.supportsLocalLights || card.group || card.local() === 'Active') return ''
+    if (card.localIssue()) return card.localIssue()
+    if (!answersAtHome(card.device)) return 'Not eligible for local control.'
+    if (card.readings()?.kind === 'LanOnly')
+      return 'Local access unavailable. Refresh the device list.'
+    return 'Eligible for a local check.'
+  })
+  private coverage = computed(() => {
+    const data = this.card().readings()
+    return data?.kind === 'Available' || data?.kind === 'Offline' ? data : null
+  })
+  omitted = computed(() => count(this.coverage()?.omitted))
+  unavailable = computed(() => count(this.coverage()?.unavailableActions))
   summary = computed(() => {
     const card = this.card()
-    const { model } = card.device
-    const version = this.firmware()
     const report = card.readings()
     const available = report?.kind === 'Available' ? report : null
     const control = !platform.supportsLocalLights
@@ -97,25 +112,24 @@ export class DeviceDetailsComponent {
       : card.lanOnly
         ? 'LAN only'
         : 'Auto'
-    let route = 'Unknown'
-    if (available) {
-      if (available.local === 'Active' && platform.supportsLocalLights) route = 'Local (miIO)'
-      else if (!card.lanOnly && available.local === 'Standby')
-        route = 'Xiaomi Cloud (local unavailable)'
-      else if (!card.lanOnly && available.local === undefined) route = 'Xiaomi Cloud'
+    const lines = [`Control: ${control}`]
+    if (card.answered()) {
+      if (available?.local === 'Active' && platform.supportsLocalLights)
+        lines.push('Last route: Local (miIO)')
+      else if (!card.lanOnly) lines.push('Last route: Xiaomi Cloud')
     }
-    const lines = [
-      `Model: ${typeof model === 'string' && modelCode.test(model) ? model : 'Unknown'}`,
-    ]
-    if (version && firmwareVersion.test(version)) lines.push(`Firmware: ${version}`)
-    lines.push(
-      `Control: ${control}`,
-      `Last route: ${route}`,
-      `Result: ${report && results.has(report.kind) ? report.kind : 'Unknown'}`
-    )
+    const result =
+      report === null ? 'ReadFailed' : report && results.has(report.kind) ? report.kind : 'Unknown'
+    lines.push(`Result: ${result}`)
+    if (card.localIssue()) lines.push(card.localIssue())
+    if (available && !card.answered()) lines.push(card.status())
+    if (available?.batchFailed) lines.push('Cloud batch failed')
+    if (available && card.cloudOffline()) lines.push('Offline fields')
     if (card.stale()) lines.push('Settings: Stale')
     if (available?.verifySpec === true) lines.push('Spec: Unverified')
-    if (available?.truncated === true) lines.push('Truncated: Yes')
+    if (this.omitted()) lines.push(`Omitted fields: ${this.omitted()}`)
+    else if (available?.truncated === true) lines.push('Truncated: Yes')
+    if (this.unavailable()) lines.push(`Unavailable actions: ${this.unavailable()}`)
     return lines.join('\n')
   })
   summaryCopy = linkedSignal({

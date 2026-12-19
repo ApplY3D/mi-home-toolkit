@@ -84,6 +84,33 @@ async function mount() {
   return { page, cards, read, send, full, one, raw, reveal, click, info, refresh, fixture }
 }
 
+it.each([5, 6])(
+  'resolves a list error only for a current full reply racing a card refresh (v%s)',
+  async (version) => {
+    const { full, one, refresh, page, cards, fixture } = await mount()
+    const alert = () => page.querySelector('main > [role=alert]')?.textContent
+    const reload = () =>
+      page.querySelector<HTMLButtonElement>('[aria-label="Refresh devices"]')!.click()
+    full.mockRejectedValueOnce({ kind: 'RequestFailed' })
+    reload()
+    await expect.poll(alert).toContain('Unable')
+    let finish!: (v: unknown) => void
+    full.mockReturnValueOnce(new Promise((resolve) => (finish = resolve)))
+    const rows = [{ ...refreshed, name: 'New' }, hall]
+    one.mockResolvedValueOnce(list(rows, 0, 6))
+    refresh(0)
+    reload()
+    await expect.poll(() => cards()[0].textContent).toContain('New')
+    expect(alert()).toContain('Unable')
+    finish(list(version === 6 ? rows : [desk, hall], 0, version))
+    await expect.poll(() => queries.isFetching()).toBe(0)
+    await fixture.whenStable()
+    if (version === 6) expect(alert()).toBeUndefined()
+    else expect(alert()).toContain('Unable')
+    expect(cards()[0].textContent).toContain('New')
+  }
+)
+
 it('reveals only the latest reference after card refresh, Switch account and Return to devices', async () => {
   const { cards, one, full, reveal, click, info, refresh } = await mount()
   const rows = () => queries.getQueryData<(typeof desk)[]>(['devices', 1])!
@@ -248,4 +275,141 @@ it('keeps Device info open without a revealed token after a sibling renews the i
   expect(dialog.textContent).toContain('Reveal')
   await click('Reveal')
   expect(reveal).toHaveBeenLastCalledWith(expect.objectContaining({ tokenRef: refreshed.tokenRef }))
+})
+
+it.each([false, true])(
+  'retains a list error until full verification, renewal=%s',
+  async (renewal) => {
+    const { full, one, refresh, page, cards, fixture } = await mount()
+    const alert = () => page.querySelector('main > [role=alert]')?.textContent
+    const reload = () =>
+      page.querySelector<HTMLButtonElement>('[aria-label="Refresh devices"]')!.click()
+    const age = () => queries.getQueryState(['devices', 1])?.dataUpdatedAt
+    const original = age()
+    full.mockRejectedValueOnce({ kind: 'RequestFailed' })
+    reload()
+    await expect.poll(alert).toContain('Unable to load devices')
+    one.mockResolvedValueOnce(
+      list([{ ...desk, name: 'Updated', rowRef: 'target', tokenRef: 'target' }, hall], 0, 2)
+    )
+    refresh(0)
+    await expect.poll(() => cards()[0].textContent).toContain('Updated')
+    await fixture.whenStable()
+    expect(age()).toBe(original)
+    expect(alert()).toContain('Unable to load devices')
+    if (renewal) {
+      one.mockResolvedValueOnce(renewed)
+      refresh(1)
+    } else {
+      full.mockResolvedValueOnce(list([{ ...desk, name: 'Renamed', rowRef: 'e' }, hall], 0, 3))
+      reload()
+    }
+    await expect.poll(() => cards()[0].textContent).toContain('Renamed')
+    await expect.poll(alert).toBeUndefined()
+    expect(age()).toBeGreaterThan(original!)
+  }
+)
+
+async function draft() {
+  const mounted = await mount()
+  const { info, click, page } = mounted
+  await info()
+  await click('Send raw command')
+  const dialog = page.querySelector<HTMLDialogElement>('app-execute-command-dialog dialog')!
+  const method = dialog.querySelector('input')!
+  const params = dialog.querySelector('textarea')!
+  method.value = 'get_prop'
+  params.value = '["power"]'
+  for (const input of [method, params]) input.dispatchEvent(new Event('input'))
+  return { ...mounted, dialog, method, params }
+}
+
+it('keeps raw text for review after a list refresh without granting a send', async () => {
+  const { dialog, method, params, full, raw, page, fixture, info, click, one } = await draft()
+  full.mockResolvedValueOnce(list([refreshed, { ...hall, rowRef: 'd' }], 0, 2))
+  page.querySelector<HTMLButtonElement>('[aria-label="Refresh devices"]')!.click()
+  await expect.poll(() => queries.getQueryData<Device[]>(['devices', 1])?.[0].rowRef).toBe('c')
+  await fixture.whenStable()
+  expect(dialog.open).toBe(true)
+  expect([method.value, params.value]).toEqual(['get_prop', '["power"]'])
+  expect(dialog.querySelector('[role=status]')?.textContent).toContain('Reopen')
+  expect(dialog.querySelector('[type=submit]')?.getAttribute('aria-disabled')).toBe('true')
+  method.form!.requestSubmit()
+  await fixture.whenStable()
+  expect(raw).not.toHaveBeenCalled()
+  dialog.close()
+  await fixture.whenStable()
+  await info()
+  await click('Send raw command')
+  expect([method.value, params.value]).toEqual(['', ''])
+  method.value = 'get_status'
+  method.dispatchEvent(new Event('input'))
+  raw.mockResolvedValueOnce({ session: initial, result: { Ok: [] } })
+  one.mockResolvedValueOnce(list([{ ...desk, rowRef: 'e' }, hall], 0, 3))
+  method.form!.requestSubmit()
+  await fixture.whenStable()
+  expect(raw).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({
+      raw: expect.objectContaining({ rowRef: 'c', revision: 0 }),
+      method: 'get_status',
+    })
+  )
+})
+
+it.each([
+  ['removed', [hall]],
+  ['ambiguous', [refreshed, { ...refreshed, rowRef: 'd' }]],
+  ['offline', [{ ...refreshed, isOnline: false }]],
+  ['model', [{ ...refreshed, model: 'different' }]],
+  ['specification', [{ ...refreshed, spec_type: 'changed' }]],
+  ['owner', [{ ...refreshed, uid: 7 }]],
+  ['hardware', [{ ...refreshed, mac: '02:00:00:00:00:01' }]],
+  ['group', [{ ...refreshed, pid: '17' }]],
+  ['parent', [{ ...refreshed, parent_id: 'other' }]],
+] as const)('discards a raw draft when the target changes (%s)', async (_, rows) => {
+  const { dialog, method, params, full, raw } = await draft()
+  full.mockResolvedValueOnce(list([...rows], 0, 2))
+  await TestBed.inject(MiService).getDevices()
+  await expect.poll(() => dialog.open).toBe(false)
+  expect([method.value, params.value]).toEqual(['', ''])
+  method.form!.requestSubmit()
+  expect(raw).not.toHaveBeenCalled()
+})
+
+it.each([{ account: 'new' }, { profile: 'other' }, { country: 'us' }])(
+  'retires a raw draft on a session scope change %o',
+  async (change) => {
+    const { dialog, method, params, raw } = await draft()
+    TestBed.inject(AuthService).session.set({ ...initial, ...change })
+    method.form!.requestSubmit()
+    await expect.poll(() => dialog.open).toBe(false)
+    expect([method.value, params.value]).toEqual(['', ''])
+    expect(raw).not.toHaveBeenCalled()
+  }
+)
+
+it('leaves no raw draft in a new sign-in', async () => {
+  const { dialog, method, raw, fixture, page } = await draft()
+  TestBed.inject(AuthService).session.set(null)
+  method.form!.requestSubmit()
+  await fixture.whenStable()
+  expect(dialog.isConnected).toBe(false)
+  expect(page.querySelector('app-execute-command-dialog')).toBeNull()
+  expect(raw).not.toHaveBeenCalled()
+})
+
+it('keeps the interruption result and never repeats a raw command after renewal', async () => {
+  const { dialog, method, raw, fixture, one } = await draft()
+  raw.mockResolvedValueOnce({
+    ...list([refreshed, { ...hall, rowRef: 'd' }], 1),
+    result: { Err: { kind: 'CommandInterrupted' } },
+  })
+  method.form!.requestSubmit()
+  const result = dialog.querySelectorAll('textarea')[1]
+  await expect.poll(() => result.value).toContain('Check the device before trying again')
+  expect(dialog.open).toBe(true)
+  method.form!.requestSubmit()
+  await fixture.whenStable()
+  expect(raw).toHaveBeenCalledTimes(1)
+  expect(one).not.toHaveBeenCalled()
 })

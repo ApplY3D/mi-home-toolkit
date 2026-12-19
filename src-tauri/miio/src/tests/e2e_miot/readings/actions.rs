@@ -518,6 +518,7 @@ async fn playback_hints_follow_verified_signatures_not_positions_or_labels() {
     let snapshot = read(&mi, &Catalog::default()).await.unwrap();
     let actions = snapshot["services"][0]["actions"].as_array().unwrap();
     assert_eq!(actions.len(), 2);
+    assert_eq!(snapshot["unavailableActions"], 1);
     assert_eq!(actions[0]["playback"], "previous");
     assert_eq!(actions[1]["playback"], "play");
     assert_eq!(mi.transport.finish().len(), 3);

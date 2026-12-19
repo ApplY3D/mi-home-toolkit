@@ -252,6 +252,7 @@ impl Inventory {
 #[serde(tag = "kind")]
 pub enum Readings {
     Busy,
+    ReadFailed,
     NoSpec,
     Unsupported,
     Offline,
@@ -265,9 +266,23 @@ pub enum Readings {
         #[serde(skip_serializing_if = "Vec::is_empty")]
         lights: Vec<LightReading>,
         truncated: bool,
+        #[serde(skip_serializing_if = "is_zero")]
+        omitted: usize,
+        #[serde(rename = "batchFailed", skip_serializing_if = "std::ops::Not::not")]
+        batch_failed: bool,
+        #[serde(rename = "unavailableActions", skip_serializing_if = "is_zero")]
+        unavailable_actions: usize,
         #[serde(rename = "verifySpec")]
         verify_spec: bool,
     },
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+fn action_count(spec: &super::Specification) -> usize {
+    spec.services.iter().map(|s| s.actions.len()).sum()
 }
 
 #[derive(Serialize)]
@@ -556,7 +571,7 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
         }
 
         let mut plan = spec.map(|s| read_plan(s, group)).unwrap_or_default();
-        let truncated = plan.len() > MAX_PROPERTIES;
+        let omitted = plan.len().saturating_sub(MAX_PROPERTIES);
         plan.truncate(MAX_PROPERTIES);
         let mut services: Vec<ReadingService> = Vec::new();
         let mut batch_failed = false;
@@ -646,11 +661,20 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
                 return Ok(Readings::Stale);
             }
         }
+        let unavailable_actions = if group {
+            0
+        } else {
+            spec.map_or(0, action_count)
+                .saturating_sub(services.iter().map(|s| s.actions.len()).sum())
+        };
         Ok(Readings::Available {
             lights,
             verify_spec,
             services,
-            truncated,
+            truncated: omitted > 0,
+            omitted,
+            batch_failed,
+            unavailable_actions,
         })
     }
 

@@ -9,7 +9,7 @@ const URN: &str = "urn:miot-spec-v2:device:fan:0000A005:example-fan:1";
 const PEER: &str = "example.fan.peer";
 const PEER_URN: &str = "urn:miot-spec-v2:device:fan:0000A005:example-peer:1";
 
-pub(super) fn catalog(request: &HttpRequest) -> Value {
+pub(super) fn catalog(request: &HttpRequest, extra_fields: u32) -> Value {
     if request.url.ends_with("/instances") {
         return json!({"instances":[
             {"model":MODEL,"version":1,"type":URN},
@@ -21,13 +21,21 @@ pub(super) fn catalog(request: &HttpRequest) -> Value {
         return json!({"type":PEER_URN,"services":[{"iid":2,"type":"urn:miot-spec-v2:service:fan:00007808:example-peer:1",
             "properties":[{"iid":1,"type":"urn:miot-spec-v2:property:on:00000006:example-peer:1","format":"bool","access":["read"]}]}]});
     }
-    json!({"type":URN,"services":[{"iid":7,"type":"urn:miot-spec-v2:service:fan:00007808:example-fan:1",
+    let mut spec = json!({"type":URN,"services":[{"iid":7,"type":"urn:miot-spec-v2:service:fan:00007808:example-fan:1",
     "properties":[
         {"iid":4,"type":"urn:miot-spec-v2:property:on:00000006:example-fan:1",
         "description":"Power","format":"bool","access":["read","write"]},
         {"iid":9,"type":"urn:miot-spec-v2:property:fan-level:00000016:example-fan:1",
         "description":"Fan Level","format":"uint8","access":["read","write"],"value-range":[1,4,1]}
-    ]}]})
+    ]}]});
+    let fields = spec["services"][0]["properties"].as_array_mut().unwrap();
+    for i in 0..extra_fields {
+        fields.push(json!({
+            "iid":100+i,"type":format!("urn:example-spec:property:counter-{i}:000000AB"),
+            "format":"uint8","access":["read"]
+        }));
+    }
+    spec
 }
 
 pub(super) fn rows(speed: u32) -> Value {
@@ -273,7 +281,7 @@ async fn only_a_failed_connection_offers_a_fresh_cloud_route() {
     *rig.home.reachable.lock().unwrap() = false;
     assert_eq!(rig.speed(&view, 2).await["kind"], "Unsent");
     let cloud = rig.status().await;
-    assert_eq!(cloud["local"], "Standby");
+    assert_eq!(cloud["local"], "Cooldown");
     assert!(!cloud.to_string().contains("local-"));
     assert_eq!(rig.home.connects(), 2);
     assert_eq!(rig.cloud.lock().unwrap().calls, 1);
@@ -358,6 +366,88 @@ async fn another_cards_catalog_outage_keeps_verified_lan_reads_and_preflight() {
                     .count(),
                 2
             );
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_cloud_fallback_preserves_the_local_attempt() {
+    let rig = Rig::fan(false).await;
+    *rig.home.reachable.lock().unwrap() = false;
+    rig.cloud.lock().unwrap().batches.push_back(Value::Null);
+    assert_eq!(
+        rig.status().await,
+        json!({"kind":"ReadFailed","local":"Standby"})
+    );
+    assert_eq!(rig.calls(), 1);
+    assert_eq!(rig.home.connects(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn desktop_reports_skips_omissions_and_incomplete_cloud_batches_separately() {
+    for (count, fault) in [
+        (14, ""),
+        (15, ""),
+        (70, ""),
+        (71, ""),
+        (71, "late"),
+        (15, "offline"),
+        (15, "all"),
+    ] {
+        let rig = Rig::fan(false).await;
+        *rig.home.reachable.lock().unwrap() = false;
+        let mut fields = rows(1).as_array().unwrap().clone();
+        for i in 0..count - 2 {
+            fields.push(json!({"did":DID,"siid":7,"piid":100+i,"code":0,"value":1}));
+        }
+        for (i, row) in fields.iter_mut().enumerate() {
+            if fault == "all" || (fault == "offline" && i == 0) {
+                row["code"] = json!(-700000011);
+            }
+        }
+        {
+            let mut cloud = rig.cloud.lock().unwrap();
+            cloud.extra_fields = count - 2;
+            cloud.batches = fields[..fields.len().min(70)]
+                .chunks(14)
+                .map(|batch| json!(batch))
+                .collect();
+            if fault == "late" {
+                cloud.batches[1] = Value::Null;
+            }
+        }
+        let report = rig.status().await;
+        let props = report["services"][0]["properties"].as_array().unwrap();
+        assert_eq!(props.len(), fields.len().min(70));
+        assert_eq!(
+            report["omitted"].as_u64().unwrap_or(0),
+            u64::from(count.saturating_sub(70))
+        );
+        assert_eq!(report["batchFailed"] == true, fault == "late");
+        assert_eq!(
+            rig.calls(),
+            if fault == "late" {
+                2
+            } else {
+                props.len().div_ceil(14)
+            }
+        );
+        if count > 18 {
+            assert_eq!(report["local"], json!({"Skipped":"TooManyProperties"}));
+            assert_eq!(rig.home.connects(), 0);
+        } else {
+            assert_eq!(report["local"], "Standby");
+            assert_eq!(rig.home.connects(), 1);
+        }
+        assert_eq!(
+            props[0]["state"]["kind"],
+            if fault == "all" { "Offline" } else { "Value" }
+        );
+        if fault == "offline" {
+            assert_eq!(props[1]["state"]["kind"], "Offline");
+        }
+        if !fault.is_empty() {
+            assert!(!report.to_string().contains("ticket"));
         }
     }
 }

@@ -134,6 +134,9 @@ export class AuthService {
     if (this.supportsSavedAccounts) this.layouts.keep(accounts.map((a) => a.profile))
   }
 
+  // Publishing a single card marks the query successful. Keep a list error
+  // visible until an accepted inventory verifies all rows.
+  listRefreshFailed = signal(false)
   private inventory?: { revision: number; version: number }
 
   // A late reply from a detached card can still update the list, but only
@@ -146,15 +149,20 @@ export class AuthService {
     const active = this.session()
     if (!active || active.id !== session.id || active.revision > session.revision) return
     const last = this.inventory
-    if (last && last.revision === session.revision && last.version >= version) return
+    if (last && last.revision === session.revision && last.version >= version) {
+      // A card may have published this same snapshot before the full reply.
+      if (!single && last.version === version) this.listRefreshFailed.set(false)
+      return
+    }
     this.inventory = { revision: session.revision, version }
     const key = ['devices', session.id]
     // A single-card refresh says nothing about the age of sibling rows.
     // A renewal, even from a card, verifies the complete inventory.
-    const updatedAt =
-      single && session.revision === active.revision
-        ? (this.queries.getQueryState(key)?.dataUpdatedAt ?? 0)
-        : undefined
+    const partial = single && session.revision === active.revision
+    const state = this.queries.getQueryState(key)
+    if (!partial) this.listRefreshFailed.set(false)
+    else if (state?.status === 'error') this.listRefreshFailed.set(true)
+    const updatedAt = partial ? (state?.dataUpdatedAt ?? 0) : undefined
     this.queries.setQueryData<Device[]>(
       key,
       (previous) => {
@@ -176,6 +184,7 @@ export class AuthService {
     if (!sameSignIn) this.layouts.begin(session?.profile ?? null)
     this.session.set(session)
     this.inventory = undefined
+    this.listRefreshFailed.set(false)
     this.queries.clear()
     if (session?.warning) {
       this.notice.set(saveWarning)

@@ -1778,6 +1778,39 @@ test('missing and unreadable releases give distinct results without private traf
   assert.equal(calls.length, 7)
 })
 
+for (const count of [14, 15, 70, 71]) {
+  test(`report boundaries with ${count} properties`, async (t) => {
+    const properties = Array.from({ length: count }, (_, i) => ({ ...spec.services[0].properties[0], iid: i + 1 }))
+    const batches = Array.from({ length: Math.ceil(Math.min(count, 70) / 14) }, (_, i) =>
+      response({ code: 0, result: properties.slice(14 * i, 14 * (i + 1)).map(p => ({ ...reading, piid: p.iid })) }))
+    const { invoke, login } = await fixture(t, sign(), direct(), token(), inventory(lamp),
+      response(index), response({ ...spec, services: [{ ...spec.services[0], properties }] }), ...batches)
+    const { id: sessionId } = await login().result
+    await invoke('get_devices', { sessionId })
+    const report = await invoke('get_readings', { sessionId, target, refreshSpec: false })
+    assert.equal(report.omitted ?? 0, Math.max(0, count - 70))
+    assert.equal(report.truncated, count > 70)
+    assert.ok(!report.batchFailed)
+    const rows = report.services[0].properties
+    assert.equal(rows.length, Math.min(count, 70))
+    assert.ok(rows.every(row => row.state.value === 75))
+  })
+}
+
+for (const all of [false, true]) {
+  test(`offline sibling leaves no tickets, all offline=${all}`, async (t) => {
+    const properties = [spec.services[0].properties[0], { ...spec.services[0].properties[0], iid: 4 }]
+    const { invoke, login } = await fixture(t, sign(), direct(), token(), inventory(lamp),
+      response(index), response({ ...spec, services: [{ ...spec.services[0], properties }] }),
+      response({ code: 0, result: [{ ...reading, code: all ? -700000011 : 0 }, { ...reading, piid: 4, code: -700000011 }] }))
+    const { id: sessionId } = await login().result
+    await invoke('get_devices', { sessionId })
+    const report = await invoke('get_readings', { sessionId, target, refreshSpec: false })
+    assert.deepEqual(report.services[0].properties.map(p => p.state.kind), [all ? 'Offline' : 'Value', 'Offline'])
+    assert.ok(!JSON.stringify(report).includes('ticket'))
+  })
+}
+
 for (const failure of ['transport', 'expiry', 'region']) {
   test(`a second batch ${failure} failure stops the snapshot`, async (t) => {
     const properties = Array.from({ length: 42 }, (_, i) => ({ ...spec.services[0].properties[0], iid: i + 1 }))
@@ -1802,7 +1835,11 @@ for (const failure of ['transport', 'expiry', 'region']) {
       await rejects(snapshot, 'StaleSession')
     } else {
       late.reject(new Error('offline'))
-      const rows = (await snapshot).services[0].properties
+      const report = await snapshot
+      assert.equal(report.batchFailed, true)
+      assert.equal(report.truncated, false)
+      assert.ok(!JSON.stringify(report).includes('ticket'))
+      const rows = report.services[0].properties
       assert.equal(rows.length, 42)
       assert.equal(rows[2].state.value, 75)
       assert.ok(rows.slice(14).every(row => row.state.kind === 'Unavailable'))

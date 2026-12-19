@@ -521,6 +521,7 @@ describe('desktop sign-in and devices', () => {
       .poll(() => document.querySelector('app-execute-command-dialog dialog[open]') !== null)
       .toBe(true)
     expect(document.querySelectorAll('dialog[open]')).toHaveLength(1)
+    expect(document.querySelector('app-execute-command-dialog dialog[open]')!.textContent).toContain('Xiaomi Cloud')
   }
 
   async function renderLamp(device = lamp) {
@@ -1912,18 +1913,28 @@ describe('desktop sign-in and devices', () => {
     return { fixture, page, dialog, pendingWrite }
   }
 
-  for (const [count, changed] of [[1, false], [3, false], [3, true]] as const) {
+  for (const [count, changed, sibling] of [
+    [1, false, null], [3, false, null], [3, true, null],
+    [1, false, 'supported'], [1, false, 'unsupported'],
+  ] as const) {
     const outcome = changed ? 'retires setup for a different target' : 'keeps the LAN outcome'
-    it(`${outcome} on verification renewal, light count ${count}`, async () => {
+    it(`${outcome} on verification renewal, lights ${count}, offline sibling ${sibling}`, async () => {
       ipc.mockResolvedValueOnce(first)
-      await auth.login(credentials, () => true)
+      await auth.login(credentials, () => !sibling)
+      if (sibling) {
+        vi.stubGlobal('IntersectionObserver', undefined)
+        vi.mocked(MiService.prototype.getReadings).mockImplementation(async (device) =>
+          device.did === '1' ? { kind: 'Offline' } : { kind: 'Unsupported' }
+        )
+      }
       const initial = auth.session()!
       const renewed = { ...initial, revision: 1 }
       const inventory = (revision: number) => ({
         version: 1,
-        devices: Array.from({ length: count }, (_, i) => ({
+        devices: Array.from({ length: count + Number(!!sibling) }, (_, i) => ({
           ...light,
           did: String(i),
+          lanControl: i < count || sibling === 'supported',
           rowRef: 'row' + i + revision,
           tokenRef: 'token' + i + revision,
           spec_type: changed && i === 2 && revision ? 'different' : light.spec_type,
@@ -1931,6 +1942,7 @@ describe('desktop sign-in and devices', () => {
       })
       const writes = vi.fn()
       mockIPC((cmd, args) => {
+        if (cmd === 'cache_size') return 0
         if (cmd === 'get_devices')
           return { session: initial, inventory: inventory(0), result: { Ok: null } }
         if (cmd === 'read_lan_control')
@@ -1950,6 +1962,14 @@ describe('desktop sign-in and devices', () => {
       })
       const fixture = TestBed.createComponent(DevicesPageComponent)
       const page: HTMLElement = fixture.nativeElement
+      if (sibling) {
+        try {
+          await expect.poll(() => page.textContent).toContain('1 of 2 online')
+          ;(await openSettings(page, fixture)).click()
+        } finally {
+          vi.unstubAllGlobals()
+        }
+      }
       const label = 'Turn on for ' + count + (count === 1 ? ' light' : ' lights')
       await expect.poll(() => !!button(page, label)).toBe(true)
       const dialog = page.querySelector<HTMLDialogElement>('app-lan-setup dialog')!

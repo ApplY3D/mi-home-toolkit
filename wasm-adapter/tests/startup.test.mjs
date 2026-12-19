@@ -85,6 +85,8 @@ test('the production browser bundle starts, signs in and signs out without persi
   const setup = () => document.querySelector('input[aria-describedby="setup-tip"]')
   assert.equal(document.querySelectorAll('input[type=checkbox]').length, 1)
   assert.equal(setup().checked, false)
+  assert.match(document.body.textContent, /trusted proxy at http:\/\/localhost:1304/)
+  assert.match(document.body.textContent, /Yeelight LAN control via Xiaomi Cloud/)
   assert.doesNotMatch(document.body.innerText, /Remember me|Saved accounts/)
   assert.deepEqual([requests.length, registryChecks], [0, 0])
 

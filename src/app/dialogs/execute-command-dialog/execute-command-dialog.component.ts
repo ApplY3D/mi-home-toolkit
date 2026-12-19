@@ -3,17 +3,15 @@ import {
   Component,
   computed,
   effect,
-  untracked,
   DestroyRef,
   inject,
   input,
-  linkedSignal,
-  model,
   output,
   signal,
 } from '@angular/core'
 import { FormBuilder, ReactiveFormsModule } from '@angular/forms'
 import { CommandError } from '../../command'
+import { identity } from '../../card/read-queue'
 import { isGroup } from '../../card/device-view'
 import type { Device, ReadingService } from '../../types'
 import { MiService } from '../../mi.service'
@@ -28,12 +26,12 @@ import { DialogDirective } from '../dialog.directive'
       class="modal not-open:hidden"
       aria-labelledby="command-title"
       app-dialog
-      [visible]="!!device()"
+      [visible]="!!draft()"
       (onClose)="close()"
       (close)="!dialog.open && reset()"
     >
       @let busy = reply()?.status === 'pending';
-      @let waiting = pendingDevices().includes(device()?.did ?? '');
+      @let waiting = pendingDevices().includes(draft()?.did ?? '');
       <form
         class="modal-box"
         [formGroup]="form"
@@ -47,7 +45,8 @@ import { DialogDirective } from '../dialog.directive'
           </h2>
         </div>
         <p class="alert alert-warning">
-          Raw commands can change settings or make the device stop responding.
+          Raw commands go through Xiaomi Cloud. They can change settings or make the device stop
+          responding.
         </p>
         <label class="field">
           Method
@@ -59,7 +58,7 @@ import { DialogDirective } from '../dialog.directive'
             formControlName="method"
             class="input font-mono"
             autocomplete="off"
-            [readonly]="busy"
+            [readonly]="busy || retired()"
           />
         </label>
         <label class="field">
@@ -69,7 +68,7 @@ import { DialogDirective } from '../dialog.directive'
             formControlName="params"
             [attr.aria-invalid]="invalidJson()"
             (input)="invalidJson.set(false)"
-            [readonly]="busy"
+            [readonly]="busy || retired()"
             spellcheck="false"
             autocorrect="off"
           ></textarea>
@@ -79,7 +78,7 @@ import { DialogDirective } from '../dialog.directive'
             >Enter valid JSON for the command parameters.</span
           >
         }
-        @if (example(); as sample) {
+        @if (!retired() && example(); as sample) {
           <div class="flex flex-wrap items-center gap-2">
             <span class="secondary">Example</span>
             <button
@@ -106,7 +105,9 @@ import { DialogDirective } from '../dialog.directive'
         @if (waiting && !busy) {
           <p role="status" class="text-sm">A previous command for this device is still pending.</p>
         }
-        @if (device() && blocked() && !waiting) {
+        @if (retired() && !waiting) {
+          <p role="status">Device refreshed. Copy any text you need. Reopen to send a command.</p>
+        } @else if (draft() && blocked() && !waiting) {
           <p role="status">Device updating or changed. Reopen to send another command.</p>
         }
         <div class="sheet-actions">
@@ -114,8 +115,8 @@ import { DialogDirective } from '../dialog.directive'
           <button
             class="btn btn-primary"
             type="submit"
-            [disabled]="form.invalid"
-            [attr.aria-disabled]="waiting || blocked()"
+            [disabled]="form.invalid || retired()"
+            [attr.aria-disabled]="waiting || retired() || blocked()"
             [attr.aria-busy]="busy"
           >
             @if (busy) {
@@ -131,7 +132,13 @@ import { DialogDirective } from '../dialog.directive'
   imports: [IconComponent, DialogDirective, ReactiveFormsModule],
 })
 export class ExecuteCommandDialogComponent {
-  device = model<Device | null>(null)
+  device = input<Device | null>()
+  draft = signal<{
+    did: string
+    scope: string
+    revision: number
+    original: WeakSet<Device>
+  } | null>(null)
   services = input<ReadingService[]>()
   invalidJson = signal(false)
   example = computed(() => {
@@ -149,17 +156,57 @@ export class ExecuteCommandDialogComponent {
     }
   })
   blocked = input(false)
-  private revision = computed(
-    () => this.device() && untracked(() => this.miService.auth.session()?.revision)
-  )
+  private scope(device: Device) {
+    const session = this.miService.auth.session()
+    return JSON.stringify([
+      session?.id,
+      session?.country,
+      session?.account,
+      session?.profile,
+      identity(device),
+      device.uid,
+      device.mac,
+      device.parent_model,
+      device.shareFlag,
+      device.name,
+    ])
+  }
+
+  open(device: Device) {
+    const session = this.miService.auth.session()
+    if (this.draft() || !session || !this.miService.currentRow(device) || isGroup(device)) return
+    // Remember exact row membership without retaining its token or references.
+    this.draft.set({
+      did: device.did,
+      scope: this.scope(device),
+      revision: session.revision,
+      original: new WeakSet([device]),
+    })
+  }
+
+  retired = computed(() => {
+    const draft = this.draft()
+    const device = this.device()
+    return (
+      !!draft &&
+      (!device ||
+        !draft.original.has(device) ||
+        draft.revision !== this.miService.auth.session()?.revision)
+    )
+  })
 
   constructor() {
+    this.destroyRef.onDestroy(() => this.reset())
     effect(() => {
+      const draft = this.draft()
+      if (!draft) return
       const device = this.device()
-      if (!device || this.reply()) return
       if (
-        this.revision() !== this.miService.auth.session()?.revision ||
-        (this.blocked() && !this.miService.currentRow(device))
+        !device?.rowRef ||
+        !device.isOnline ||
+        this.miService.auth.lanOnly() ||
+        draft.scope !== this.scope(device) ||
+        (!this.reply() && draft.revision !== this.miService.auth.session()?.revision)
       )
         this.reset()
     })
@@ -174,10 +221,7 @@ export class ExecuteCommandDialogComponent {
     params: '',
   })
 
-  reply = linkedSignal({
-    source: this.device,
-    computation: (): { status: 'pending' | 'error' | 'success'; text: string } | null => null,
-  })
+  reply = signal<{ status: 'pending' | 'error' | 'success'; text: string } | null>(null)
 
   // A native close can dismiss the form but cannot cancel an in-flight command.
   pendingDevices = signal<string[]>([])
@@ -187,22 +231,26 @@ export class ExecuteCommandDialogComponent {
   }
 
   reset() {
-    if (!this.device()) return
+    if (!this.draft()) return
     this.invalidJson.set(false)
     this.form.reset()
     this.reply.set(null)
-    this.device.set(null)
+    this.draft.set(null)
   }
 
   async executeCommand() {
     const device = this.device()
     const { method, params } = this.form.value
-    const revision = this.revision()
+    const draft = this.draft()
+    const revision = draft?.revision
     if (
       !device?.did ||
+      !draft ||
+      this.retired() ||
+      draft.scope !== this.scope(device) ||
+      this.miService.auth.lanOnly() ||
       !this.miService.currentRow(device) ||
       revision == null ||
-      revision !== this.miService.auth.session()?.revision ||
       isGroup(device) ||
       !method?.trim() ||
       this.blocked() ||
@@ -233,6 +281,6 @@ export class ExecuteCommandDialogComponent {
     } finally {
       this.pendingDevices.update((ids) => ids.filter((id) => id !== device.did))
     }
-    this.completed.emit()
+    if (!this.retired() && this.miService.currentRow(device)) this.completed.emit()
   }
 }

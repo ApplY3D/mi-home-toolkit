@@ -135,18 +135,43 @@ export type LightReading = {
   inactive?: boolean
 }
 
+export type LocalSkip =
+  | 'NoSpec'
+  | 'SpecUnavailable'
+  | 'Unverified'
+  | 'CloudActions'
+  | 'CloudLight'
+  | 'NoProperties'
+  | 'TooManyProperties'
+  | 'Text'
+  | 'NoDisplay'
+
+type LocalFallback = 'Standby' | 'Cooldown' | { Skipped: LocalSkip }
+
 export type Readings =
   | {
-      kind: 'Busy' | 'NoSpec' | 'Unsupported' | 'Offline' | 'Stale' | 'SpecUnavailable' | 'Renewed'
+      local?: LocalFallback
+      kind:
+        | 'ReadFailed'
+        | 'Busy'
+        | 'NoSpec'
+        | 'Unsupported'
+        | 'Stale'
+        | 'SpecUnavailable'
+        | 'Renewed'
     }
+  // All-offline reports keep counts but no property rows or grants.
+  | { kind: 'Offline'; local?: LocalFallback; omitted?: number; unavailableActions?: number }
   // Only local control is allowed, and this device did not answer that way.
-  | { kind: 'LanOnly'; local?: 'Standby' }
+  | { kind: 'LanOnly'; local?: LocalFallback }
   | {
       kind: 'Available'
       truncated: boolean
       verifySpec: boolean
-      // A bulb that can be, is, or currently isn't controlled at home.
-      local?: 'Active' | 'Standby'
+      omitted?: number
+      batchFailed?: boolean
+      unavailableActions?: number
+      local?: 'Active' | LocalFallback
       services: ReadingService[]
       lights?: LightReading[]
     }

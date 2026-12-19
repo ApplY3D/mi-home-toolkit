@@ -46,6 +46,20 @@ impl Selection {
 
 pub struct Plan(Selection);
 
+/// The first rule that prevented a local read. Never include catalog data.
+#[derive(Debug, Serialize, PartialEq)]
+pub enum Skip {
+    NoSpec,
+    SpecUnavailable,
+    Unverified,
+    CloudActions,
+    CloudLight,
+    NoProperties,
+    TooManyProperties,
+    Text,
+    NoDisplay,
+}
+
 impl<S: Store> Catalog<S> {
     pub async fn local_plan(
         &self,
@@ -54,8 +68,20 @@ impl<S: Store> Catalog<S> {
         retry: bool,
         only: bool,
     ) -> Option<Plan> {
+        self.check_local_plan(transport, target, retry, only)
+            .await
+            .ok()
+    }
+
+    pub async fn check_local_plan(
+        &self,
+        transport: &impl HttpTransport,
+        target: &ReadTarget,
+        retry: bool,
+        only: bool,
+    ) -> Result<Plan, Skip> {
         if target.legacy_light() || !target.miot_candidate() {
-            return None;
+            return Err(Skip::NoSpec);
         }
         let mode = if retry && only {
             Lookup::RetryLocal
@@ -67,25 +93,34 @@ impl<S: Store> Catalog<S> {
         let selection = self
             .select(transport, &target.model, target.spec_type.as_deref(), mode)
             .await
-            .ok()??;
+            .map_err(|_| Skip::SpecUnavailable)?
+            .ok_or(Skip::NoSpec)?;
         let spec = &selection.record.data.spec;
         // Stay on the cloud when switching would lose an action or a
         // separately mapped Yeelight control.
-        if !selection.local_eligible(self, target)
-            || (!only
-                && (actions::supported(spec) || !yeelight::lights(target, Some(spec)).is_empty()))
-        {
-            return None;
+        if !selection.local_eligible(self, target) {
+            return Err(Skip::Unverified);
+        }
+        if !only && actions::supported(spec) {
+            return Err(Skip::CloudActions);
+        }
+        if !only && !yeelight::lights(target, Some(spec)).is_empty() {
+            return Err(Skip::CloudLight);
         }
         let plan = read_plan(spec, false);
-        if plan.is_empty()
-            || plan.len() > MAX_BATCHES * BATCH_SIZE
-            || plan.iter().any(|(_, p)| p.format == "string")
-            || !plan.iter().any(|(s, p)| display_hint(spec, s, p).is_some())
-        {
-            return None;
+        if plan.is_empty() {
+            return Err(Skip::NoProperties);
         }
-        Some(Plan(selection))
+        if plan.len() > MAX_BATCHES * BATCH_SIZE {
+            return Err(Skip::TooManyProperties);
+        }
+        if plan.iter().any(|(_, p)| p.format == "string") {
+            return Err(Skip::Text);
+        }
+        if !plan.iter().any(|(s, p)| display_hint(spec, s, p).is_some()) {
+            return Err(Skip::NoDisplay);
+        }
+        Ok(Plan(selection))
     }
 }
 
@@ -155,6 +190,9 @@ impl Plan {
                 services,
                 lights: vec![],
                 truncated: false,
+                omitted: 0,
+                batch_failed: false,
+                unavailable_actions: action_count(&self.0.record.data.spec),
                 verify_spec: false,
             },
             view,

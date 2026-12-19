@@ -1,15 +1,7 @@
 //! Prefer verified local miIO. Only Auto can fall back to a cloud read.
 use super::*;
-use crate::lan::Access;
+use crate::lan::{Access, Local};
 use miio::miot::{ActionResult, Change, Invocation, LightChange, WriteResult};
-
-#[derive(Serialize)]
-pub enum Local {
-    /// No verified local answer this time.
-    Standby,
-    /// The device itself answered.
-    Active,
-}
 
 #[derive(Serialize)]
 pub struct Report {
@@ -73,10 +65,10 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
             self.lan.forget(&target.did);
             match self
                 .catalog
-                .local_plan(&self.transport, target, refresh_spec, self.lan.only())
+                .check_local_plan(&self.transport, target, refresh_spec, self.lan.only())
                 .await
             {
-                Some(plan) => {
+                Ok(plan) => {
                     self.lan
                         .read_properties(
                             &access,
@@ -88,24 +80,35 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
                         )
                         .await
                 }
-                None => None,
+                Err(reason) => Err(Local::Skipped(reason)),
             }
         };
         if self.access(id, target)?.as_ref() != Some(&access) {
             return Ok(cloud(Readings::Stale));
         }
-        if let Some(readings) = local {
-            let state = self.inner.lock().unwrap();
-            state.session(id)?.client.retire_cloud_view(target);
-            return Ok(Report::active(readings));
-        }
+        let failure = match local {
+            Ok(readings) => {
+                let state = self.inner.lock().unwrap();
+                state.session(id)?.client.retire_cloud_view(target);
+                return Ok(Report::active(readings));
+            }
+            Err(failure) => failure,
+        };
         // A generic local attempt already performed the requested catalog refresh.
-        let readings = self
+        let readings = match self
             .get_readings(id, target, refresh_spec && target.legacy_light())
-            .await?;
+            .await
+        {
+            // Keep the local outcome even when the cloud fallback fails.
+            Err(CommandError::RequestFailed) if current() => Readings::ReadFailed,
+            other => other?,
+        };
+        if matches!(readings, Readings::Stale | Readings::Renewed) {
+            return Ok(cloud(readings));
+        }
         Ok(Report {
             readings,
-            local: Some(Local::Standby),
+            local: Some(failure),
         })
     }
 

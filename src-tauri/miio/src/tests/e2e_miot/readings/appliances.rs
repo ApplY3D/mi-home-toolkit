@@ -441,10 +441,16 @@ async fn larger_devices_keep_the_complete_eighteen_field_lan_limit() {
             }));
         }
         let (mi, catalog, t) = fixture(&spec).await;
-        let plan = catalog.local_plan(&mi.transport, &t, false, true).await;
-        assert_eq!(plan.is_some(), count == 18);
-        if let Some(p) = plan {
-            assert_eq!(p.batches(&t).len(), 3);
+        let plan = catalog
+            .check_local_plan(&mi.transport, &t, false, true)
+            .await;
+        if count == 18 {
+            assert_eq!(plan.unwrap().batches(&t).len(), 3);
+        } else {
+            assert_eq!(
+                plan.err(),
+                Some(crate::miot::local::Skip::TooManyProperties)
+            );
         }
         mi.transport.finish();
     }
