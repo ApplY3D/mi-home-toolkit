@@ -562,9 +562,12 @@ export class PropertyControlComponent {
     // At home, choosing a remembered color or warmth again switches to it.
     const recall = !choice && remembered(this.field())
     if (value === (choice?.value ?? state.value) && !recall) {
-      // The light stores this color but shows white. It ignores the same value.
-      if (this.field().idle)
-        this.card().message.set(this.title() + ' · Already stored. Choose another color to switch.')
+      if (this.field().idle || this.field().storedWarmth) {
+        const setting = this.field().storedWarmth ? 'temperature' : 'color'
+        this.card().message.set(
+          this.title() + ' · Already stored. Choose another ' + setting + ' to switch.'
+        )
+      }
       return false
     }
     if (domain.kind === 'Toggle') {

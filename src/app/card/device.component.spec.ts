@@ -844,6 +844,94 @@ describe('device cards', () => {
       expect(host.textContent).toContain('not sent')
     })
 
+    it.each(['Unavailable', 'Unsupported', 'changed', 'renamed', 'offline', 'truncated'])(
+      'checks the unreadable middle relay before sending Right (%s)',
+      async (kind) => {
+        const middle = kind === 'Unsupported' ? 'Unsupported' : 'Unavailable'
+        const updated = kind === 'changed' ? 'Unsupported' : kind === 'offline' ? 'Offline' : middle
+        const wall = (fresh: boolean) => ({
+          ...available,
+          ...(kind === 'truncated' && { truncated: true, omitted: 1 }),
+          services: ['Left', 'Middle', 'Right'].map((label, i) => ({
+            siid: i + 2,
+            label: fresh && kind === 'renamed' && i === 1 ? 'Other' : label,
+            properties: [
+              {
+                ...power,
+                hint: 'Relay',
+                state: i !== 1 ? value(i === 0 && !fresh) : { kind: fresh ? updated : middle },
+                control: i === 1 ? undefined : { ...toggle, ticket: label + (fresh ? '2' : '1') },
+              },
+            ],
+          })),
+        })
+        mi.getReadings.mockResolvedValueOnce(wall(false)).mockResolvedValue(wall(true))
+        const first = pending()
+        mi.setProperty.mockReturnValueOnce(first.promise).mockResolvedValue({ kind: 'Rejected' })
+        const { open, find, settle, host } = await render(device)
+        await open()
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+        find('dialog [aria-label="Left"]').click()
+        await settle()
+        find('dialog [aria-label="Right"]').click()
+        first.resolve(matched(false, ''))
+        await vi.advanceTimersByTimeAsync(0)
+        await settle()
+        const expected = [[device, 2, 1, 'Left1', false]]
+        if (kind === 'Unavailable' || kind === 'Unsupported')
+          expected.push([device, 4, 1, 'Right2', true])
+        else expect(host.textContent).toContain('not sent')
+        expect(mi.setProperty.mock.calls).toEqual(expected)
+      }
+    )
+
+    it.each(['stable settings', 'mode', 'power', 'changed mode'])(
+      'checks queued speed with a missing indicator and %s',
+      async (missing) => {
+        const report = (fresh: boolean) => {
+          const view = purifier(fresh && missing === 'changed mode' ? 0 : 1, fresh ? 'new' : 'old')
+          const properties = view.services[0].properties.map((row) => {
+            if (row.hint.toLowerCase() === missing)
+              return { ...row, state: { kind: 'Unsupported' }, control: undefined }
+            return row.hint === 'Speed' && fresh ? { ...row, state: value(2) } : row
+          })
+          return {
+            ...view,
+            services: [
+              { ...view.services[0], properties },
+              {
+                ...indicator,
+                properties: [
+                  {
+                    ...indicator.properties[0],
+                    state: { kind: 'Unsupported' },
+                    control: undefined,
+                  },
+                ],
+              },
+            ],
+          }
+        }
+        mi.getReadings.mockResolvedValueOnce(report(false)).mockResolvedValue(report(true))
+        const first = pending()
+        mi.setProperty.mockReturnValueOnce(first.promise).mockResolvedValue({ kind: 'Rejected' })
+        const { host, settle } = await render(device)
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+        for (const speed of [2, 3]) {
+          press(slider(host))
+          change(slider(host), String(speed))
+          await settle()
+        }
+        first.resolve(matched(2, ''))
+        await vi.advanceTimersByTimeAsync(0)
+        await settle()
+        const expected = [[device, 2, 5, 'old', 2]]
+        if (missing === 'stable settings') expected.push([device, 2, 5, 'new', 3])
+        else expect(host.textContent).toContain('not sent')
+        expect(mi.setProperty.mock.calls).toEqual(expected)
+      }
+    )
+
     it('keeps an explicitly chosen independent relay usable while another is unconfirmed', async () => {
       const wall = (ticket: string) => ({
         ...available,
@@ -4583,6 +4671,21 @@ describe('device cards', () => {
         expect(slider().value).toBe('50')
       })
 
+      it('reports the unsent return when the earlier change never appears', async () => {
+        const first = pending()
+        mi.setProperty.mockReturnValueOnce(first.promise)
+        const { host, slider, settle } = await choose('pointer', 50)
+        drag(slider(), 64)
+        mi.getReadings.mockResolvedValue(reading(64))
+        first.resolve(differs(64))
+        await settle()
+        await vi.advanceTimersByTimeAsync(20000)
+        await settle()
+        expect(sent()).toEqual([[2, 'level', 50]])
+        expect(host.textContent).toContain('Last change not sent')
+        expect(host.textContent).toContain('unconfirmed')
+      })
+
       it('returns to the first value only once the report shows the sent one', async () => {
         const first = pending()
         mi.setProperty.mockReturnValueOnce(first.promise)
@@ -4808,6 +4911,180 @@ describe('device cards', () => {
         await expect.poll(sent).toEqual([[1, 'switch', false]])
       })
     })
+
+    const lightReport = (mode: string, kelvin: number, ticket: string) => ({
+      ...available,
+      services: [
+        {
+          ...light,
+          properties: [
+            { ...power, state: value(true) },
+            { ...brightness, control: { ...range, ticket: 'level-' + ticket } },
+            {
+              ...warmth,
+              state: value(kelvin),
+              control: { ticket, domain: { kind: 'Range', min: 1700, max: 6500, step: 1 } },
+            },
+            {
+              piid: 5,
+              hint: 'Mode',
+              label: 'Mode',
+              format: 'uint8',
+              state: value(mode === 'Color' ? 1 : mode === 'Day' ? 2 : 3, mode),
+            },
+          ],
+        },
+      ],
+    })
+
+    it.each(['stable', 'mode changed', 'incomplete'])(
+      'checks queued warmth with a LAN-only text omission (%s)',
+      async (result) => {
+        mi.auth.lanOnly.set(true)
+        try {
+          const device = {
+            ...bulb,
+            model: 'example.light.wifi',
+            localControl: true,
+            lanControl: false,
+          }
+          const plan = { local: 'Active', truncated: true, omitted: 1, omittedText: 1 }
+          const old = {
+            ...lightReport(result === 'mode changed' ? 'Color' : 'Day', 4000, 'old'),
+            ...plan,
+          }
+          const fresh = {
+            ...lightReport('Day', 2700, 'fresh'),
+            ...plan,
+            batchFailed: result === 'incomplete',
+          }
+          mi.getReadings.mockResolvedValueOnce(old).mockResolvedValue(fresh)
+          const first = pending()
+          mi.setProperty.mockReturnValueOnce(first.promise).mockResolvedValue({ kind: 'Rejected' })
+          const { open, button, settle, fixture } = await render(device)
+          await open()
+          vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+          button('2700 K').click()
+          await settle()
+          button('5000 K').click()
+          // A separate read can return a partial report. Even stray tickets must be ignored.
+          first.resolve(
+            result === 'incomplete' ? matched(2700, '') : { ...matched(2700, ''), view: fresh }
+          )
+          await vi.advanceTimersByTimeAsync(0)
+          await settle()
+          const card = fixture.componentInstance.controls()!
+          const expected = [[device, 2, 3, 'old', 2700]]
+          if (result === 'stable') expected.push([device, 2, 3, 'fresh', 5000])
+          else expect(card.message()).toContain('not sent')
+          expect(mi.setProperty.mock.calls).toEqual(expected)
+          if (result === 'incomplete') {
+            expect(card.incomplete()).toContain('Local read incomplete')
+            expect(card.onCard()).toHaveLength(0)
+            card.bulbChanged()
+            await vi.advanceTimersByTimeAsync(31_000)
+            expect(mi.getReadings).toHaveBeenCalledTimes(2)
+          }
+        } finally {
+          mi.auth.lanOnly.set(false)
+        }
+      }
+    )
+
+    it.each(['Color', 'Day'])(
+      'explains a stored cloud warmth only in color mode (%s)',
+      async (mode) => {
+        mi.getReadings.mockResolvedValue({
+          ...lightReport(mode, 4000, 'first'),
+          lights: snapshot.lights,
+        })
+        mi.setProperty.mockResolvedValue({ kind: 'Rejected' })
+        const { open, button, settle } = await render()
+        const panel = await open()
+        button('4000 K').click()
+        await settle()
+        expect(mi.setProperty).not.toHaveBeenCalled()
+        expect(mi.setLight).not.toHaveBeenCalled()
+        expect(panel.textContent?.includes('Choose another temperature')).toBe(mode === 'Color')
+        button('5000 K').click()
+        expect(mi.setProperty).toHaveBeenCalledExactlyOnceWith(bulb, 2, 3, 'first', 5000)
+      }
+    )
+
+    it.each([
+      ['Active', 'Day', 5000, true],
+      ['Active', 'Day', 20, true],
+      ['Standby', 'Day', 5000, true],
+      ['Standby', 'Day', 20, true],
+      ['Active', 'Night', 5000, false],
+      ['Active', 'sibling', 5000, false],
+      ['Active', 'other route', 5000, false],
+      ['Active', 'no proof', 5000, false],
+      ['Active', 'off', 5000, false],
+      ['Active', 'two modes', 5000, false],
+      ['Active', 'wrong service', 5000, false],
+      ['Active', 'no grant', 5000, false],
+      ['Active', 'from night', 5000, true],
+    ] as const)(
+      'checks the mode after warmth on %s, %s, next %i',
+      async (local, mode, next, allowed) => {
+        const device = {
+          ...bulb,
+          model: 'example.light.wifi',
+          localControl: true,
+          lanControl: false,
+        }
+        const before = {
+          ...lightReport(mode === 'from night' ? 'Night' : 'Color', 4000, 'old'),
+          local,
+        }
+        const after = {
+          ...lightReport(
+            mode === 'Night' ? mode : 'Day',
+            mode === 'no proof' ? 4000 : 2700,
+            'fresh'
+          ),
+          local: mode === 'other route' ? 'Standby' : local,
+        }
+        for (const view of [before, after]) {
+          const rows = view.services[0].properties
+          if (mode === 'two modes') rows.push({ ...rows[3], piid: 6, state: value(3, 'Night') })
+          if (mode === 'wrong service')
+            view.services.push({ siid: 3, label: 'Other', properties: [rows.pop()!] })
+        }
+        if (mode === 'no grant') Reflect.deleteProperty(after.services[0].properties[2], 'control')
+        if (mode === 'sibling') after.services[0].properties[1].state = value(33)
+        if (mode === 'off') after.services[0].properties[0].state = value(false)
+        mi.getReadings.mockResolvedValueOnce(before).mockResolvedValue(after)
+        const first = pending()
+        mi.setProperty.mockReturnValueOnce(first.promise).mockResolvedValue({ kind: 'Rejected' })
+        const { open, button, settle, host } = await render(device)
+        const panel = await open()
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+        button('2700 K').click()
+        await settle()
+        await vi.advanceTimersByTimeAsync(100)
+        if (next === 20)
+          drag(panel.querySelector<HTMLInputElement>('input[aria-label^="Brightness"]')!, 20)
+        else button('5000 K').click()
+        await settle()
+        first.resolve(local === 'Active' ? { ...matched(2700, ''), view: after } : differs(4000))
+        await settle()
+        await vi.advanceTimersByTimeAsync(5000)
+        await settle()
+        const expected = [[device, 2, 3, 'old', 2700]]
+        if (allowed)
+          expected.push([
+            device,
+            2,
+            next === 20 ? 2 : 3,
+            next === 20 ? 'level-fresh' : 'fresh',
+            next,
+          ])
+        else expect(host.textContent).toContain('not sent')
+        expect(mi.setProperty.mock.calls).toEqual(expected)
+      }
+    )
 
     it('holds a color until the light also reports that it shows one', async () => {
       const mode = (choice: string, rgb: number) => {

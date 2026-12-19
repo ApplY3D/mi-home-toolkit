@@ -19,6 +19,8 @@ export type Field = {
   passive?: boolean
   // A stored color the light is not showing, e.g. in white light mode.
   idle?: boolean
+  // Explain a cloud preset that cannot recall white at this same value.
+  storedWarmth?: boolean
   // A Yeelight setting that is granted again once its light is on.
   asleep?: boolean
   sleepRange?: { min: number; max: number }
@@ -397,6 +399,8 @@ function sectionsFor(device: Device, snapshot: Snapshot, painted: Painted) {
     for (const field of modal ? section.fields : [])
       if (field.hint === 'Rgb')
         field.idle = last ? last !== 'Rgb' : choice === 'white' || remembered(field)
+      else if (field.hint === 'Temperature' && mode?.panelOnly !== undefined && one('Mode'))
+        field.storedWarmth = choice === 'color' && !last
     // Only the same service (or the same explicit Yeelight channel) can
     // put an adjustment to sleep. An aggregate switch is not evidence.
     // A main Yeelight field shares a sole MIoT switch.
