@@ -305,6 +305,36 @@ async fn the_same_stored_color_is_a_change_while_the_light_is_white() {
     assert_eq!(rig.sent(), ["set_rgb 65280"]);
 }
 
+#[tokio::test(start_paused = true)]
+async fn recall_requires_the_same_opposite_mode_at_preflight() {
+    for (field, mode, stored) in [(Rgb, "2", 65280), (Temperature, "1", 4000)] {
+        for (before, after, accept) in [
+            (mode, "3", false),
+            (mode, "", false),
+            ("3", "3", false),
+            (mode, mode, true),
+        ] {
+            let rig = Rig::new(false).await;
+            rig.home.bulb.lock().unwrap().props[4] = before.into();
+            let view = rig.local().await;
+            rig.home.bulb.lock().unwrap().props[4] = after.into();
+            let result = rig.write(&view, field, json!(stored)).await;
+            assert_eq!(
+                result["kind"],
+                if accept { "Acknowledged" } else { "Stale" }
+            );
+            assert_eq!(rig.sent().len(), usize::from(accept));
+        }
+        // Picking a different value is an explicit adjustment, even in mode 3.
+        let rig = Rig::new(false).await;
+        rig.home.bulb.lock().unwrap().props[4] = "3".into();
+        let view = rig.local().await;
+        let result = rig.write(&view, field, json!(stored + 1)).await;
+        assert_eq!(result["check"]["kind"], "Matched");
+        assert_eq!(rig.sent().len(), 1);
+    }
+}
+
 async fn retry_once(rig: &Rig, first: Value, field: LightField, value: Value) -> Value {
     assert_eq!(first["kind"], "Unsent");
     let view = rig.read().await;
