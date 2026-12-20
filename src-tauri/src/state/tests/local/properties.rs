@@ -536,7 +536,17 @@ async fn setting_uses_the_same_local_field_once_after_checking_even_unhinted_pee
         "../../../../miio/src/tests/e2e_miot/readings/localized-fan.json"
     ))
     .unwrap();
+    let numbers: Value = serde_json::from_str(include_str!(
+        "../../../../miio/src/tests/e2e_miot/readings/numbers.json"
+    ))
+    .unwrap();
     for (siid, piid, value, drift) in [
+        (2, 3, json!(17), None),
+        (2, 3, json!(16.5), Some((2, 1, json!(false)))),
+        (2, 3, json!(16.5), Some((2, 3, json!(17)))),
+        (8, 2, json!(-22), None),
+        (6, 1, json!(2.012), None),
+        (6, 4, json!(0.25), None),
         (2, 7, json!(2), None),
         (2, 9, json!(0), None),
         (2, 9, json!(0), Some((2, 1, json!(false)))),
@@ -558,7 +568,9 @@ async fn setting_uses_the_same_local_field_once_after_checking_even_unhinted_pee
         (71, 29, json!(2), Some((71, 29, json!(2)))),
         (71, 37, json!(13), Some((71, 4, json!(0)))),
     ] {
+        let numeric = matches!((siid, piid), (2, 3) | (6 | 8, _));
         let mut spec = match siid {
+            _ if numeric => numbers.clone(),
             2 | 11 => localized.clone(),
             83 => vendor.clone(),
             _ => spec.clone(),
@@ -590,6 +602,13 @@ async fn setting_uses_the_same_local_field_once_after_checking_even_unhinted_pee
         assert!(rig.state.set_lan_only(true));
         let replies = |update: Option<(u32, u32, Value)>| {
             let mut rows = match siid {
+                _ if numeric => json!([
+                    [2, 1, true],
+                    [2, 3, 16],
+                    [8, 2, -23],
+                    [6, 1, 2],
+                    [6, 4, -0.25]
+                ]),
                 2 | 11 => json!([
                     [2, 1, true],
                     [2, 9, 17],
@@ -620,9 +639,21 @@ async fn setting_uses_the_same_local_field_once_after_checking_even_unhinted_pee
         };
         rig.script([
             replies(None),
-            replies(drift.clone()),
+            replies(
+                drift
+                    .clone()
+                    .or_else(|| numeric.then(|| (2, 3, json!(16.0)))),
+            ),
             json!([{"did":DID,"siid":siid,"piid":piid,"code":0}]),
-            replies(Some((siid, piid, value.clone()))),
+            replies(Some((
+                siid,
+                piid,
+                if value == 17 {
+                    json!(17.0)
+                } else {
+                    value.clone()
+                },
+            ))),
         ]);
         let report =
             serde_json::to_value(rig.state.report(rig.info.id, &target, false).await.unwrap())
