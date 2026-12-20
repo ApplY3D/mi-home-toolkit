@@ -112,6 +112,31 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
         })
     }
 
+    pub async fn omitted(
+        &self,
+        id: u64,
+        listed: &miio::RawTarget,
+        page: usize,
+    ) -> Option<Vec<miio::miot::ReadingService>> {
+        let target = &listed.target;
+        let _guard = self.lan.exclusive(&target.did)?;
+        let access = || {
+            let state = self.inner.lock().unwrap();
+            let Session { client, info } = state.session(id).ok()?;
+            if info.revision != listed.revision || !self.lan.only() {
+                return None;
+            }
+            client
+                .listed_local_device(&info.country, listed)
+                .map(|d| self.lan.access(d))
+        };
+        let device = access()?;
+        let current = || access().as_ref() == Some(&device);
+        self.lan
+            .read_omitted(&device, target, &self.catalog, page, current)
+            .await
+    }
+
     /// A local ticket never reaches the cloud, and a cloud ticket never
     /// reaches the bulb. `Unsent` lets the card read again and choose anew.
     pub async fn change_light(&self, id: u64, change: &LightChange) -> Result<Written> {

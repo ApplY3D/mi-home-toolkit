@@ -69,7 +69,7 @@
         type="button"
         class="btn btn-sm"
         [attr.aria-disabled]="card().busy()"
-        (click)="card().refresh('manual')"
+        (click)="refreshReport(reported)"
       >
         Retry status
       </button>
@@ -83,7 +83,7 @@
     <dt>Local access</dt>
     <dd role="status">{{ note }}</dd>
   }
-  @if (omitted() || unavailable()) {
+  @if (omittedText() || skipped() || unavailable()) {
     <dt>Coverage</dt>
     <dd>
       @if (omittedText()) {
@@ -92,9 +92,9 @@
           LAN.</span
         >
       }
-      @if (overLimit()) {
+      @if (skipped()) {
         <span
-          >{{ overLimit() }} {{ overLimit() === 1 ? 'field' : 'fields' }} omitted at the
+          >{{ skipped() }} {{ skipped() === 1 ? 'field' : 'fields' }} omitted at the
           {{ card().local() === 'Active' ? 18 : 70 }}-field limit.</span
         >
       }
@@ -183,7 +183,7 @@
       title="Refresh reported values"
       [attr.aria-disabled]="card().busy()"
       [attr.aria-busy]="card().busy()"
-      (click)="card().refresh('manual')"
+      (click)="refreshReport(reported)"
     >
       @if (spinning()) {
         <span class="loading loading-spinner size-[18px]"></span>
@@ -192,7 +192,7 @@
       }
     </button>
   }
-  <details>
+  <details #reported (toggle)="toggleReport(reported)">
     <summary class="disclosure">
       <span [class.pe-11]="canRefresh">Reported values</span>
       <app-chevron />
@@ -232,7 +232,11 @@
           }
         </section>
       }
-      @if (!values.lights.length && !values.services.length) {
+      @if (loading()) {
+        <p role="status">Loading more values…</p>
+      } @else if (remaining() && !skipped() && !card().busy()) {
+        <p role="status">Some values are missing. Refresh to try again.</p>
+      } @else if (!values.lights.length && !values.services.length) {
         <p>No values reported.</p>
       }
     </div>

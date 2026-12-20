@@ -491,22 +491,15 @@ async fn lan_only_keeps_partial_values_but_never_issues_or_reuses_incomplete_gra
 async fn bounded_lan_read_preflight_and_readback_use_the_same_three_batches() {
     let rig = Rig::fan(true).await;
     rig.cloud.lock().unwrap().extra_fields = 17;
-    let batches = |speed| {
-        let mut all = rows(speed).as_array().unwrap().clone();
-        all.extend(
-            (100..116).map(|piid| json!({"did":DID,"siid":7,"piid":piid,"code":0,"value":1})),
-        );
-        all.chunks(6).map(|batch| json!(batch)).collect::<Vec<_>>()
-    };
-    rig.script([batches(1)[0].clone(), Value::Null]);
+    rig.script([automatic(1)[0].clone(), Value::Null]);
     let partial = rig.status().await;
     assert_eq!(partial["batchFailed"], true);
     assert_eq!(partial["omitted"], 1);
     assert!(!partial.to_string().contains("ticket"));
-    rig.script(batches(1));
-    rig.script(batches(1));
+    rig.script(automatic(1));
+    rig.script(automatic(1));
     rig.script([ack(0)]);
-    rig.script(batches(3));
+    rig.script(automatic(3));
     let view = rig.status().await;
     assert_eq!(view["omitted"], 1);
     let result = rig.speed(&view, 3).await;
@@ -750,5 +743,157 @@ async fn a_ticking_timer_does_not_mask_a_changed_fan_target_or_power() {
             usize::from(permitted)
         );
         assert_eq!(rig.cloud.lock().unwrap().calls, 0);
+    }
+}
+
+fn automatic(speed: u32) -> Vec<Value> {
+    let mut all = rows(speed).as_array().unwrap().clone();
+    all.extend((100..116).map(|piid| json!({"did":DID,"siid":7,"piid":piid,"code":0,"value":1})));
+    all.chunks(6).map(|batch| json!(batch)).collect()
+}
+
+async fn listed_fan(online: bool) -> (Rig, miio::RawTarget) {
+    let rig = Rig::fan(true).await;
+    {
+        let mut cloud = rig.cloud.lock().unwrap();
+        cloud.extra_fields = 23;
+        cloud.inventory[0]["isOnline"] = json!(online);
+    }
+    let list = serde_json::to_value(rig.state.get_devices(rig.info.id).await.unwrap()).unwrap();
+    let listed = miio::RawTarget {
+        target: fan(),
+        revision: rig.info.revision,
+        row_ref: serde_json::from_value(list[0]["rowRef"].clone()).unwrap(),
+    };
+    (rig, listed)
+}
+
+#[tokio::test(start_paused = true)]
+async fn omitted_pages_are_one_read_each_and_never_replace_the_control_snapshot() {
+    let (rig, listed) = listed_fan(true).await;
+    let read = |page| rig.state.omitted(rig.info.id, &listed, page);
+    assert!(read(0).await.is_none());
+    assert_eq!(rig.home.connects(), 0);
+    rig.script(automatic(1));
+    let view = rig.status().await;
+    assert_eq!(view["omitted"], 7);
+    assert_eq!(rig.home.bulb.lock().unwrap().calls.len(), 3);
+    assert!(read(2).await.is_none());
+    assert!(read(usize::MAX).await.is_none());
+    assert_eq!(rig.home.connects(), 1);
+    let registry = rig.cloud.lock().unwrap().catalog_calls;
+    rig.script([
+        json!([
+            {"did":DID,"siid":7,"piid":119,"code":-700000011},
+            {"did":DID,"siid":7,"piid":118,"code":0,"value":"bad"},
+            {"did":DID,"siid":7,"piid":117,"code":-4001},
+            {"did":DID,"siid":7,"piid":116,"code":0,"value":42}
+        ]),
+        json!([{"did":DID,"siid":7,"piid":122,"code":-4001}]),
+    ]);
+    let page = serde_json::to_value(read(0).await.unwrap()).unwrap();
+    let props = page[0]["properties"].as_array().unwrap();
+    assert_eq!(props.len(), 6);
+    assert_eq!(props[0]["state"]["value"], 42);
+    for (row, kind) in props[1..].iter().zip([
+        "Unsupported",
+        "Unavailable",
+        "Offline",
+        "Unavailable",
+        "Unavailable",
+    ]) {
+        assert_eq!(row["state"]["kind"], kind);
+    }
+    assert!(!page.to_string().contains("ticket"));
+    let last = read(1).await.unwrap();
+    assert_eq!(last[0].properties.len(), 1);
+    assert_eq!(last[0].properties[0].piid, 122);
+    assert!(last[0].properties[0].control.is_none());
+    {
+        let bulb = rig.home.bulb.lock().unwrap();
+        assert_eq!(bulb.calls.len(), 5);
+        assert!(bulb.calls.iter().all(|(name, _)| name == "get_properties"));
+        assert_eq!(bulb.calls[3].1.as_array().unwrap().len(), 6);
+        assert_eq!(bulb.calls[4].1.as_array().unwrap().len(), 1);
+    }
+    assert_eq!(rig.cloud.lock().unwrap().catalog_calls, registry);
+    assert_eq!(rig.calls(), 0);
+    rig.script(automatic(1));
+    rig.script([ack(0)]);
+    rig.script(automatic(3));
+    assert_eq!(rig.speed(&view, 3).await["check"]["kind"], "Matched");
+    assert_eq!(rig.speed(&view, 2).await["kind"], "Stale");
+    let bulb = rig.home.bulb.lock().unwrap();
+    assert_eq!(&bulb.calls[..3], &bulb.calls[5..8]);
+    assert_eq!(&bulb.calls[..3], &bulb.calls[9..12]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn omitted_pages_reject_foreign_duplicate_and_late_replies_and_allow_explicit_retry() {
+    let (rig, listed) = listed_fan(true).await;
+    rig.script([automatic(1)[0].clone(), Value::Null]);
+    let report = rig.status().await;
+    assert_eq!(report["batchFailed"], true);
+    let read = || rig.state.omitted(rig.info.id, &listed, 1);
+    let row = json!({"did":DID,"siid":7,"piid":122,"code":0,"value":1});
+    for bad in [
+        Value::Null,
+        json!([row, row]),
+        json!([{ "did":"other","siid":7,"piid":122,"code":0,"value":1}]),
+        json!([{"did":DID,"siid":7,"piid":116,"code":0,"value":1}]),
+    ] {
+        rig.script([bad]);
+        assert!(read().await.is_none());
+    }
+    rig.script([json!([row]), json!([row])]);
+    assert!(read().await.is_some());
+    let (late, ()) = tokio::join!(biased;read(),async{
+        tokio::task::yield_now().await;
+        rig.state.set_lan_only(false);
+        rig.state.set_lan_only(true);
+    });
+    assert!(late.is_none());
+    assert!(read().await.is_none());
+    assert_eq!(rig.calls(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn omitted_pages_require_the_online_row_session_spec_and_original_home_interface() {
+    for online in [false, true] {
+        let (rig, mut listed) = listed_fan(online).await;
+        rig.script(automatic(1));
+        assert_eq!(rig.status().await["local"], "Active");
+        let id = rig.info.id;
+        assert!(rig.state.omitted(id + 1, &listed, 0).await.is_none());
+        listed.revision += 1;
+        assert!(rig.state.omitted(id, &listed, 0).await.is_none());
+        listed.revision -= 1;
+        listed.target.spec_type = None;
+        assert!(rig.state.omitted(id, &listed, 0).await.is_none());
+        listed.target = fan();
+        assert_eq!(rig.home.connects(), 1);
+        let read = || rig.state.omitted(id, &listed, 1);
+        if !online {
+            assert!(read().await.is_none());
+            assert_eq!(rig.home.connects(), 1);
+            continue;
+        }
+        *rig.home.reachable.lock().unwrap() = false;
+        assert!(read().await.is_none());
+        *rig.home.reachable.lock().unwrap() = true;
+        *rig.home.interface.lock().unwrap() = 1;
+        assert!(read().await.is_none());
+        *rig.home.interface.lock().unwrap() = 0;
+        rig.behave(Behavior::OtherDevice);
+        assert!(read().await.is_none());
+        rig.behave(Behavior::Normal);
+        assert_eq!(rig.home.bulb.lock().unwrap().calls.len(), 3);
+        rig.script([json!([{"did":DID,"siid":7,"piid":122,"code":0,"value":1}])]);
+        assert!(read().await.is_some());
+        let before = rig.home.connects();
+        rig.list().await;
+        assert!(read().await.is_none());
+        assert_eq!(rig.home.connects(), before);
+        assert_eq!(rig.calls(), 0);
     }
 }

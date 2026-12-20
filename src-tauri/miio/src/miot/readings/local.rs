@@ -3,6 +3,10 @@
 use super::*;
 use crate::miot::{device_urn, Lookup, Specification};
 
+// These are app defaults. Six leaves room for per-row metadata in the
+// 2 KiB receive buffer. Three batches limit the wait for the first report
+// and the round trips for preflight and readback within five seconds.
+// See [LAN reads](../../../../../docs/limits.md#lan-reads).
 const BATCH_SIZE: usize = 6;
 const MAX_BATCHES: usize = 3;
 
@@ -61,11 +65,19 @@ struct Fields {
     keys: Vec<Key>,
     omitted: usize,
     text: usize,
+    unsupported: Option<Key>,
 }
 
 impl Fields {
     fn select(spec: &Specification, target: &ReadTarget, only: bool) -> Result<Self, Skip> {
         const LIMIT: usize = MAX_BATCHES * BATCH_SIZE;
+        fn reserve(selected: &mut BTreeSet<Key>, mut group: Vec<Key>) {
+            group.retain(|key| !selected.contains(key));
+            if selected.len() + group.len() <= LIMIT {
+                selected.extend(group);
+            }
+        }
+
         let mut plan = read_plan(spec, false);
         let total = plan.len();
         if total == 0 {
@@ -84,25 +96,26 @@ impl Fields {
         plan.sort_unstable_by_key(|(s, p)| (s.iid, p.iid));
         let mut selected = BTreeSet::new();
         if plan.len() > LIMIT {
+            let mut settings = Vec::new();
             // Reserve a whole setting and its trusted evidence together.
             // An incomplete group may still supply read-only values below.
             for &(s, p) in &plan {
                 if selected.len() == LIMIT {
                     break;
                 }
-                let Some(peers) = policy::domain(spec, target, s.iid, p.iid)
-                    // Secondary settings never displace existing read groups.
-                    .filter(|cap| cap.role != policy::Role::Setting)
-                    .and_then(|cap| cap.prerequisites(spec, s, true))
-                else {
+                let Some(cap) = policy::domain(spec, target, s.iid, p.iid) else {
+                    continue;
+                };
+                let Some(peers) = cap.prerequisites(spec, s, true) else {
                     continue;
                 };
                 let mut group = vec![(s.iid, p.iid)];
                 group.extend(peers.iter().map(|peer| (s.iid, peer.property.iid)));
-                group.retain(|key| !selected.contains(key));
-                if selected.len() + group.len() <= LIMIT {
-                    selected.extend(group);
+                if cap.role == policy::Role::Setting {
+                    settings.push(group);
+                    continue;
                 }
+                reserve(&mut selected, group);
             }
             // Stable sort retains the IID order within each priority.
             plan.sort_by_cached_key(|(s, p)| match display_hint(spec, s, p) {
@@ -110,6 +123,36 @@ impl Fields {
                 Some(_) => 1,
                 None => 2,
             });
+
+            // Keep existing hints, potential detail rows and complete settings.
+            // Only replace unclassified slots in the original bounded plan.
+            let mut original = selected.clone();
+            for &(s, p) in &plan {
+                if original.len() == LIMIT {
+                    break;
+                }
+                let key = (s.iid, p.iid);
+                original.insert(key);
+                if display_hint(spec, s, p).is_some()
+                    || p.format == "bool"
+                    || !p.values.is_empty()
+                    || p.unit.as_deref().is_some_and(|unit| unit != "none")
+                    || p.range.as_ref().is_some_and(|[min, max, step]| {
+                        // A unitless whole uint32 word supplies no scale
+                        // (see policy::setting). Keep narrower telemetry.
+                        !(p.format == "uint32"
+                            && matches!(min.as_u64(), Some(0 | 1))
+                            && max.as_u64() == Some(u32::MAX.into())
+                            && step.as_u64() == Some(1))
+                    })
+                {
+                    selected.insert(key);
+                }
+            }
+            settings.sort_by_key(|group| !group.iter().all(|key| original.contains(key)));
+            for group in settings {
+                reserve(&mut selected, group);
+            }
         }
         for (s, p) in plan {
             if selected.len() == LIMIT {
@@ -121,7 +164,20 @@ impl Fields {
             target: target.clone(),
             omitted: total - selected.len(),
             text,
+            unsupported: None,
             keys: selected.into_iter().collect(),
+        })
+    }
+
+    // A fresh preflight and readback still require the full key set.
+    // Only the same explicitly unsupported field may remain unsupported.
+    fn complete(&self, services: &[ReadingService]) -> bool {
+        services.iter().all(|s| {
+            s.properties.iter().all(|r| {
+                matches!(r.state, ReadingState::Value { .. })
+                    || (self.unsupported == Some((s.siid, r.piid))
+                        && matches!(r.state, ReadingState::Unsupported))
+            })
         })
     }
 
@@ -234,6 +290,15 @@ impl Plan {
     }
 
     pub fn decode(&self, target: &ReadTarget, replies: Vec<Rows>) -> Option<Vec<ReadingService>> {
+        let services = self.decode_rows(target, replies)?;
+        let answered = services
+            .iter()
+            .flat_map(|s| &s.properties)
+            .any(|r| matches!(r.state, ReadingState::Value { .. }));
+        (answered && (self.allow_partial || self.fields.complete(&services))).then_some(services)
+    }
+
+    fn decode_rows(&self, target: &ReadTarget, replies: Vec<Rows>) -> Option<Vec<ReadingService>> {
         let spec = self.selection.spec();
         let batches = self.fields.keys.chunks(BATCH_SIZE);
         if *target != self.fields.target || replies.len() > batches.len() || replies.is_empty() {
@@ -241,6 +306,7 @@ impl Plan {
         }
         let mut replies = replies.into_iter();
         let mut services = vec![];
+        let mut explicit_errors = HashSet::new();
         for keys in batches {
             let rows = replies.next().map_or_else(Vec::new, |rows| rows.0);
             let mut seen = HashSet::new();
@@ -252,6 +318,9 @@ impl Plan {
                 if row.did != target.did || !keys.contains(&key) || !seen.insert(key) {
                     return None;
                 }
+                if row.property_error() {
+                    explicit_errors.insert(key);
+                }
             }
             let mut batch = vec![];
             for &(siid, piid) in keys {
@@ -261,12 +330,18 @@ impl Plan {
             }
             append_batch(&self.selection, &mut services, target, &batch, rows);
         }
-        let values = services
-            .iter()
-            .flat_map(|s| &s.properties)
-            .filter(|r| matches!(r.state, ReadingState::Value { .. }))
-            .count();
-        (values == self.fields.keys.len() || (self.allow_partial && values > 0)).then_some(services)
+        // Contradictory errors may share a status code with Unsupported.
+        // Keep genuine failures distinct even if another row is malformed.
+        for service in &mut services {
+            for row in &mut service.properties {
+                if matches!(row.state, ReadingState::Unsupported)
+                    && !explicit_errors.contains(&(service.siid, row.piid))
+                {
+                    row.state = ReadingState::Unavailable;
+                }
+            }
+        }
+        Some(services)
     }
 
     pub fn issue(
@@ -279,23 +354,33 @@ impl Plan {
             return None;
         }
         let wall = catalog.wall_time()?;
-        let batch_failed = services
+        let mut fields = self.fields.clone();
+        // Accept at most one explicit failure outside appliance state.
+        // Every target and peer still needs a value, including unhinted
+        // power, mode and mute. Retire the exception on a full readback.
+        fields.unsupported = services
             .iter()
-            .flat_map(|s| &s.properties)
-            .any(|r| !matches!(r.state, ReadingState::Value { .. }));
+            .find_map(|s| {
+                s.properties
+                    .iter()
+                    .find(|r| r.hint.is_none() && matches!(r.state, ReadingState::Unsupported))
+                    .map(|r| (s.siid, r.piid))
+            })
+            .filter(|&key| self.allow_partial || self.fields.unsupported == Some(key));
+        let batch_failed = !fields.complete(&services);
         let snapshot = if batch_failed {
             if !self.allow_partial {
                 return None;
             }
-            // A partial report carries no grants or catalog binding.
-            Snapshot::lan(wall)
+            // Retain only the weak spec binding for read-only pages. Never issue grants.
+            Snapshot::properties(&self.selection, target, &mut [], wall, true, false)
         } else {
             Snapshot::properties(&self.selection, target, &mut services, wall, true, true)
         };
         let state = settings(&services);
         let view = View {
             snapshot,
-            fields: self.fields.clone(),
+            fields,
             state: state.unwrap_or_default(),
         };
         Some((
@@ -322,9 +407,6 @@ fn settings(services: &[ReadingService]) -> Option<Settings> {
     let mut state = HashMap::new();
     for service in services {
         for row in &service.properties {
-            let ReadingState::Value { value, .. } = &row.state else {
-                return None;
-            };
             if row.control.as_ref().is_some_and(|c| c.setting)
                 || matches!(
                     row.hint,
@@ -341,6 +423,9 @@ fn settings(services: &[ReadingService]) -> Option<Settings> {
             {
                 continue;
             }
+            let ReadingState::Value { value, .. } = &row.state else {
+                return None;
+            };
             if state
                 .insert((service.siid, row.piid), value.clone())
                 .is_some()
@@ -358,7 +443,46 @@ pub struct View {
     state: Settings,
 }
 
+/// A single display-only page. Never expose Plan::issue on this path.
+pub struct Omitted(Plan);
+
+impl Omitted {
+    pub fn request(&self) -> Value {
+        self.0.batches(&self.0.fields.target).pop().unwrap()
+    }
+
+    pub fn decode(&self, rows: Rows) -> Option<Vec<ReadingService>> {
+        self.0.decode_rows(&self.0.fields.target, vec![rows])
+    }
+}
+
 impl View {
+    pub fn omitted(
+        &self,
+        catalog: &Catalog<impl Store>,
+        target: &ReadTarget,
+        page: usize,
+    ) -> Option<Omitted> {
+        if !self.current(catalog, target) || self.fields.omitted <= self.fields.text {
+            return None;
+        }
+        let selection = self.snapshot.selection(catalog)?;
+        let mut keys: Vec<_> = read_plan(selection.spec(), false)
+            .into_iter()
+            .filter(|(_, p)| p.format != "string")
+            .map(|(s, p)| (s.iid, p.iid))
+            .filter(|key| !self.fields.keys.contains(key))
+            .collect();
+        keys.sort_unstable();
+        let mut fields = self.fields.clone();
+        fields.keys = keys.chunks(BATCH_SIZE).nth(page)?.to_vec();
+        Some(Omitted(Plan {
+            selection,
+            fields,
+            allow_partial: true,
+        }))
+    }
+
     pub fn current(&self, catalog: &Catalog<impl Store>, target: &ReadTarget) -> bool {
         self.fields.target == *target
             && self.snapshot.fresh(catalog)
@@ -375,6 +499,7 @@ impl View {
         if grant.ticket != change.ticket
             || self.fields.target != change.target
             || !self.fields.matches(services)
+            || !self.fields.complete(services)
         {
             return false;
         }
@@ -383,10 +508,9 @@ impl View {
         let mut fresh = HashMap::new();
         for service in services {
             for row in &service.properties {
-                let ReadingState::Value { value, .. } = &row.state else {
-                    return false;
-                };
-                fresh.insert((service.siid, row.piid), value);
+                if let ReadingState::Value { value, .. } = &row.state {
+                    fresh.insert((service.siid, row.piid), value);
+                }
             }
         }
         self.state

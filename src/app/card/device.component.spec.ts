@@ -88,6 +88,7 @@ describe('device cards', () => {
     sessionId: 1,
     auth: { session, lanOnly: signal(false) },
     getReadings: vi.fn(),
+    readOmitted: vi.fn(),
     getSpec: vi.fn(),
     readLanControl: vi.fn(),
     setProperty: vi.fn(),
@@ -5069,6 +5070,252 @@ describe('device cards', () => {
       expect(summary).not.toContain('Cloud batch')
     } finally {
       mi.auth.lanOnly.set(false)
+    }
+  })
+
+  describe('omitted LAN fields', () => {
+    const device = { ...station, localControl: true, rowRef: 'row' }
+    const report = {
+      ...snapshot,
+      local: 'Active',
+      omitted: 8,
+      omittedText: 1,
+      truncated: true,
+    }
+    const first = [
+      {
+        siid: 2,
+        label: 'Light',
+        properties: [
+          { piid: 1, label: 'Duplicate', state: value(false) },
+          { piid: 7, label: 'Runtime', state: value(23), control: range },
+        ],
+      },
+      {
+        siid: 17,
+        label: 'Appliance',
+        properties: [
+          { piid: 4, label: 'Device Fault', state: value(42) },
+          { piid: 9, label: 'Mode', state: { kind: 'Unsupported' } },
+          { piid: 11, label: 'Level', state: { kind: 'Unavailable' } },
+          { piid: 12, label: 'Timer', state: value(6) },
+          { piid: 13, label: 'Target', state: value(8) },
+        ],
+      },
+    ]
+    const last = [
+      {
+        siid: 17,
+        label: 'Appliance',
+        properties: [
+          { piid: 9, label: 'Duplicate', state: value(3) },
+          { piid: 18, label: 'Duration', state: value(10) },
+        ],
+      },
+    ]
+    const native = platform.supportsLocalLights
+    beforeEach(() => {
+      mi.auth.lanOnly.set(true)
+      mi.getReadings.mockImplementation(async () => structuredClone(report))
+    })
+    afterEach(() => {
+      mi.auth.lanOnly.set(false)
+      platform.supportsLocalLights = native
+    })
+
+    async function info(item = device) {
+      const rendered = await render(item)
+      const panel = await rendered.open()
+      rendered.button('Device info').click()
+      await rendered.settle()
+      const details = panel.querySelector<HTMLDetailsElement>('.device-report details')!
+      const toggle = async (open = true) => {
+        details.open = open
+        details.dispatchEvent(new Event('toggle'))
+        await rendered.settle()
+      }
+      const refresh = () => rendered.find('[aria-label="Refresh reported values"]').click()
+      return { ...rendered, panel, details, toggle, refresh }
+    }
+
+    it('opens one progressive list, merging by address without changing the card or its grants', async () => {
+      const a = pending()
+      const b = pending()
+      mi.readOmitted.mockReturnValueOnce(a.promise).mockReturnValueOnce(b.promise)
+      const { panel, details, toggle, settle, fixture } = await info()
+      const card = fixture.componentInstance.controls()!
+      const original = card.readings()
+      const view = card.reported()
+      expect(details.open).toBe(false)
+      expect(details.querySelector('summary')!.textContent).toContain('Reported values')
+      expect(panel.textContent).not.toMatch(
+        /Omitted fields|Read next|Read previous|Load more|Page \d/
+      )
+      expect(mi.readOmitted).not.toHaveBeenCalled()
+      await toggle()
+      expect(details.textContent).toContain('Brightness')
+      expect(details.textContent).toContain('Loading more values')
+      expect(mi.readOmitted).toHaveBeenCalledExactlyOnceWith(device, 0)
+      a.resolve(first)
+      await a.promise
+      await Promise.resolve()
+      await settle()
+      expect(details.textContent).toContain('Device Fault')
+      expect(details.textContent).toContain('Unsupported')
+      expect(details.textContent).toContain('Unavailable')
+      expect(details.textContent).toContain('Loading more values')
+      expect(mi.readOmitted.mock.calls.map(([, page]) => page)).toEqual([0, 1])
+      b.resolve(last)
+      await b.promise
+      await Promise.resolve()
+      await settle()
+      expect(details.textContent).toContain('Duration')
+      expect(details.textContent).toContain('Device Fault')
+      expect(details.textContent).toContain('Brightness')
+      expect(details.textContent).not.toMatch(/Duplicate|Loading|missing/)
+
+      expect(Array.from(details.querySelectorAll('h3 small'), (el) => el.textContent)).toEqual([
+        'SIID 2',
+        'SIID 17',
+      ])
+      expect(details.textContent).toMatch(/Runtime\s*PIID 7\s*Read-only/)
+      expect(panel.textContent).not.toContain('18-field')
+      expect(panel.querySelector('textarea')!.value).toContain('Omitted fields: 1')
+      expect(card.readings()).toBe(original)
+      expect(card.reported()).toBe(view)
+      expect(original).toEqual(report)
+      expect(mi.getReadings).toHaveBeenCalledTimes(1)
+      expect(mi.setProperty).not.toHaveBeenCalled()
+      expect(mi.setLight).not.toHaveBeenCalled()
+    })
+
+    it('keeps partial results, stops on failure and refreshes once on request, never on polls', async () => {
+      mi.getReadings.mockResolvedValueOnce({ ...report, omitted: 14 })
+      mi.readOmitted
+        .mockResolvedValueOnce(first)
+        .mockRejectedValueOnce(Error())
+        .mockResolvedValueOnce(first)
+        .mockResolvedValueOnce(last)
+      const { toggle, details, settle, refresh, fixture } = await info()
+      await toggle()
+      await settle()
+      expect(details.textContent).toContain('Device Fault')
+      expect(details.textContent).toContain('Refresh to try again')
+      expect(mi.readOmitted).toHaveBeenCalledTimes(2)
+      refresh()
+      await settle()
+      await settle()
+      expect(details.textContent).toContain('Duration')
+      expect(mi.readOmitted.mock.calls.map(([, page]) => page)).toEqual([0, 1, 0, 1])
+      fixture.componentInstance.controls()!.refresh('renew')
+      await settle()
+      expect(details.textContent).not.toContain('Duration')
+      expect(mi.readOmitted).toHaveBeenCalledTimes(4)
+      expect(mi.getReadings).toHaveBeenCalledTimes(3)
+      await toggle(false)
+      refresh()
+      await settle()
+      expect(mi.readOmitted).toHaveBeenCalledTimes(4)
+    })
+
+    it('replaces an in-flight pass with one fresh read on manual refresh', async () => {
+      const late = pending()
+      mi.readOmitted.mockReturnValueOnce(late.promise).mockResolvedValueOnce(null)
+      const { toggle, details, refresh, settle } = await info()
+      await toggle()
+      refresh()
+      refresh()
+      await settle()
+      expect(mi.getReadings).toHaveBeenCalledTimes(1)
+      late.resolve(first)
+      await late.promise
+      await settle()
+      await settle()
+      await settle()
+      expect(mi.getReadings).toHaveBeenCalledTimes(2)
+      expect(mi.readOmitted.mock.calls.map(([, page]) => page)).toEqual([0, 0])
+      expect(details.textContent).not.toContain('Device Fault')
+    })
+
+    it('stops when a field reports the device offline', async () => {
+      mi.readOmitted.mockResolvedValueOnce([
+        {
+          siid: 7,
+          label: 'Media',
+          properties: [{ piid: 5, label: 'Input', state: { kind: 'Offline' } }],
+        },
+      ])
+      const { toggle, details, settle } = await info()
+      await toggle()
+      await settle()
+      expect(details.textContent).toContain('Offline')
+      expect(mi.readOmitted).toHaveBeenCalledTimes(1)
+    })
+
+    for (const reason of ['collapse', 'back', 'session', 'stale', 'replacement']) {
+      it('drops late replies and stops on ' + reason, async () => {
+        const next = pending()
+        mi.readOmitted.mockReturnValueOnce(next.promise)
+        const { toggle, details, button, fixture, replace, settle } = await info()
+        await toggle()
+        expect(mi.readOmitted).toHaveBeenCalledTimes(1)
+        if (reason === 'collapse') await toggle(false)
+        if (reason === 'back') button('Back').click()
+        if (reason === 'session') session.set({ id: 1, revision: 1 })
+        if (reason === 'stale') fixture.componentInstance.controls()!.stale.set(true)
+        if (reason === 'replacement') await replace({ ...device, name: 'Replacement' })
+        await settle()
+        next.resolve(first)
+        await next.promise
+        await Promise.resolve()
+        await settle()
+        expect(details.textContent).not.toContain('Device Fault')
+        expect(mi.readOmitted).toHaveBeenCalledTimes(1)
+      })
+    }
+
+    it('waits for the in-flight request when reopening and ignores its result', async () => {
+      const next = pending()
+      mi.readOmitted.mockReturnValueOnce(next.promise).mockResolvedValueOnce(null)
+      const { toggle, details, settle } = await info()
+      await toggle()
+      await toggle(false)
+      await toggle()
+      expect(mi.readOmitted).toHaveBeenCalledTimes(1)
+      next.resolve(first)
+      await next.promise
+      await Promise.resolve()
+      await settle()
+      await settle()
+      expect(mi.readOmitted.mock.calls.map(([, page]) => page)).toEqual([0, 0])
+      expect(details.textContent).not.toContain('Device Fault')
+      expect(details.textContent).toContain('Refresh to try again')
+    })
+
+    for (const reason of [
+      'browser',
+      'offline',
+      'auto',
+      'text',
+      'missing row',
+      'standby',
+      'unverified',
+    ]) {
+      it('skips supplemental reads for ' + reason, async () => {
+        if (reason === 'browser') platform.supportsLocalLights = false
+        if (reason === 'auto') mi.auth.lanOnly.set(false)
+        if (reason === 'text') mi.getReadings.mockResolvedValue({ ...report, omittedText: 8 })
+        if (reason === 'unverified')
+          mi.getReadings.mockResolvedValue({ ...report, verifySpec: true })
+        if (reason === 'standby') mi.getReadings.mockResolvedValue({ ...report, local: 'Standby' })
+        const { toggle } = await info({
+          ...device,
+          isOnline: reason !== 'offline',
+          rowRef: reason === 'missing row' ? '' : 'row',
+        })
+        await toggle()
+        expect(mi.readOmitted).not.toHaveBeenCalled()
+      })
     }
   })
 

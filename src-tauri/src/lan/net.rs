@@ -13,6 +13,7 @@ pub trait Network: Send + Sync {
 }
 
 pub trait Datagram: Send + Sync {
+    fn interface(&self) -> Interface;
     fn current(&self) -> bool;
     fn send(&self, data: &[u8]) -> bool;
     fn receive(&self) -> Pin<Box<dyn Future<Output = Option<Vec<u8>>> + Send + '_>>;
@@ -106,6 +107,9 @@ impl Network for System {
     }
 }
 impl Datagram for Socket {
+    fn interface(&self) -> Interface {
+        self.interface.clone()
+    }
     fn current(&self) -> bool {
         route(self.ip).is_some_and(|(_, iface)| iface == self.interface)
     }
@@ -126,7 +130,7 @@ impl Datagram for Socket {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     #[test]
     fn only_direct_private_hosts() {
@@ -155,7 +159,7 @@ mod tests {
         Ipv4Addr::new(192, 168, 1, last)
     }
 
-    fn adapter(id: u8) -> Interface {
+    pub(crate) fn adapter(id: u8) -> Interface {
         Interface {
             name: format!("en{id}"),
             index: Some(id.into()),

@@ -607,6 +607,32 @@ describe('desktop sign-in and devices', () => {
     expect(ipc.mock.calls.map(([cmd]) => cmd)).toEqual(['login', 'get_devices'])
   })
 
+  it('binds omitted fields to one current row and ignores replacement during IPC', async () => {
+    auth.session.set({ ...first, account: null, warning: false })
+    auth.lanOnly.set(true)
+    const mi = TestBed.inject(MiService)
+    const device = { ...lamp, localControl: true, rowRef: 'row', isOnline: true }
+    queries.setQueryData(['devices', first.id], [device])
+    const row = queries.getQueryData<Device[]>(['devices', first.id])![0]
+    const next = pending<unknown>()
+    ipc.mockReturnValueOnce(next.promise)
+    const result = mi.readOmitted(row, 2)
+    expect(ipc).toHaveBeenCalledExactlyOnceWith('read_omitted', {
+      sessionId: first.id,
+      listed: {
+        target: { did: row.did, model: row.model, specType: row.spec_type },
+        rowRef: 'row',
+        revision: 0,
+      },
+      page: 2,
+    })
+    queries.setQueryData(['devices', first.id], [{ ...device, rowRef: 'new' }])
+    next.resolve([])
+    expect(await result).toBeNull()
+    expect(await mi.readOmitted(row, 2)).toBeNull()
+    expect(ipc).toHaveBeenCalledTimes(1)
+  })
+
   it('never replaces a card with another, missing or ambiguous device', async () => {
     auth.session.set({ ...first, account: null, warning: false })
     const mi = TestBed.inject(MiService)

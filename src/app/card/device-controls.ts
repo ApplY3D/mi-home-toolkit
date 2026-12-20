@@ -711,6 +711,33 @@ export class DeviceControls {
     }, gather)
   }
 
+  // Share exclusion with refresh and gestures, without publishing a new card view.
+  readOmitted(page: number, done: (rows: ReadingService[] | null) => void) {
+    if (
+      !this.info ||
+      !this.inView() ||
+      this.busy() ||
+      this.stale() ||
+      !this.lanOnly ||
+      !this.device.isOnline ||
+      this.local() !== 'Active'
+    )
+      return false
+    const generation = this.generation
+    let rows: ReadingService[] | null = null
+    return this.queue.run(
+      this.device.did,
+      async () => {
+        rows = await this.mi.readOmitted(this.device, page).catch(() => null)
+      },
+      () => {
+        if (this.pending()) this.advance()
+        // Release the device before the panel can request the next batch.
+        done(generation === this.generation && this.inView() ? rows : null)
+      }
+    )
+  }
+
   showInfo(open: boolean) {
     this.info = open
     if (this.hasLan && !this.pending()) this.schedule()

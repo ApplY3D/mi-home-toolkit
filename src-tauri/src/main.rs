@@ -195,6 +195,19 @@ async fn set_property(
 }
 
 #[tauri::command]
+async fn read_omitted(
+    state: State<'_, AppState>,
+    session_id: u64,
+    listed: miio::RawTarget,
+    page: usize,
+) -> Result<Vec<miio::miot::ReadingService>, CommandError> {
+    state
+        .omitted(session_id, &listed, page)
+        .await
+        .ok_or(CommandError::RequestFailed)
+}
+
+#[tauri::command]
 async fn get_readings(
     state: State<'_, AppState>,
     session_id: u64,
@@ -295,6 +308,7 @@ fn main() -> anyhow::Result<()> {
             reveal_token,
             get_spec,
             get_readings,
+            read_omitted,
             read_lan_control,
             set_light,
             set_property,

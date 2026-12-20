@@ -543,6 +543,186 @@ async fn local_budget_keeps_settings_and_their_peers_before_diagnostics() {
 }
 
 #[tokio::test]
+async fn local_settings_keep_their_late_peers_and_existing_readings() {
+    let mut spec = settings();
+    let mut numbers: Value = serde_json::from_str(include_str!("numbers.json")).unwrap();
+    // Compete with low-IID diagnostics, a measurement and a read-only detail.
+    let counters = (1..=18).map(|i| diagnostic(i, "uint8")).collect::<Vec<_>>();
+    spec["services"].as_array_mut().unwrap().extend([
+        numbers["services"][1].take(),
+        numbers["services"][2].take(),
+        json!({"iid":3,"type":"urn:example-spec:service:extra:000000AB","properties":counters}),
+        json!({"iid":2,"type":"urn:miot-spec-v2:service:environment:0000780A","properties":[
+            {"iid":1,"type":"urn:miot-spec-v2:property:co2-density:0000004B","access":["read"],"format":"float","unit":"ppm"},
+            {"iid":2,"type":"urn:miot-spec-v2:property:door-state:00000A34","access":["read"],"format":"bool"}]})
+    ]);
+    let mut rows = station();
+    rows.extend([row(2, 1, json!(400)), row(2, 2, json!(true))]);
+    rows.extend([
+        row(6, 1, json!(2.0)),
+        row(6, 4, json!(-0.25)),
+        row(8, 2, json!(-23)),
+    ]);
+    rows.extend((1..=18).map(|i| row(3, i, json!(1))));
+    let mut expected = None;
+    for _ in 0..2 {
+        let (mi, catalog, t) = fixture(&spec).await;
+        let plan = catalog
+            .local_plan(&mi.transport, &t, false, true)
+            .await
+            .unwrap();
+        let batches = plan.batches(&t);
+        assert_eq!(batches.len(), 3);
+        assert!(batches.iter().all(|b| b.as_array().unwrap().len() == 6));
+        assert_eq!(&batches, expected.get_or_insert(batches.clone()));
+        let fresh = plan.decode(&t, replies(&plan, &t, &rows)).unwrap();
+        let (read, view) = plan.issue(&catalog, &t, fresh).unwrap();
+        let read = serde_json::to_value(read).unwrap();
+        assert_eq!(read["omitted"], 11);
+        let services = &read["services"];
+        assert_eq!(services[0]["properties"][0]["hint"], "Measurement");
+        assert_eq!(services[0]["properties"][1]["detail"], "ReadOnly");
+        assert_eq!(services[1]["properties"].as_array().unwrap().len(), 7);
+        assert_eq!(
+            services[2]["properties"][0]["control"]["domain"]["step"],
+            0.012
+        );
+        assert_eq!(
+            services[2]["properties"][1]["control"]["domain"]["min"],
+            -0.25
+        );
+        assert_eq!(
+            services[3]["properties"][0]["control"]["domain"]["min"],
+            -23
+        );
+        let palette = &services[5]["properties"];
+        assert_eq!(palette[0]["piid"], 4);
+        assert_eq!(palette[1]["piid"], 6);
+        assert_eq!(palette[0]["control"]["setting"], true);
+        let change = request(&t, 71, &palette[0], json!(false));
+        let Ok(recheck) = view.validate(&catalog, &change) else {
+            panic!()
+        };
+        assert_eq!(recheck.batches(&t), batches);
+        let mut off = rows.clone();
+        off[2]["value"] = json!(false);
+        assert!(!view.unchanged(
+            &recheck.decode(&t, replies(&recheck, &t, &off)).unwrap(),
+            &change
+        ));
+        mi.transport.finish();
+        for service in spec["services"].as_array_mut().unwrap() {
+            if let Some(properties) = service.get_mut("properties").and_then(Value::as_array_mut) {
+                properties.reverse();
+            }
+        }
+        spec["services"].as_array_mut().unwrap().reverse();
+    }
+}
+
+#[tokio::test]
+async fn a_lone_free_slot_skips_an_incomplete_pair_for_an_independent_setting() {
+    let mut spec = vendor_settings();
+    let mut counters = (1..=16).map(|i| diagnostic(i, "bool")).collect::<Vec<_>>();
+    let mut duration = diagnostic(17, "uint32");
+    duration["unit"] = json!("seconds");
+    counters.extend([duration, diagnostic(18, "uint32")]);
+    spec["services"].as_array_mut().unwrap().extend([
+        json!({"iid":3,"type":"urn:example-spec:service:extra:000000AB","properties":counters}),
+        settings()["services"][1].take(),
+    ]);
+    let (mi, catalog, t) = fixture(&spec).await;
+    let plan = catalog
+        .local_plan(&mi.transport, &t, false, true)
+        .await
+        .unwrap();
+    let batches = plan.batches(&t);
+    assert_eq!(batches[2][4], json!({"did":"d1","siid":3,"piid":17}));
+    assert_eq!(batches[2][5], json!({"did":"d1","siid":83,"piid":17}));
+    mi.transport.finish();
+}
+
+#[tokio::test]
+async fn one_unsupported_local_peer_only_allows_independent_changes() {
+    let (mi, catalog, t) = fixture(&settings()).await;
+    let plan = catalog
+        .local_plan(&mi.transport, &t, false, true)
+        .await
+        .unwrap();
+    let auto = catalog
+        .local_plan(&mi.transport, &t, false, false)
+        .await
+        .unwrap();
+    let mut rows = station();
+    rows[2] = json!({"did":"d1","siid":71,"piid":6,"code":-4001});
+    assert!(auto.decode(&t, replies(&auto, &t, &rows)).is_none());
+    let decode = |rows: &[Value]| plan.decode(&t, replies(&plan, &t, rows)).unwrap();
+    let (read, view) = plan.issue(&catalog, &t, decode(&rows)).unwrap();
+    let read = serde_json::to_value(read).unwrap();
+    assert!(read.get("batchFailed").is_none());
+    assert_eq!(
+        read["services"][1]["properties"][1]["state"]["kind"],
+        "Unsupported"
+    );
+    assert!(!read["services"][1].to_string().contains("ticket"));
+    let change = request(&t, 19, &read["services"][0]["properties"][0], json!(30));
+    let Ok(recheck) = view.validate(&catalog, &change) else {
+        panic!()
+    };
+    let fresh = |rows: &[Value]| recheck.decode(&t, replies(&recheck, &t, rows));
+    assert!(view.unchanged(&fresh(&rows).unwrap(), &change));
+    for i in [3, 5] {
+        let mut changed = rows.clone();
+        changed[i]["value"] = if i == 3 { json!(true) } else { json!(35) };
+        assert!(!view.unchanged(&fresh(&changed).unwrap(), &change));
+    }
+    let mut moved = station();
+    moved[0] = json!({"did":"d1","siid":71,"piid":29,"code":-4003});
+    assert!(fresh(&moved).is_none());
+    assert!(!view.unchanged(&decode(&moved), &change));
+    // A recovered field cannot fail again under the replacement view.
+    let (recovered, view) = recheck
+        .issue(&catalog, &t, fresh(&station()).unwrap())
+        .unwrap();
+    let recovered = serde_json::to_value(recovered).unwrap();
+    let change = request(
+        &t,
+        19,
+        &recovered["services"][0]["properties"][0],
+        json!(30),
+    );
+    assert!(!view.unchanged(&decode(&rows), &change));
+
+    for case in [
+        "missing", "offline", "unknown", "message", "error", "value", "two", "mixed", "invalid",
+    ] {
+        let mut bad = rows.clone();
+        match case {
+            "missing" => {
+                bad.remove(2);
+            }
+            "offline" => bad[2]["code"] = json!(-704000011),
+            "unknown" => bad[2]["code"] = json!(-66),
+            "two" => bad[0] = moved[0].clone(),
+            "mixed" => bad[0]["code"] = json!(-4003),
+            "invalid" => bad[2] = row(71, 6, json!(1)),
+            field => bad[2][field] = json!(true),
+        }
+        assert!(fresh(&bad).is_none(), "{case}");
+        let (read, _) = plan.issue(&catalog, &t, decode(&bad)).unwrap();
+        let read = serde_json::to_value(read).unwrap();
+        assert_eq!(read["batchFailed"], true, "{case}");
+        assert!(!read.to_string().contains("ticket"), "{case}");
+        if case == "mixed" {
+            let props = &read["services"][1]["properties"];
+            assert_eq!(props[1]["state"]["kind"], "Unsupported");
+            assert_eq!(props[2]["state"]["kind"], "Unavailable");
+        }
+    }
+    mi.transport.finish();
+}
+
+#[tokio::test]
 async fn text_in_any_position_is_counted_and_auto_preserves_the_cloud_read() {
     for at in [0, 1, 3] {
         let mut spec = humidifier();

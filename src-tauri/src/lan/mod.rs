@@ -60,6 +60,14 @@ struct Peer {
 impl Peer {
     async fn open(net: &dyn Network, access: &Access, protocol: Protocol) -> Option<Self> {
         let socket = net.open(access.ip)?;
+        Self::hello(socket, access, protocol).await
+    }
+
+    async fn hello(
+        socket: Box<dyn net::Datagram>,
+        access: &Access,
+        protocol: Protocol,
+    ) -> Option<Self> {
         if !socket.send(&packet::HELLO) {
             return None;
         }
@@ -150,7 +158,7 @@ struct Shared {
     only: bool,
     modes: u64,
     views: HashMap<u32, View>,
-    properties: HashMap<u32, (u64, miio::miot::local::View)>,
+    properties: HashMap<u32, miot::Published>,
     retry: HashMap<u32, Instant>,
 }
 impl Shared {

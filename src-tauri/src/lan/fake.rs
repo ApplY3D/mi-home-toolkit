@@ -46,6 +46,7 @@ pub struct Bulb {
 #[derive(Default)]
 pub struct Home {
     pub reachable: Mutex<bool>,
+    pub interface: Mutex<u8>,
     pub connects: Mutex<Vec<Ipv4Addr>>,
     pub bulb: Arc<Mutex<Bulb>>,
 }
@@ -64,6 +65,7 @@ struct Endpoint {
     bulb: Arc<Mutex<Bulb>>,
     response: Mutex<Option<Vec<u8>>>,
     initial_changes: usize,
+    interface: u8,
 }
 impl Network for Home {
     fn open(&self, ip: Ipv4Addr) -> Option<Box<dyn Datagram>> {
@@ -74,11 +76,15 @@ impl Network for Home {
         Some(Box::new(Endpoint {
             bulb: self.bulb.clone(),
             response: Mutex::default(),
+            interface: *self.interface.lock().unwrap(),
             initial_changes: self.bulb.lock().unwrap().changes.len(),
         }))
     }
 }
 impl Datagram for Endpoint {
+    fn interface(&self) -> if_addrs::Interface {
+        super::net::tests::adapter(self.interface + 8)
+    }
     fn current(&self) -> bool {
         self.bulb.lock().unwrap().behavior != Behavior::RouteChanged
     }
