@@ -4619,6 +4619,7 @@ describe('device cards', () => {
       expect(panel.textContent).toContain('Offline')
       expect(panel.textContent).toContain('Last read')
       expect(panel.textContent).toContain('Read-only')
+      expect(panel.textContent).not.toContain('Cloud check skipped')
     } finally {
       mi.auth.lanOnly.set(false)
     }
@@ -4706,6 +4707,60 @@ describe('device cards', () => {
     expect(card.message()).toBe('')
   })
 
+  it('explains an offline list skip in Device info without requesting status', async () => {
+    const { host, open, button, settle } = await render({ ...bulb, isOnline: false })
+    const panel = await open()
+    button('Device info').click()
+    await settle()
+    expect(panel.textContent).toContain('Cloud check skipped (listed offline)')
+    expect(host.querySelector('article')!.textContent).not.toContain('Cloud check skipped')
+    expect(mi.getReadings).not.toHaveBeenCalled()
+  })
+
+  it('does not attribute LAN only to an offline listing', async () => {
+    mi.auth.lanOnly.set(true)
+    try {
+      const { open, button, settle } = await render({ ...bulb, isOnline: false })
+      const panel = await open()
+      button('Device info').click()
+      await settle()
+      expect(panel.textContent).toContain('Unavailable with LAN only')
+      expect(panel.textContent).not.toContain('Cloud check skipped')
+      expect(mi.getReadings).not.toHaveBeenCalled()
+    } finally {
+      mi.auth.lanOnly.set(false)
+    }
+  })
+
+  it('distinguishes a skipped cloud check from a pending read, failure or offline reply', async () => {
+    const reply = pending()
+    const local = { Skipped: 'Text' }
+    mi.getReadings.mockReturnValueOnce(reply.promise)
+    const device = { ...station, localControl: true, isOnline: false }
+    const { open, button, settle, replace, fixture } = await render(device)
+    const panel = await open()
+    button('Device info').click()
+    await settle()
+    expect(panel.textContent).toContain('Checking…')
+    expect(panel.textContent).not.toContain('Cloud check skipped')
+    reply.resolve({ kind: 'Offline', local })
+    await expect.poll(() => panel.textContent).toContain('Local read skipped')
+    expect(panel.textContent).toContain('Cloud check skipped (listed offline)')
+    mi.getReadings.mockResolvedValueOnce({ kind: 'ReadFailed', local })
+    await replace({ ...device, isOnline: true })
+    expect(panel.textContent).toContain('Cloud read failed')
+    expect(panel.textContent).not.toContain('Cloud check skipped')
+    mi.getReadings.mockResolvedValueOnce({
+      ...available,
+      local,
+      services: [{ ...light, properties: [{ ...power, state: { kind: 'Offline' } }] }],
+    })
+    fixture.componentInstance.controls()!.refresh('manual')
+    await expect.poll(() => panel.textContent).toContain('Offline')
+    expect(panel.textContent).not.toContain('Cloud check skipped')
+    expect(mi.getReadings).toHaveBeenCalledTimes(3)
+  })
+
   it('never calls a candidate online before a reply or after a failed local read', async () => {
     const reply = pending()
     mi.getReadings.mockReturnValueOnce(reply.promise)
@@ -4720,6 +4775,7 @@ describe('device cards', () => {
     button('Device info').click()
     await settle()
     expect(panel.textContent).toContain('last known address')
+    expect(panel.textContent).not.toContain('Cloud check skipped')
     expect(button('Send raw command')).toBeUndefined()
   })
 

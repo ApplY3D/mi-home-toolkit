@@ -55,7 +55,7 @@
   <dt>Status read</dt>
   <dd>
     <span role="status">
-      {{ card().local() === 'Active' ? 'Local (miIO)' : card().status() }}
+      {{ statusRead() }}
       @if (card().incomplete()) {
         <span class="block">{{ card().incomplete() }}</span>
       } @else if (view?.snapshot?.verifySpec) {
