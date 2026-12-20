@@ -67,7 +67,7 @@ pub struct Choice {
 
 // Both IPC paths pass through JavaScript JSON.parse. Keep integers exact
 // in Rust and use decimal text only where JS numbers would lose precision.
-const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+pub(super) const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
 
 fn ipc_number(n: &Number) -> Value {
     if !n.is_f64()

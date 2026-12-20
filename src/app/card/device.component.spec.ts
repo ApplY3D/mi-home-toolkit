@@ -827,6 +827,13 @@ describe('device cards', () => {
           label: 'Station',
           properties: [
             reading,
+            {
+              ...reading,
+              piid: 19,
+              label: 'Water',
+              unit: 'celsius',
+              state: value(23.399999618530273),
+            },
             { piid: 2, detail: 'Choice', label: '阶段', state: value(9, '静音') },
             { piid: 5, detail: 'Range', label: 'Level', state: value(0), unit: 'percentage' },
             { piid: 14, label: 'Private', state: value('secret') },
@@ -861,7 +868,16 @@ describe('device cards', () => {
     await settle()
     expect(details.open).toBe(true)
     const text = details.textContent
-    for (const expected of ['71.8', '4.8', '0 h', '0%', '静音', 'false', 'No control'])
+    for (const expected of [
+      '71.8',
+      '4.8',
+      '0 h',
+      '0%',
+      '静音',
+      'false',
+      'No control',
+      '23.399999618530273 °C',
+    ])
       expect(text).toContain(expected)
     for (const hidden of ['secret', 'Missing', 'Specialized']) expect(text).not.toContain(hidden)
     expect(details.querySelectorAll('section')).toHaveLength(2)

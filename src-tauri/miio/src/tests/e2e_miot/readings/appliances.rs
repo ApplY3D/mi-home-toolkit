@@ -894,6 +894,166 @@ async fn panel_values_follow_the_reported_keys_on_an_unfamiliar_device() {
 }
 
 #[tokio::test]
+async fn signed_and_decimal_details_use_pinned_bounds_without_granting_controls() {
+    let doc = json!({"type":"urn:miot-spec-v2:device:station:0000ABCD:example-north:3","services":[
+        {"iid":71,"type":"urn:miot-spec-v2:service:meter:000078EF:example-north:1","description":"鱼缸",
+        "properties":[{"iid":19,"type":"urn:miot-spec-v2:property:temperature:00000020:example-north:1",
+        "description":"水温","format":"float","access":["read","write"],"unit":"celsius","value-range":[-5.05,4.95,0.1]}]}]});
+    for (patch, value, expected) in [
+        (json!({}), json!(-4.95), true),
+        (
+            json!({"format":"int8","value-range":[-30,100,1]}),
+            json!(-29),
+            true,
+        ),
+        (
+            json!({"unit":"mg/m3","value-range":[0,4,0.001]}),
+            json!(0.001),
+            true,
+        ),
+        (json!({"value-range":[0,1,1e-100]}), json!(1e-100), true),
+        (
+            json!({"unit":"percentage","value-range":[0,100,0.1]}),
+            json!(99.9),
+            true,
+        ),
+        // The step describes the published range. A sensor can return
+        // intermediate values, including a 32-bit float widened to f64.
+        (json!({"value-range":[-40,125,0.1]}), json!(23.45), true),
+        (
+            json!({"value-range":[-40,125,0.1],"access":["read"]}),
+            json!(23.4_f32 as f64),
+            true,
+        ),
+        (json!({"value-range":[-40,125,0.1]}), json!(126), false),
+        (
+            json!({"format":"int16","value-range":[-40,60,5]}),
+            json!(-7),
+            true,
+        ),
+        (
+            json!({"format":"uint16","value-range":[0,60,5]}),
+            json!(7),
+            false,
+        ),
+        (json!({"unit":"percentage"}), json!(-4.95), false),
+        (json!({"unit":"%","value-range":[0,101,1]}), json!(1), false),
+        (
+            json!({"value-range":[0,1,0.1]}),
+            json!(0.30000000000000004),
+            true,
+        ),
+        (json!({"value-range":[0,1,0.3]}), json!(0.3), false),
+        (json!({}), json!(-5.15), false),
+        (json!({}), json!(-4.9), true),
+        (json!({"value-range":[1,1,0.1]}), json!(1), false),
+        (json!({"unit":"none"}), json!(-4.95), false),
+        (json!({"unit":"arcdegress"}), json!(-4.95), false),
+        (json!({"description":"密码"}), json!(-4.95), false),
+        (
+            json!({"type":"urn:vendor-spec:property:temperature:00000020"}),
+            json!(-4.95),
+            false,
+        ),
+        (
+            json!({"type":"urn:miot-spec-v2:property:temperature:00000020:other:1"}),
+            json!(-4.95),
+            false,
+        ),
+        (
+            json!({"format":"int8","value-range":[-128,128,1]}),
+            json!(1),
+            false,
+        ),
+        (
+            json!({"format":"int64","value-range":[0,9007199254740991_i64,1]}),
+            json!(9007199254740991_i64),
+            true,
+        ),
+        (
+            json!({"format":"float","value-range":[0,9007199254740992_i64,1]}),
+            json!(9007199254740992.0),
+            false,
+        ),
+    ] {
+        let mut spec = doc.clone();
+        let p = &mut spec["services"][0]["properties"][0];
+        p.as_object_mut()
+            .unwrap()
+            .extend(patch.as_object().unwrap().clone());
+        let (mi, catalog, target) = fixture(&spec).await;
+        let services = report(&mi, &catalog, &target, &[row(71, 19, value.clone())]).await;
+        let r = &services[0]["properties"][0];
+        assert_eq!(r["state"]["value"], value, "{patch}");
+        assert_eq!(r["unit"], spec["services"][0]["properties"][0]["unit"]);
+        assert_eq!(
+            r.get("detail"),
+            expected.then_some(&json!("ReadOnly")),
+            "{patch}"
+        );
+        assert!(r.get("control").is_none() && r.get("hint").is_none());
+        assert_eq!(mi.transport.finish().len(), 4);
+    }
+
+    let mut duplicate = doc.clone();
+    let mut other = doc["services"][0]["properties"][0].clone();
+    other["iid"] = json!(20);
+    duplicate["services"][0]["properties"]
+        .as_array_mut()
+        .unwrap()
+        .push(other);
+    for (spec, pinned) in [(doc, false), (duplicate, true)] {
+        let (mi, catalog, target) = appliance(&spec, pinned).await;
+        let mut rows = vec![row(71, 19, json!(-4.95))];
+        if pinned {
+            rows.push(row(71, 20, json!(-4.95)));
+        }
+        let services = report(&mi, &catalog, &target, &rows).await;
+        for r in services[0]["properties"].as_array().unwrap() {
+            assert_eq!(r["state"]["value"], -4.95);
+            assert!(r.get("detail").is_none() && r.get("control").is_none());
+        }
+        mi.transport.finish();
+    }
+}
+
+#[tokio::test]
+async fn decimal_details_stay_standard_beside_a_vendor_setting() {
+    let mut spec = vendor_station();
+    let mut sample = json!({"iid":19,"type":"urn:upstream-spec:property:depth:00000123:example-north:2",
+        "description":"Depth","format":"float","access":["read","write"],"unit":"cm","value-range":[0,1,0.01]});
+    spec["services"][1]["properties"]
+        .as_array_mut()
+        .unwrap()
+        .push(sample.clone());
+    sample["type"] = json!("urn:miot-spec-v2:property:depth:00000123:example-north:2");
+    spec["services"].as_array_mut().unwrap().push(
+        json!({"iid":71,"type":"urn:miot-spec-v2:service:meter:000078EF:example-north:1",
+        "description":"Tank","properties":[sample]}),
+    );
+    let (mi, catalog, t) = fixture(&spec).await;
+    let services = report(
+        &mi,
+        &catalog,
+        &t,
+        &[
+            row(83, 17, json!(false)),
+            row(83, 19, json!(0.05)),
+            row(71, 19, json!(0.05)),
+        ],
+    )
+    .await;
+    let vendor = &services[0]["properties"];
+    assert_eq!(vendor[0]["control"]["vendor"], true);
+    assert_eq!(vendor[0]["control"]["domain"]["kind"], "Toggle");
+    assert!(vendor[1].get("detail").is_none() && vendor[1].get("control").is_none());
+    let standard = &services[1]["properties"][0];
+    assert_eq!(standard["detail"], "ReadOnly");
+    assert!(standard.get("control").is_none());
+    assert_eq!(mi.transport.finish().len(), 4);
+}
+
+#[tokio::test]
 async fn panel_keeps_private_opaque_and_ambiguous_values_in_diagnostics() {
     let prop = json!({"iid":1,"type":"urn:miot-spec-v2:property:state:00000A02","format":"uint8","access":["read"],"unit":"percentage","value-range":[0,100,1]});
     let mut props = vec![];
