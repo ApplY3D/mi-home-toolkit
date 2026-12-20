@@ -2611,3 +2611,43 @@ test('raw drafts require a unique, current individual row and the original revis
   assert.deepEqual(await send(draft(current[0], 1)), ['on'])
   assert.equal(calls.filter(c => c.url.includes('/rpc/')).length, 1)
 })
+
+test('a new family exposes only validated panel readings and no writable tickets', async t => {
+  const model = 'sample.station.alpine'
+  const type = 'urn:miot-spec-v2:device:station:0000ABCD:sample-alpine:3'
+  const target = { did: lamp.did, model, specType: type }
+  const services = [{
+    iid: 71, type: 'urn:miot-spec-v2:service:meter:000078EF:sample-alpine:2',
+    properties: [
+      { iid: 8, type: 'urn:miot-spec-v2:property:remaining:00000A01', format: 'uint16',
+        unit: 'hours', 'value-range': [1, 101, 5], access: ['read'] },
+      { iid: 2, type: 'urn:miot-spec-v2:property:stage:00000A02', format: 'uint8',
+        'value-list': [{ value: 9, description: '静音' }, { value: 2, description: '快速' }],
+        access: ['read', 'write'] },
+      { iid: 5, type: 'urn:miot-spec-v2:property:level:00000A03', format: 'uint8',
+        unit: 'percentage', 'value-range': [0, 100, 1], access: ['read', 'write'] },
+      { iid: 1, type: 'urn:vendor-spec:property:active:00000A10', format: 'bool', access: ['read'] },
+    ],
+  }, {
+    iid: 4, type: 'urn:miot-spec-v2:service:meter:000078EF:sample-alpine:2',
+    properties: [{ iid: 2, type: 'urn:miot-spec-v2:property:active:00000A10',
+      format: 'bool', access: ['read', 'write'] }],
+  }]
+  const result = [[4, 2, false], [71, 5, 0], [71, 2, 9], [71, 8, 11], [71, 1, true]]
+    .map(([siid, piid, value]) => ({ ...reading, siid, piid, value }))
+  const { calls, invoke, login } = await fixture(
+    t, sign(), direct(), token(), inventory({ ...lamp, model, spec_type: type }),
+    response({ instances: [{ model, type, version: 3 }] }), response({ type, services }),
+    response({ code: 0, result })
+  )
+  const { id: sessionId } = await login().result
+  await invoke('get_devices', { sessionId })
+  const view = await invoke('get_readings', { sessionId, target, refreshSpec: false })
+  const rows = view.services.flatMap(s => s.properties)
+  assert.deepEqual(rows.map(r => r.detail), ['ReadOnly', 'Choice', 'Range', undefined, 'Toggle'])
+  assert.equal(rows[1].state.choice, '静音')
+  assert.ok(rows.every(r => !r.control && !r.hint))
+  const change = { target, siid: 71, piid: 2, ticket: 'invented', value: 2 }
+  assert.deepEqual(await invoke('set_property', { sessionId, change }), { kind: 'Stale' })
+  assert.equal(calls.length, 7)
+})

@@ -298,6 +298,9 @@ pub struct ReadingService {
 
 #[derive(Serialize)]
 pub struct Reading {
+    /// Optional read-only presentation. A candidate shape carries no ticket.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hint: Option<&'static str>,
     pub piid: u32,
@@ -806,14 +809,21 @@ fn append_batch(
             });
         }
         let row = matches.remove(&(s.iid, p.iid)).flatten();
+        let state = row.map_or(ReadingState::Unavailable, |v| decode(p, v));
+        let hint = display_hint(spec, s, p);
         services.last_mut().unwrap().properties.push(Reading {
-            hint: display_hint(spec, s, p),
+            detail: if hint.is_none() {
+                policy::detail(spec, s, p, &state)
+            } else {
+                None
+            },
+            hint,
             piid: p.iid,
             label: p.label.clone(),
             format: p.format.clone(),
             unit: p.unit.clone(),
             control: None,
-            state: row.map_or(ReadingState::Unavailable, |v| decode(p, v)),
+            state,
         });
     }
 }

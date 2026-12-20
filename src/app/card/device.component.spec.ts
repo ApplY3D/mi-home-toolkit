@@ -166,6 +166,90 @@ describe('device cards', () => {
     }
   }
 
+  it('keeps extra readings in the panel, grouped by service and separate from shortcuts', async () => {
+    const reading = { piid: 8, detail: 'ReadOnly', label: '余量', state: value(0), unit: 'hours' }
+    mi.getReadings.mockResolvedValue({
+      ...available,
+      batchFailed: true,
+      services: [
+        {
+          siid: 71,
+          label: 'Station',
+          properties: [
+            reading,
+            { piid: 2, detail: 'Choice', label: '阶段', state: value(9, '静音') },
+            { piid: 5, detail: 'Range', label: 'Level', state: value(0), unit: 'percentage' },
+            { piid: 14, label: 'Private', state: value('secret') },
+            { piid: 15, label: 'Missing', state: { kind: 'Unavailable' } },
+            { ...reading, piid: 10, hint: 'Measurement', label: 'Specialized' },
+          ],
+        },
+        {
+          siid: 4,
+          label: 'Station',
+          properties: [{ ...reading, detail: 'Toggle', state: value(false), unit: null }],
+        },
+      ],
+    })
+    const { host, fixture, open, settle, button } = await render({
+      ...bulb,
+      model: 'new.station.one',
+    })
+    const card = fixture.componentInstance.controls()!
+    expect(card.view()).toMatchObject({
+      power: undefined,
+      shortcuts: [],
+      defaults: [],
+      lit: undefined,
+    })
+    expect(host.querySelector('article')!.textContent).not.toContain('余量')
+    const panel = await open()
+    const details = panel.querySelector('details')!
+    expect(details).not.toBeNull()
+    expect(details.open).toBe(false)
+    details.querySelector('summary')!.click()
+    await settle()
+    expect(details.open).toBe(true)
+    const text = details.textContent
+    for (const expected of ['71.8', '4.8', '0 h', '0%', '静音', 'false', 'No control'])
+      expect(text).toContain(expected)
+    for (const hidden of ['secret', 'Missing', 'Specialized']) expect(text).not.toContain(hidden)
+    expect(details.querySelectorAll('section')).toHaveLength(2)
+    expect(details.querySelector('input,button,select,[role=switch]')).toBeNull()
+    expect(mi.getSpec).not.toHaveBeenCalled()
+    expect(mi.getReadings).toHaveBeenCalledTimes(1)
+    expect(mi.setProperty).not.toHaveBeenCalled()
+    card.stale.set(true)
+    await settle()
+    expect(panel.querySelector('details')).toBeNull()
+    card.stale.set(false)
+    await settle()
+    button('Device info').click()
+    await settle()
+    const preview = panel.querySelector<HTMLTextAreaElement>(
+      'textarea[aria-label="Diagnostic summary"]'
+    )!
+    expect(preview.value).not.toMatch(/余量|Station|71\.8|静音|secret/)
+  })
+
+  it('keeps unverified extra readings out of the panel', async () => {
+    mi.getReadings.mockResolvedValue({
+      ...available,
+      verifySpec: true,
+      services: [
+        {
+          siid: 4,
+          label: 'Service',
+          properties: [{ piid: 1, detail: 'Toggle', label: 'Unverified', state: value(true) }],
+        },
+      ],
+    })
+    const { open } = await render({ ...bulb, model: 'new.station.one' })
+    const panel = await open()
+    expect(panel.textContent).not.toContain('Unverified')
+    expect(panel.textContent).toContain('Refresh to verify')
+  })
+
   it('reads again when cache clearing invalidates a read in flight', async () => {
     const slow = pending()
     mi.getReadings.mockReturnValueOnce(slow.promise)

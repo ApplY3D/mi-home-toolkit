@@ -837,3 +837,99 @@ async fn a_measurement_precedes_raw_diagnostics_at_the_boundary() {
     );
     mi.transport.finish();
 }
+
+#[tokio::test]
+async fn panel_values_follow_the_reported_keys_on_an_unfamiliar_device() {
+    let spec = json!({"type":"urn:miot-spec-v2:device:station:0000ABCD:example-north:3","services":[
+        {"iid":71,"description":"读数","type":"urn:miot-spec-v2:service:meter:000078EF:example-north:2","properties":[
+            {"iid":8,"type":"urn:miot-spec-v2:property:remaining:00000A01","description":"余量","format":"uint16","unit":"hours","value-range":[1,101,5],"access":["read"]},
+            {"iid":2,"type":"urn:miot-spec-v2:property:stage:00000A02","description":"阶段","format":"uint8","value-list":[{"value":9,"description":"静音"},{"value":2,"description":"快速"}],"access":["read","write"]},
+            {"iid":5,"type":"urn:miot-spec-v2:property:level:00000A03","format":"uint8","unit":"percentage","value-range":[0,100,1],"access":["read","write"]}]},
+        {"iid":4,"description":"读数","type":"urn:miot-spec-v2:service:meter:000078EF:example-north:2","properties":[
+            {"iid":2,"type":"urn:miot-spec-v2:property:active:00000A10","format":"bool","access":["read","write"]}]}
+    ]});
+    let (mi, catalog, t) = fixture(&spec).await;
+    let mut rows = [
+        row(4, 2, json!(false)),
+        row(71, 5, json!(0)),
+        row(71, 2, json!(9)),
+        row(71, 8, json!(11)),
+    ];
+    let services = report(&mi, &catalog, &t, &rows).await;
+    let p = &services[0]["properties"];
+    assert_eq!(p[0]["detail"], "ReadOnly");
+    assert_eq!(p[1]["detail"], "Choice");
+    assert_eq!(p[1]["state"]["choice"], "静音");
+    assert_eq!(p[2]["detail"], "Range");
+    assert_eq!(services[1]["properties"][0]["detail"], "Toggle");
+    assert!(!services.to_string().contains("ticket"));
+    let plan = catalog
+        .local_plan(&mi.transport, &t, false, true)
+        .await
+        .unwrap();
+    let fresh = plan
+        .decode(&t, vec![serde_json::from_value(json!(rows)).unwrap()])
+        .unwrap();
+    let (local, _) = plan.issue(&catalog, &t, fresh).unwrap();
+    let local = serde_json::to_value(local).unwrap();
+    assert_eq!(local["services"][0], services[1]);
+    assert_eq!(local["services"][1]["properties"][0], p[1]);
+    rows[2]["value"] = json!(0);
+    rows[3]["value"] = json!(12);
+    let bad = report(&mi, &catalog, &t, &rows[1..]).await;
+    for p in [
+        &bad[0]["properties"][0],
+        &bad[0]["properties"][1],
+        &bad[1]["properties"][0],
+    ] {
+        assert!(p.get("detail").is_none());
+    }
+    assert_eq!(bad[0]["properties"][2]["detail"], "Range");
+    mi.transport.finish();
+}
+
+#[tokio::test]
+async fn panel_keeps_private_opaque_and_ambiguous_values_in_diagnostics() {
+    let prop = json!({"iid":1,"type":"urn:miot-spec-v2:property:state:00000A02","format":"uint8","access":["read"],"unit":"percentage","value-range":[0,100,1]});
+    let mut props = vec![];
+    for patch in [
+        json!({"type":"urn:vendor-spec:property:state:00000A02"}),
+        json!({"type":"urn:miot-spec-v2:property:on:00000A02"}),
+        json!({"type":"urn:miot-spec-v2:property:rfid-tag:00000A02"}),
+        json!({"description":"Serial number"}),
+        json!({"type":"urn:miot-spec-v2:property:state:00000A02:other:1"}),
+        json!({"description":"Temp\u{202e}erature"}),
+        json!({"description":"<script>"}),
+        json!({"unit":"\u{200b}hours"}),
+        json!({"value-range":[0,200,1]}),
+        json!({"value-range":[0,100,3]}),
+        json!({"value-range":null,"value-list":[{"value":1,"description":"Same"},{"value":7,"description":"same"}]}),
+        json!({"value-range":null,"format":"string"}),
+        json!({"value-range":null,"format":"uint32","unit":"none"}),
+        json!({}),
+    ] {
+        let mut p = prop.clone();
+        p.as_object_mut()
+            .unwrap()
+            .extend(patch.as_object().unwrap().clone());
+        p["iid"] = json!(props.len() + 1);
+        props.push(p);
+    }
+    let spec = json!({"type":"urn:miot-spec-v2:device:station:0000ABCD:example-north:3","services":[
+        {"iid":71,"type":"urn:miot-spec-v2:service:meter:000078EF","properties":props}]});
+    let (mi, catalog, t) = fixture(&spec).await;
+    let rows: Vec<_> = (1..=props.len())
+        .map(|i| {
+            row(
+                71,
+                i as u32,
+                if i == 12 { json!("sample") } else { json!(1) },
+            )
+        })
+        .collect();
+    let services = report(&mi, &catalog, &t, &rows).await;
+    let p = services[0]["properties"].as_array().unwrap();
+    assert_eq!(p.last().unwrap()["detail"], "ReadOnly");
+    assert!(p[..p.len() - 1].iter().all(|r| r.get("detail").is_none()));
+    mi.transport.finish();
+}

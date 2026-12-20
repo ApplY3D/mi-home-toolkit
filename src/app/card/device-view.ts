@@ -103,6 +103,7 @@ export function format(row: Reading | LightReading, raw = false) {
   if (!raw && ('field' in row ? lights[row.field] === 'Rgb' : row.hint === 'Rgb'))
     return rgbHex(value) || 'Unavailable'
   if (choice?.trim() && !raw) return choice
+  if (!raw && 'detail' in row && row.detail && typeof value === 'boolean') return String(value)
   const text = typeof value === 'boolean' ? (value ? 'On' : 'Off') : value === '' ? '“”' : value
   return (choice?.trim() ? choice + ' (' + text + ')' : text) + unit
 }
