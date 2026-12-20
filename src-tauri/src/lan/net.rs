@@ -118,6 +118,8 @@ impl Datagram for Socket {
     }
     fn receive(&self) -> Pin<Box<dyn Future<Output = Option<Vec<u8>>> + Send + '_>> {
         Box::pin(async move {
+            // Reserve a byte beyond the 2 KiB ceiling so a truncated reply cannot pass.
+            // See [limits](../../../docs/limits.md#lan-reads).
             let mut buf = vec![0; 2049];
             let n = self.recv.recv(&mut buf).await.ok()?;
             if n == buf.len() {

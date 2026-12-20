@@ -1,0 +1,88 @@
+# Development
+
+## Desktop
+
+Use [the project's Node.js and pnpm versions](../package.json), stable Rust
+and the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/)
+for your platform. The [release workflow](../.github/workflows/release.yml)
+lists the Ubuntu packages. Run the [desktop commands](../README.md#development)
+from the repository root. CI and release builds use
+`pnpm install --frozen-lockfile` so the install fails if the lockfile
+needs updating.
+
+## Browser
+
+Install the same JavaScript dependencies, `wasm-pack` and the
+`wasm32-unknown-unknown` Rust target.
+
+```sh
+pnpm start:browser
+pnpm build:browser
+```
+
+The first command starts the web app. Neither command supplies the proxy.
+Sign-in and cloud requests require a trusted proxy at `http://localhost:1304`.
+It handles credentials, cookies and device data. Restrict access to the local
+machine and trusted app origin. Sessions stay in memory. The browser receives
+device tokens in the list and has no direct LAN control or saved accounts.
+
+The [browser transport](../wasm-adapter/src/transport.rs) sends the upstream
+path, query, method and body. The proxy must accept these request headers
+and expose the response headers to the app across origins.
+
+| Header | Value |
+| --- | --- |
+| `x-uproxy-target` | Upstream origin |
+| `x-uproxy-headers` | JSON object of upstream request headers |
+| `x-uproxy-headers-mode` | `exact` |
+| `x-uproxy-redirects` | `manual` |
+| `x-uproxy-expose-headers` | `extension-pragma` |
+
+Return one exchange at a time with the upstream body and headers.
+Use `x-uproxy-status` for the upstream status, `x-uproxy-redirect-location`
+for a redirect and `x-uproxy-set-cookies` for a JSON array of individual
+Set-Cookie values. The app follows redirects itself.
+
+Serve `assets/miot/*.br` as opaque bytes without `Content-Encoding: br`.
+Deploy the matching WASM and [catalog](../specs/miot/README.md) together.
+
+## Tests
+
+```sh
+pnpm typecheck
+pnpm test --watch=false
+pnpm test:browser
+cargo test --locked --workspace --manifest-path src-tauri/Cargo.toml
+node --test scripts/check-version.test.mjs scripts/miot-specs.test.mjs
+```
+
+Browser tests build the web app first and need the [browser prerequisites](#browser). See [CI](../.github/workflows/ci.yml)
+for the full checks.
+
+## Releases
+
+Tauri reads the version from [package.json](../package.json). Keep the
+[desktop crate](../src-tauri/Cargo.toml) in sync and run
+`node scripts/check-version.mjs`. The [workflow](../.github/workflows/release.yml)
+builds drafts for Windows, macOS and Linux. Use a fresh `v<version>` tag.
+For manual builds, verify the draft tag and source commit before publishing.
+A local version check alone cannot verify the published tag.
+
+## Generate icons
+
+On macOS, use a 1024 × 1024 PNG. The ICO script also needs ImageMagick's
+`convert`. Run in a scratch directory with copies of the scripts and image.
+
+```sh
+bash generate_icns.sh icon-1024.png
+bash generate_ico.sh icon-1024.png
+```
+
+## Similar projects
+
+[python-miio](https://github.com/rytilahti/python-miio) ·
+[Homey](https://github.com/jghaanstra/com.xiaomi-miio/) ·
+[miio-proto](https://github.com/johnlepikhin/miio-proto) ·
+[homebridge-miot](https://github.com/merdok/homebridge-miot) ·
+[node-mihome](https://github.com/maxinminax/node-mihome) ·
+[Xiaomi Cloud Tokens Extractor](https://github.com/PiotrMachowski/Xiaomi-cloud-tokens-extractor)

@@ -119,6 +119,8 @@ pub struct Action {
 
 impl Specification {
     pub(super) fn validate(mut self, expected: &str) -> Result<Self, Unavailable> {
+        // Bound the work of walking a public document. Editors have tighter limits.
+        // See [limits](../../../../docs/limits.md#property-controls).
         if self.urn != expected || self.services.len() > 256 {
             return Err(Unavailable);
         }

@@ -17,6 +17,9 @@ use std::{
 use tokio::sync::Mutex;
 const ROOT: &str = include_str!("../../../../specs/miot/manifest.sha256");
 
+// Keep these in sync with scripts/miot-specs.mjs. One lookup can
+// expand a full shard before the individual document limit applies.
+// See [limits](../../../../docs/limits.md#catalog).
 const WIDTH: usize = 512;
 const SHARD_LIMIT: usize = 10 << 20;
 const MANIFEST: &[u8] = include_bytes!("../../../../specs/miot/manifest.json");

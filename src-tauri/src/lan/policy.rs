@@ -2,6 +2,8 @@
 use miio::miot::{Domain, LightField};
 use serde_json::{json, Value};
 
+// Classic color3–5 bulbs only. Lamp15 uses a narrower cloud range.
+// See [limits](../../../docs/limits.md#property-controls).
 pub const WARMTH: (u32, u32) = (1700, 6500);
 
 pub const FIELDS: [LightField; 4] = [

@@ -83,6 +83,9 @@ fn valid_model(model: &str) -> bool {
 }
 
 const HOUR: u64 = 3600;
+// Recheck the release list more often than individual versioned bodies.
+// A cache hit alone never grants permission to write.
+// See [limits](../../../docs/limits.md#catalog).
 const INDEX_TTL: u64 = 7 * 24 * HOUR;
 const SPEC_TTL: u64 = 30 * 24 * HOUR;
 const FORMAT: u8 = 1;
@@ -190,6 +193,8 @@ pub struct Catalog<S = ()> {
     store: S,
     bundle: bundle::Bundle,
     index: Entry<Record<Index>>,
+    // Ordinary slots only. Snapshot retention has a separate byte budget.
+    // See [limits](../../../docs/limits.md#catalog).
     specs: Specs<32>,
     last_miss: Mutex<Option<u64>>,
     #[cfg(test)]
