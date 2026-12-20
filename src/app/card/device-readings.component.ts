@@ -1,4 +1,5 @@
 import { Component, computed, input } from '@angular/core'
+import { ChevronComponent } from '../icon/icon.component'
 import type { DeviceControls } from './device-controls'
 import { DeviceActionsComponent } from './device-actions.component'
 import { fixedWidth, format, granted, remembered, rgbHex, shortcutLabel } from './device-view'
@@ -8,7 +9,12 @@ import { PropertyControlComponent } from './property-control.component'
 @Component({
   selector: 'app-device-readings',
   host: { class: 'contents' },
-  imports: [PropertyControlComponent, DeviceActionsComponent, LanControlComponent],
+  imports: [
+    ChevronComponent,
+    PropertyControlComponent,
+    DeviceActionsComponent,
+    LanControlComponent,
+  ],
   template: `
     @let card = controls();
     @let view = card.view();
@@ -105,7 +111,40 @@ import { PropertyControlComponent } from './property-control.component'
       @if (view.snapshot.verifySpec && !card.incomplete()) {
         <p>Read-only. Refresh to verify controls.</p>
       }
-      @if (expanded() && !view.sections.length && !view.actions.length) {
+      @if (expanded() && extra().length) {
+        <details class="device-report">
+          <summary class="disclosure">
+            {{ view.sections.length ? 'More readings' : 'Readings' }}
+            <app-chevron />
+          </summary>
+          <div>
+            <p class="secondary">The device reports these values. Changes aren’t supported here.</p>
+            @for (service of extra(); track service.siid) {
+              <section>
+                <h3>
+                  <bdi>{{ service.label }}</bdi>
+                </h3>
+                @for (row of service.properties; track row.piid) {
+                  <div>
+                    <span>
+                      <bdi>{{ row.label }}</bdi>
+                      <small class="secondary block">
+                        <span class="sr-only">Field </span>#{{ service.siid }}.{{ row.piid }}
+                        @if (row.detail !== 'ReadOnly') {
+                          · No control
+                        }
+                      </small>
+                    </span>
+                    <span class="max-w-[45%] shrink-0 font-medium"
+                      ><bdi>{{ format(row) }}</bdi></span
+                    >
+                  </div>
+                }
+              </section>
+            }
+          </div>
+        </details>
+      } @else if (expanded() && !view.sections.length && !view.actions.length) {
         <p>See Device info for reported values.</p>
       }
     }
@@ -142,6 +181,25 @@ import { PropertyControlComponent } from './property-control.component'
 export class DeviceReadingsComponent {
   controls = input.required<DeviceControls>()
   expanded = input(false)
+  extra = computed(() => {
+    const card = this.controls()
+    const data = card.readings()
+    if (data?.kind !== 'Available' || data.verifySpec || card.stale() || card.group) return []
+    return data.services
+      .map(({ siid, label, properties }) => ({
+        siid,
+        label,
+        properties: properties.filter(
+          (row) =>
+            row.detail &&
+            !row.hint &&
+            !row.control &&
+            row.state.kind === 'Value' &&
+            typeof row.state.value !== 'string'
+        ),
+      }))
+      .filter((service) => service.properties.length)
+  })
   previousMode = computed(() => {
     const view = this.controls().reported()
     if (view?.snapshot.local !== 'Active' || !view.lit) return

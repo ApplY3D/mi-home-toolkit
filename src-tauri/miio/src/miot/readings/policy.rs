@@ -469,6 +469,112 @@ pub(super) fn capability<'a>(
     })
 }
 
+// Presentation only. Never use this as a display hint: hints also affect
+// local planning, preflight, groups and the primary state of the card.
+pub(super) fn detail(
+    spec: &Specification,
+    s: &Service,
+    p: &Property,
+    state: &super::ReadingState,
+) -> Option<&'static str> {
+    let super::ReadingState::Value { value, .. } = state else {
+        return None;
+    };
+    let (service, _) = standard(&s.urn, spec)?;
+    let property_key = standard(&p.urn, spec)?;
+    let on = ("on", "00000006");
+    // Do not reintroduce a conflicting power identity via the fallback.
+    if collides(&p.urn, on) && property_key != on {
+        return None;
+    }
+    if s.urn.split(':').nth(7) != p.urn.split(':').nth(7)
+        || ![service, property_key.0, &s.label, &p.label]
+            .into_iter()
+            .all(caption)
+    {
+        return None;
+    }
+
+    // Require a known scale for continuous values. An opaque number can
+    // be a tag, address or packed text. Lists describe codes, even in %.
+    let unit = p.unit.as_deref().unwrap_or("none");
+    let domain = match p.format.as_str() {
+        "bool" if unit == "none" && p.range.is_none() && p.values.is_empty() => Domain::Toggle,
+        "uint8" | "uint16" | "uint32" => {
+            let max = match unit {
+                "none" if !p.values.is_empty() => u32::MAX,
+                "percentage" | "%" if p.values.is_empty() => 100,
+                "percentage" | "%" | "minutes" | "minute" | "seconds" | "second" | "hours"
+                | "hour" | "days" | "celsius" | "fahrenheit" | "kelvin" | "watt" | "volt"
+                | "ampere" | "lux" | "pascal" | "ppm" | "mg/m3" | "μg/m3" | "Wh" | "kWh" | "m"
+                | "cm" | "arcdegrees" | "mA" | "V" | "L" | "dB" => u32::MAX,
+                _ => return None,
+            };
+            let limit = match p.format.as_str() {
+                "uint8" => 255,
+                "uint16" => 65535,
+                _ => u32::MAX,
+            };
+            scalar(p, 0, max.min(limit), caption)?
+        }
+        _ => return None,
+    };
+    if !domain.contains(value) {
+        return None;
+    }
+    Some(if !p.access.iter().any(|a| a == "write") {
+        "ReadOnly"
+    } else {
+        match domain {
+            Domain::Toggle => "Toggle",
+            Domain::Choice { .. } => "Choice",
+            Domain::Range { .. } => "Range",
+            Domain::Rgb => return None,
+        }
+    })
+}
+
+// Apply to machine names as well as visible captions. Numeric fields
+// with identifier-like names stay in the existing diagnostic view.
+fn caption(text: &str) -> bool {
+    const PRIVATE: &[&str] = &[
+        "id",
+        "did",
+        "uid",
+        "uuid",
+        "mac",
+        "ip",
+        "ssid",
+        "bssid",
+        "serial",
+        "sn",
+        "key",
+        "pin",
+        "password",
+        "passcode",
+        "token",
+        "secret",
+        "rfid",
+        "tag",
+        "user",
+        "account",
+        "address",
+        "addr",
+        "phone",
+        "email",
+        "latitude",
+        "longitude",
+        "location",
+        "customized",
+    ];
+    label(text).is_some_and(|name| {
+        !name.contains(['<', '>'])
+            && !name
+                .split(|c: char| !c.is_alphanumeric())
+                .any(|word| PRIVATE.contains(&word))
+    })
+}
+
 fn level(name: &str) -> bool {
     let number = name.strip_prefix("level").unwrap_or(name).trim();
     number.parse::<u8>().is_ok_and(|n| n.to_string() == number)

@@ -72,6 +72,8 @@ export type Control = {
 }
 
 export type Reading = {
+  // A display candidate only. Controls still require a separate live ticket.
+  detail?: 'ReadOnly' | 'Toggle' | 'Range' | 'Choice'
   hint?:
     | 'Power'
     | 'Brightness'
