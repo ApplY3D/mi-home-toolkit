@@ -2613,7 +2613,7 @@ test('raw drafts require a unique, current individual row and the original revis
   assert.equal(calls.filter(c => c.url.includes('/rpc/')).length, 1)
 })
 
-test('a new family exposes only validated panel readings and no writable tickets', async t => {
+test('duplicate service captions still bind each generic ticket to its own address', async t => {
   const model = 'sample.station.alpine'
   const type = 'urn:miot-spec-v2:device:station:0000ABCD:sample-alpine:3'
   const target = { did: lamp.did, model, specType: type }
@@ -2647,8 +2647,9 @@ test('a new family exposes only validated panel readings and no writable tickets
   const rows = view.services.flatMap(s => s.properties)
   assert.deepEqual(rows.map(r => r.detail), ['ReadOnly', 'Choice', 'Range', undefined, 'Toggle'])
   assert.equal(rows[1].state.choice, '静音')
-  assert.ok(rows.every(r => !r.control && !r.hint))
-  const change = { target, siid: 71, piid: 2, ticket: 'invented', value: 2 }
+  assert.ok(rows.every(r => !r.hint))
+  assert.deepEqual(rows.map(r => r.control?.domain.kind), [undefined, 'Choice', 'Range', undefined, 'Toggle'])
+  const change = { target, siid: 71, piid: 2, ticket: rows[4].control.ticket, value: 2 }
   assert.deepEqual(await invoke('set_property', { sessionId, change }), { kind: 'Stale' })
   assert.equal(calls.length, 7)
 })
@@ -2806,6 +2807,47 @@ test('localized fan lists and time settings send exact codes and unscaled number
     assert.deepEqual(check.state, { kind: 'Value', value, choice })
     assert.deepEqual(await send(value), { kind: 'Stale' })
     assert.ok(calls.at(-2).url.endsWith('/prop/set'))
+    assert.deepEqual(JSON.parse(calls.at(-2).fields.get('data')), {
+      params: [{ did: 'd1', siid, piid, value }],
+    })
+  }
+  assert.equal(calls.filter(c => c.url.endsWith('/prop/set')).length, cases.length)
+})
+
+test('signed and fractional settings use exact numeric grids on the browser bridge', async t => {
+  const spec = JSON.parse(await readFile(new URL(
+    '../../src-tauri/miio/src/tests/e2e_miot/readings/numbers.json', import.meta.url)))
+  const model = 'demo.station.numbers'
+  const target = { did: 'd1', model, specType: spec.type }
+  const rows = [
+    [2, 1, true], [2, 3, 16], [8, 2, -23], [6, 1, 2], [6, 4, -0.25],
+  ].map(([siid, piid, value]) => ({ ...reading, siid, piid, value }))
+  const cases = [[2, 3, 16.5, 16], [8, 2, -22, -22.5], [6, 1, 2.012, 2.01],
+    [6, 4, 0.25, 0], [6, 4, 0.75, 0.25000000000000006]]
+  const ok = result => response({ code: 0, result })
+  const { calls, invoke, login } = await fixture(
+    t, sign(), direct(), token(), inventory({ ...lamp, model, spec_type: spec.type }),
+    response({ instances: [{ model, type: spec.type, version: 1 }] }), response(spec),
+    ...cases.flatMap(([siid, piid, value]) => [
+      ok(rows), ok(rows), ok(rows.filter(r => r.siid === siid && (siid === 2 || r.piid === piid))),
+      ok([{ did: 'd1', siid, piid, code: 0 }]), ok([{ ...reading, siid, piid, value }]),
+    ])
+  )
+  const { id: sessionId } = await login().result
+  await invoke('get_devices', { sessionId })
+  for (const [siid, piid, value, invalid] of cases) {
+    const read = async () => {
+      const view = await invoke('get_readings', { sessionId, target, refreshSpec: false })
+      const row = view.services.find(s => s.siid === siid).properties.find(p => p.piid === piid)
+      assert.equal(row.control.domain.kind, 'Range')
+      const { ticket } = row.control
+      return value => invoke('set_property', { sessionId, change: { target, siid, piid, ticket, value } })
+    }
+    const reject = await read()
+    assert.deepEqual(await reject(invalid), { kind: 'Invalid' })
+    const send = await read()
+    assert.equal((await send(value)).check.kind, 'Matched')
+    assert.deepEqual(await send(value), { kind: 'Stale' })
     assert.deepEqual(JSON.parse(calls.at(-2).fields.get('data')), {
       params: [{ did: 'd1', siid, piid, value }],
     })

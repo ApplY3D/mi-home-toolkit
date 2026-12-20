@@ -905,85 +905,130 @@ async fn panel_values_follow_the_reported_keys_on_an_unfamiliar_device() {
 }
 
 #[tokio::test]
-async fn signed_and_decimal_details_use_pinned_bounds_without_granting_controls() {
+async fn signed_and_decimal_details_can_display_more_than_the_editor_accepts() {
     let doc = json!({"type":"urn:miot-spec-v2:device:station:0000ABCD:example-north:3","services":[
         {"iid":71,"type":"urn:miot-spec-v2:service:meter:000078EF:example-north:1","description":"鱼缸",
         "properties":[{"iid":19,"type":"urn:miot-spec-v2:property:temperature:00000020:example-north:1",
         "description":"水温","format":"float","access":["read","write"],"unit":"celsius","value-range":[-5.05,4.95,0.1]}]}]});
-    for (patch, value, expected) in [
-        (json!({}), json!(-4.95), true),
+    for (patch, value, detail, editable) in [
+        (json!({}), json!(-4.95), true, true),
         (
             json!({"format":"int8","value-range":[-30,100,1]}),
             json!(-29),
+            true,
             true,
         ),
         (
             json!({"unit":"mg/m3","value-range":[0,4,0.001]}),
             json!(0.001),
             true,
+            true,
         ),
-        (json!({"value-range":[0,1,1e-100]}), json!(1e-100), true),
+        (
+            json!({"value-range":[0,1,1e-100]}),
+            json!(1e-100),
+            true,
+            false,
+        ),
         (
             json!({"unit":"percentage","value-range":[0,100,0.1]}),
             json!(99.9),
             true,
+            true,
         ),
         // The step describes the published range. A sensor can return
         // intermediate values, including a 32-bit float widened to f64.
-        (json!({"value-range":[-40,125,0.1]}), json!(23.45), true),
+        (
+            json!({"value-range":[-40,125,0.1]}),
+            json!(23.45),
+            true,
+            false,
+        ),
         (
             json!({"value-range":[-40,125,0.1],"access":["read"]}),
             json!(23.4_f32 as f64),
             true,
+            false,
         ),
-        (json!({"value-range":[-40,125,0.1]}), json!(126), false),
+        (
+            json!({"value-range":[-40,125,0.1]}),
+            json!(126),
+            false,
+            false,
+        ),
         (
             json!({"format":"int16","value-range":[-40,60,5]}),
             json!(-7),
             true,
+            false,
         ),
         (
             json!({"format":"uint16","value-range":[0,60,5]}),
             json!(7),
             false,
+            false,
         ),
-        (json!({"unit":"percentage"}), json!(-4.95), false),
-        (json!({"unit":"%","value-range":[0,101,1]}), json!(1), false),
+        (json!({"unit":"percentage"}), json!(-4.95), false, false),
+        (
+            json!({"unit":"%","value-range":[0,101,1]}),
+            json!(1),
+            false,
+            false,
+        ),
         (
             json!({"value-range":[0,1,0.1]}),
             json!(0.30000000000000004),
             true,
+            false,
         ),
-        (json!({"value-range":[0,1,0.3]}), json!(0.3), false),
-        (json!({}), json!(-5.15), false),
-        (json!({}), json!(-4.9), true),
-        (json!({"value-range":[1,1,0.1]}), json!(1), false),
-        (json!({"unit":"none"}), json!(-4.95), false),
-        (json!({"unit":"arcdegress"}), json!(-4.95), false),
-        (json!({"description":"密码"}), json!(-4.95), false),
+        (json!({"value-range":[0,1,0.3]}), json!(0.3), false, false),
+        (json!({}), json!(-5.15), false, false),
+        (json!({}), json!(-4.9), true, false),
+        (json!({"value-range":[1,1,0.1]}), json!(1), false, false),
+        (json!({"unit":"none"}), json!(-4.95), false, false),
+        (json!({"unit":"arcdegress"}), json!(-4.95), false, false),
+        (json!({"description":"密码"}), json!(-4.95), false, false),
         (
             json!({"type":"urn:vendor-spec:property:temperature:00000020"}),
             json!(-4.95),
+            false,
             false,
         ),
         (
             json!({"type":"urn:miot-spec-v2:property:temperature:00000020:other:1"}),
             json!(-4.95),
             false,
+            false,
         ),
         (
             json!({"format":"int8","value-range":[-128,128,1]}),
             json!(1),
+            false,
             false,
         ),
         (
             json!({"format":"int64","value-range":[0,9007199254740991_i64,1]}),
             json!(9007199254740991_i64),
             true,
+            false,
         ),
         (
             json!({"format":"float","value-range":[0,9007199254740992_i64,1]}),
             json!(9007199254740992.0),
+            false,
+            false,
+        ),
+        (json!({"value-range":[0,1,0.0001]}), json!(0.5), true, false),
+        (
+            json!({"format":"int64","value-range":[-2500,2500,5]}),
+            json!(-55),
+            true,
+            true,
+        ),
+        (
+            json!({"format":"int8","value-range":[-4,5,0.5]}),
+            json!(1),
+            false,
             false,
         ),
     ] {
@@ -999,10 +1044,11 @@ async fn signed_and_decimal_details_use_pinned_bounds_without_granting_controls(
         assert_eq!(r["unit"], spec["services"][0]["properties"][0]["unit"]);
         assert_eq!(
             r.get("detail"),
-            expected.then_some(&json!("ReadOnly")),
+            detail.then_some(&json!("ReadOnly")),
             "{patch}"
         );
-        assert!(r.get("control").is_none() && r.get("hint").is_none());
+        assert_eq!(r.get("control").is_some(), editable, "{patch}");
+        assert!(r.get("hint").is_none());
         assert_eq!(mi.transport.finish().len(), 4);
     }
 
@@ -1057,10 +1103,11 @@ async fn decimal_details_stay_standard_beside_a_vendor_setting() {
     let vendor = &services[0]["properties"];
     assert_eq!(vendor[0]["control"]["vendor"], true);
     assert_eq!(vendor[0]["control"]["domain"]["kind"], "Toggle");
-    assert!(vendor[1].get("detail").is_none() && vendor[1].get("control").is_none());
+    assert!(vendor[1].get("detail").is_none());
+    assert_eq!(vendor[1]["control"]["vendor"], true);
     let standard = &services[1]["properties"][0];
     assert_eq!(standard["detail"], "ReadOnly");
-    assert!(standard.get("control").is_none());
+    assert_eq!(standard["control"]["setting"], true);
     assert_eq!(mi.transport.finish().len(), 4);
 }
 
@@ -2201,4 +2248,73 @@ async fn purifier_mode_preserves_declared_labels_and_codes_on_an_unknown_model()
         "/miotspec/prop/set",
         json!({"params":[{"did":"d1","siid":2,"piid":4,"value":2}]}),
     );
+}
+
+#[tokio::test]
+async fn decimal_preflight_and_readback_compare_numbers_without_rounding_or_replay() {
+    // Composite of aden.aircondition.a2 2.3, lge.fridge.fridge 8.2,
+    // miot.inskil.1154 6.1 and a synthetic offset, with a shared test owner.
+    let spec: Value = serde_json::from_str(include_str!("numbers.json")).unwrap();
+    for (requested, fresh, actual, expected) in [
+        (json!(16), json!(16.0), json!(16), "Invalid"),
+        (json!(16.25), json!(16), json!(16), "Invalid"),
+        (json!(31.5), json!(16), json!(16), "Invalid"),
+        (json!(16.5), json!(16.5), json!(16.5), "Stale"),
+        (json!(17), json!(16.0), json!(17.0), "Matched"),
+        (json!(16.5), json!(16.0), json!(16.5), "Matched"),
+        (json!(17), json!(16), json!(17.00001), "Different"),
+    ] {
+        let (mi, catalog, t) = fixture(&spec).await;
+        let rows = [
+            row(2, 1, json!(true)),
+            row(2, 3, json!(16.0)),
+            row(8, 2, json!(-23)),
+            row(6, 1, json!(2)),
+            row(6, 4, json!(-0.25)),
+        ];
+        let view = report(&mi, &catalog, &t, &rows).await;
+        let field = &view[0]["properties"][1];
+        assert_eq!(
+            field["control"]["domain"],
+            json!({"kind":"Range","min":16,"max":31,"step":0.5})
+        );
+        let change = request(&t, 2, field, requested.clone());
+        let reply = |result: Value| {
+            mi.transport.append_response(response(
+                200,
+                &json!({"code":0,"result":result}).to_string(),
+            ))
+        };
+        if expected != "Invalid" {
+            reply(json!([rows[0], row(2, 3, fresh)]));
+        }
+        let sent = matches!(expected, "Matched" | "Different");
+        if sent {
+            reply(json!([{"did":"d1","siid":2,"piid":3,"code":0}]));
+            reply(json!([row(2, 3, actual)]));
+        }
+        let write = || mi.set_property(&catalog, "ru", &change, || true);
+        let result = serde_json::to_value(write().await.unwrap()).unwrap();
+        assert_eq!(
+            if sent {
+                &result["check"]["kind"]
+            } else {
+                &result["kind"]
+            },
+            expected
+        );
+        assert!(matches!(write().await, Ok(WriteResult::Stale)));
+        let calls = mi.transport.finish();
+        if sent {
+            assert_eq!(calls.len(), 7);
+            assert_request(
+                &mi,
+                &calls[5],
+                "/miotspec/prop/set",
+                json!({"params":[{"did":"d1","siid":2,"piid":3,"value":requested}]}),
+            );
+        } else {
+            assert_eq!(calls.len(), if expected == "Invalid" { 4 } else { 5 });
+        }
+    }
 }

@@ -36,6 +36,26 @@ import { GrantStamp, renewBefore } from './grant'
 type Snapshot = Extract<Readings, { kind: 'Available' }>
 type Row = Reading | LightReading
 type Value = number | boolean
+// Match the policy's bounded decimal arithmetic without rounding a draft
+// through a binary float first. The published minimum is the step origin.
+function thousandths(text: string) {
+  const parts = /^(-?\d+)(?:\.(\d{1,3})0*)?$/.exec(text)
+  if (!parts) return NaN
+  const ticks = Number(parts[1] + (parts[2] ?? '').padEnd(3, '0'))
+  return Math.abs(ticks) <= 999_999_999_999_999 ? ticks : NaN
+}
+
+export function rangeValue(domain: Extract<Control['domain'], { kind: 'Range' }>, text: string) {
+  const min = thousandths(String(domain.min))
+  const max = thousandths(String(domain.max))
+  const step = thousandths(String(domain.step))
+  const ticks = thousandths(text)
+  if (!(step > 0 && min < max && ticks >= min && ticks <= max)) return
+  if ((ticks - min) % step) return
+  const value = ticks / 1000
+  return thousandths(String(value)) === ticks ? value : undefined
+}
+
 // A stored value is one the light does not show, so choosing it is a change.
 type Grant = { ticket: string; value: unknown; stored?: boolean }
 
@@ -1489,7 +1509,13 @@ export class DeviceControls {
     const snapshot = this.readings()
     const recall = intent === 'recall'
     const { key, hint } = field
-    const { state } = field.row
+    const { state, control } = field.row
+    if (
+      control?.setting &&
+      control.domain.kind === 'Range' &&
+      rangeValue(control.domain, String(value)) !== value
+    )
+      return
     const current = this.choices().get(key)
     const otherMode = this.pendingMode(field)
     if (

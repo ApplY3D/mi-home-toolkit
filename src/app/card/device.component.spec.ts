@@ -646,7 +646,7 @@ describe('device cards', () => {
     })
     const page = await render(station)
     const panel = await page.open()
-    const input = panel.querySelector<HTMLInputElement>('input[inputmode=numeric]')!
+    const input = panel.querySelector<HTMLInputElement>('input[enterkeyhint=done]')!
     const type = (text: string, inputType = 'insertText') => {
       input.value = text
       input.dispatchEvent(new InputEvent('input', { inputType, bubbles: true }))
@@ -657,6 +657,58 @@ describe('device cards', () => {
       )
     return { ...page, panel, input, type, key }
   }
+
+  it.each([
+    [-23, -15, 1, '-21', 'text'],
+    [-0.25, 0.75, 0.5, '-0.250', 'text'],
+    [16, 31, 0.5, '17.0', 'decimal'],
+    [5, 35, 0.1, '5.3', 'decimal'],
+    [2, 655352, 0.012, '2.036', 'decimal'],
+  ] as const)(
+    'commits a grid starting at %s as an exact number',
+    async (min, max, step, text, mode) => {
+      const { input, type, key, settle } = await dense(max, min, step, 'celsius')
+      expect(input.getAttribute('inputmode')).toBe(mode)
+      input.focus()
+      type(text)
+      key('Enter')
+      await settle()
+      expect(mi.setProperty).toHaveBeenCalledExactlyOnceWith(station, 71, 41, 'exact', Number(text))
+      expect(input.value).toBe(String(Number(text)))
+    }
+  )
+
+  it('rejects off-grid, rounded and incomplete decimal drafts without snapping', async () => {
+    const { input, type, key, settle, fixture } = await dense(0.75, -0.25, 0.5)
+    input.focus()
+    for (const text of [
+      '-',
+      '--0.25',
+      '0.',
+      '0',
+      '0.5',
+      '0,75',
+      '75e-2',
+      '-0.75',
+      '1.25',
+      '0.75000000000000001',
+    ]) {
+      type(text)
+      key('Enter')
+      await settle()
+      expect(input.getAttribute('aria-invalid')).toBe('true')
+    }
+    type('0.2500')
+    key('Enter')
+    type('-0.')
+    fixture.componentInstance.controls()!.refresh('manual')
+    await settle()
+    type('75')
+    key('Enter')
+    await settle()
+    expect(input.readOnly).toBe(true)
+    expect(mi.setProperty).not.toHaveBeenCalled()
+  })
 
   it.each([256, 257])('chooses an exact editor by interval count (%i)', async (count) => {
     const { panel, input } = await dense(3 + 5 * count)

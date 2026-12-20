@@ -1,0 +1,36 @@
+{
+  "type": "urn:miot-spec-v2:device:station:0000ABCD:example-north:1",
+  "services": [
+    {
+      "iid": 2, "type": "urn:miot-spec-v2:service:air-conditioner:0000780F:example-north:1",
+      "description": "Air Conditioner",
+      "properties": [
+        {"iid": 1, "type": "urn:miot-spec-v2:property:on:00000006", "format": "bool", "access": ["read"]},
+        {"iid": 3, "type": "urn:miot-spec-v2:property:target-temperature:00000021",
+          "description": "Target Temperature", "format": "float", "access": ["read", "write", "notify"],
+          "unit": "celsius", "value-range": [16, 31, 0.5]}
+      ]
+    },
+    {
+      "iid": 8, "type": "urn:miot-spec-v2:service:fridge-chamber:0000781A:example-north:1",
+      "description": "Freezing Chamber",
+      "properties": [
+        {"iid": 2, "type": "urn:miot-spec-v2:property:target-temperature:00000021",
+          "description": "Target Temperature", "format": "int8", "access": ["read", "write"],
+          "unit": "celsius", "value-range": [-23, -15, 1]}
+      ]
+    },
+    {
+      "iid": 6, "type": "urn:miot-spec-v2:service:washer:00007834:example-north:1",
+      "description": "Washer",
+      "properties": [
+        {"iid": 1, "type": "urn:miot-spec-v2:property:power-consumption:0000002F",
+          "description": "Power Consumption", "format": "float", "access": ["read", "notify", "write"],
+          "unit": "kWh", "value-range": [2, 655352, 0.012]},
+        {"iid": 4, "type": "urn:miot-spec-v2:property:offset:00000A01",
+          "description": "Offset", "format": "float", "access": ["read", "write"],
+          "unit": "celsius", "value-range": [-0.25, 0.75, 0.5]}
+      ]
+    }
+  ]
+}

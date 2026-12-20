@@ -1031,6 +1031,7 @@ fn decode(p: &Property, row: Row) -> ReadingState {
     // without passing int64 values through floating point.
     let value = match p.format.as_str() {
         "uint8" | "uint16" | "uint32" => value.as_f64().map_or(value, |n| (n as u32).into()),
+        "int8" | "int16" | "int32" | "float" => policy::normalize_decimal(p, value),
         _ => value,
     };
     let key = spec::choice_key(&value);

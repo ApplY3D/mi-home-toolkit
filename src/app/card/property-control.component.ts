@@ -10,7 +10,7 @@ import {
   signal,
   viewChild,
 } from '@angular/core'
-import type { DeviceControls } from './device-controls'
+import { type DeviceControls, rangeValue } from './device-controls'
 import {
   granted,
   type Field,
@@ -65,7 +65,7 @@ import {
           </button>
         }
         @case ('Range') {
-          @if (control.setting && (domain.max - domain.min) / domain.step > sliderIntervals) {
+          @if (control.setting && numberMode()) {
             <label class="flex flex-wrap items-center justify-between gap-2">
               <span class="min-w-0">
                 {{ title }}
@@ -77,11 +77,11 @@ import {
               <input
                 #slider
                 type="text"
-                inputmode="numeric"
+                [attr.inputmode]="numberMode()"
                 enterkeyhint="done"
                 autocomplete="off"
                 spellcheck="false"
-                class="input w-36 max-w-full text-end tabular-nums"
+                class="input w-48 max-w-full text-end tabular-nums"
                 [value]="draft()"
                 [readOnly]="interrupted()"
                 [attr.aria-disabled]="blocked() || interrupted()"
@@ -372,21 +372,23 @@ export class PropertyControlComponent {
   })
   // Use a precise editor above the HA auto-mode slider threshold.
   // https://github.com/home-assistant/frontend/blob/5226d145023210d2ddc772f568b1e5b971123a32/src/data/number.ts#L8-L19
-  readonly sliderIntervals = 256
-  protected composing = false
-  invalidNumber = computed(() => {
+  protected numberMode = computed(() => {
     const domain = this.field().row.control?.domain
-    const text = String(this.draft())
-    const n = Number(text)
-    return (
-      domain?.kind !== 'Range' ||
-      !/^-?\d+$/.test(text) ||
-      !Number.isSafeInteger(n) ||
-      n < domain.min ||
-      n > domain.max ||
-      (n - domain.min) % domain.step !== 0
-    )
+    if (domain?.kind !== 'Range') return
+    const { min, max, step } = domain
+    // A decimal keypad may omit the minus key. Keep fractional inputs
+    // out of the native slider and its wheel arithmetic.
+    if (min < 0) return 'text'
+    if (![min, max, step].every(Number.isInteger)) return 'decimal'
+    return (max - min) / step > 256 ? 'numeric' : undefined
   })
+  protected composing = false
+  private parsedNumber = computed(() => {
+    const domain = this.field().row.control?.domain
+    if (domain?.kind === 'Range') return rangeValue(domain, String(this.draft()))
+    return undefined
+  })
+  invalidNumber = computed(() => this.parsedNumber() === undefined)
 
   // A refused digit can turn the rest of the entry into a different valid
   // number. Keep the field editable until the first refusal so software
@@ -440,8 +442,9 @@ export class PropertyControlComponent {
   }
 
   private commitNumber() {
-    if (this.gesture && !this.interrupted() && !this.composing && !this.invalidNumber())
-      this.finish(Number(this.draft()))
+    const value = this.parsedNumber()
+    if (this.gesture && !this.interrupted() && !this.composing && value !== undefined)
+      this.finish(value)
   }
 
   private slider = viewChild<ElementRef<HTMLInputElement>>('slider')
@@ -678,7 +681,7 @@ export class PropertyControlComponent {
   cancel = () => {
     const slider = this.release()
     // A read or an expired grant may have cancelled a partial entry.
-    if (slider?.inputMode === 'numeric') this.interrupted.set(true)
+    if (slider?.type === 'text') this.interrupted.set(true)
     this.card().endEdit(this.cancel)
     this.reset(slider)
   }
@@ -778,12 +781,10 @@ export class PropertyControlComponent {
     if (domain.kind === 'Toggle') {
       if (typeof value !== 'boolean') return false
     } else {
-      if (typeof value !== 'number' || !Number.isSafeInteger(value)) return false
-      if (
-        domain.kind === 'Range' &&
-        (value < domain.min || value > domain.max || (value - domain.min) % domain.step !== 0)
-      )
-        return false
+      if (typeof value !== 'number') return false
+      if (domain.kind === 'Range') {
+        if (rangeValue(domain, String(value)) !== value) return false
+      } else if (!Number.isSafeInteger(value)) return false
       if (domain.kind === 'Choice' && !domain.options.some((o) => o.value === value)) return false
       if (domain.kind === 'Rgb' && (value < 1 || value > 0xffffff)) return false
     }

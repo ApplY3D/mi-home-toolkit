@@ -6,7 +6,7 @@
 use crate::miot::{Choice, Property, Service, Specification};
 use regex::Regex;
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Number, Value};
 use std::{collections::HashSet, sync::LazyLock};
 
 #[derive(Serialize)]
@@ -14,8 +14,22 @@ use std::{collections::HashSet, sync::LazyLock};
 pub enum Domain {
     Toggle,
     Rgb,
-    Range { min: u32, max: u32, step: u32 },
-    Choice { options: Vec<Choice> },
+    Range {
+        min: u32,
+        max: u32,
+        step: u32,
+    },
+    #[serde(rename = "Range")]
+    Decimal {
+        min: Number,
+        max: Number,
+        step: Number,
+        #[serde(skip)]
+        ticks: [i64; 3],
+    },
+    Choice {
+        options: Vec<Choice>,
+    },
 }
 
 impl Domain {
@@ -27,6 +41,18 @@ impl Domain {
                 .as_u64()
                 .and_then(|v| u32::try_from(v).ok())
                 .is_some_and(|v| (*min..=*max).contains(&v) && (v - min) % step == 0),
+            Self::Decimal {
+                ticks: [min, max, step],
+                ..
+            } => {
+                value.as_number().and_then(thousandths).is_some_and(|n| {
+                    // Whole readings are canonicalized by decode. Require the
+                    // same integer representation from either command bridge.
+                    (n % 1000 != 0 || value.is_i64())
+                        && (*min..=*max).contains(&n)
+                        && (n - min) % step == 0
+                })
+            }
             Self::Choice { options } => options.iter().any(|c| c.value == *value),
         }
     }
@@ -681,7 +707,7 @@ pub(super) fn detail(
         match domain {
             Domain::Toggle => "Toggle",
             Domain::Choice { .. } => "Choice",
-            Domain::Range { .. } => "Range",
+            Domain::Range { .. } | Domain::Decimal { .. } => "Range",
             Domain::Rgb => return None,
         }
     })
@@ -752,6 +778,9 @@ fn typed_domain(
     let unit = p.unit.as_deref().unwrap_or("none");
     let domain = match p.format.as_str() {
         "bool" if unit == "none" && p.range.is_none() && p.values.is_empty() => Domain::Toggle,
+        "int8" | "int16" | "int32" | "int64" | "float" if matches!(purpose, Panel::Setting) => {
+            decimal_range(p)?
+        }
         "uint8" | "uint16" | "uint32" => {
             let max = match unit {
                 "none" if !p.values.is_empty() => u32::MAX,
@@ -784,7 +813,62 @@ fn typed_domain(
     Some(domain)
 }
 
-// Display only. Signed ranges and decimal steps never become editor or peer domains.
+// Use the decimal spelling shared with the JS editor. Three places cover
+// the published 0.012 kWh offsets. Limiting coefficients to 15 digits
+// leaves room for exact subtraction and a round trip through a JS number.
+fn thousandths(n: &Number) -> Option<i64> {
+    let text = n.to_string();
+    let (whole, fraction) = text.split_once('.').unwrap_or((&text, ""));
+    if fraction.len() > 3 {
+        return None;
+    }
+    let scaled = format!("{whole}{fraction:0<3}").parse::<i64>().ok()?;
+    (scaled.unsigned_abs() <= 999_999_999_999_999).then_some(scaled)
+}
+
+fn decimal_range(p: &Property) -> Option<Domain> {
+    let unit = p.unit.as_deref()?;
+    if !known_unit(unit) || !p.values.is_empty() {
+        return None;
+    }
+    // Property validation has already stripped write for out-of-format
+    // endpoints and steps, including fractional steps on integer formats.
+    let [min, max, step] = p.range.as_ref()?;
+    let (lo, hi, stride) = (thousandths(min)?, thousandths(max)?, thousandths(step)?);
+    if lo >= hi
+        || stride <= 0
+        || (hi - lo) % stride != 0
+        || (matches!(unit, "percentage" | "%") && (lo < 0 || hi > 100_000))
+    {
+        return None;
+    }
+    Some(Domain::Decimal {
+        min: min.clone(),
+        max: max.clone(),
+        step: step.clone(),
+        ticks: [lo, hi, stride],
+    })
+}
+
+// Preserve finer telemetry and uneditable grids. Only whole values on
+// writable decimal grids need a canonical representation for comparisons.
+pub(super) fn normalize_decimal(p: &Property, value: Value) -> Value {
+    if value.is_f64() && p.access.iter().any(|a| a == "write") {
+        if let Some(n) = value
+            .as_number()
+            .and_then(thousandths)
+            .filter(|n| n % 1000 == 0)
+        {
+            let whole = Value::from(n / 1000);
+            if decimal_range(p).is_some_and(|domain| domain.contains(&whole)) {
+                return whole;
+            }
+        }
+    }
+    value
+}
+
+// Display only. A finer sensor reading can still be shown without a ticket.
 fn number_detail(
     spec: &Specification,
     s: &Service,
