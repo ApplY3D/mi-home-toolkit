@@ -646,6 +646,14 @@ pub(super) fn detail(
     let super::ReadingState::Value { value, .. } = state else {
         return None;
     };
+    if pinned
+        && matches!(
+            p.format.as_str(),
+            "int8" | "int16" | "int32" | "int64" | "float"
+        )
+    {
+        return number_detail(spec, s, p, value);
+    }
     let domain = panel_domain(spec, s, p, Panel::Detail { pinned })?;
     if !domain.contains(value) {
         return None;
@@ -674,13 +682,13 @@ fn panel_domain(spec: &Specification, s: &Service, p: &Property, purpose: Panel)
     typed_domain(s, p, service, property_key, purpose)
 }
 
-fn typed_domain(
+fn panel_identity(
     s: &Service,
     p: &Property,
     service: &str,
     property_key: (&str, &str),
-    purpose: Panel,
-) -> Option<Domain> {
+    purpose: &Panel,
+) -> Option<()> {
     let on = ("on", "00000006");
     // Do not reintroduce a conflicting power identity via the fallback.
     if collides(&p.urn, on) && property_key != on {
@@ -706,6 +714,17 @@ fn typed_domain(
         return None;
     }
 
+    Some(())
+}
+
+fn typed_domain(
+    s: &Service,
+    p: &Property,
+    service: &str,
+    property_key: (&str, &str),
+    purpose: Panel,
+) -> Option<Domain> {
+    panel_identity(s, p, service, property_key, &purpose)?;
     // Require a known scale for continuous values. An opaque number can
     // be a tag, address or packed text. Lists describe codes, even in %.
     let unit = p.unit.as_deref().unwrap_or("none");
@@ -716,10 +735,7 @@ fn typed_domain(
                 "none" if !p.values.is_empty() => u32::MAX,
                 "none" if matches!(purpose, Panel::Setting) => u32::MAX,
                 "percentage" | "%" if p.values.is_empty() => 100,
-                "percentage" | "%" | "minutes" | "minute" | "seconds" | "second" | "hours"
-                | "hour" | "days" | "celsius" | "fahrenheit" | "kelvin" | "watt" | "volt"
-                | "ampere" | "lux" | "pascal" | "ppm" | "mg/m3" | "μg/m3" | "Wh" | "kWh" | "m"
-                | "cm" | "arcdegrees" | "mA" | "V" | "L" | "dB" => u32::MAX,
+                unit if known_unit(unit) => u32::MAX,
                 _ => return None,
             };
             let limit = match p.format.as_str() {
@@ -744,6 +760,114 @@ fn typed_domain(
         _ => return None,
     };
     Some(domain)
+}
+
+// Display only. Signed ranges and decimal steps never become editor or peer domains.
+fn number_detail(
+    spec: &Specification,
+    s: &Service,
+    p: &Property,
+    value: &Value,
+) -> Option<&'static str> {
+    let unit = p.unit.as_deref()?;
+    if !known_unit(unit) || !p.values.is_empty() || !p.access.iter().any(|a| a == "read") {
+        return None;
+    }
+    let service = standard(&s.urn, spec)?;
+    let property = standard(&p.urn, spec)?;
+    distinct_service(spec, s, service)?;
+    distinct_property(s, p, property)?;
+    panel_identity(s, p, service.0, property, &Panel::Detail { pinned: true })?;
+    if property == ("on", "00000006") {
+        return None;
+    }
+
+    let [min, max, step] = p.range.as_ref()?;
+    let numbers = [min, max, step, value.as_number()?];
+    if !numbers.iter().all(|n| {
+        super::spec::number_fits(&p.format, n)
+            && n.as_f64()
+                .is_some_and(|v| v.abs() <= super::spec::MAX_SAFE_INTEGER as f64)
+    }) || (matches!(unit, "percentage" | "%") && (min.as_f64()? < 0. || max.as_f64()? > 100.))
+    {
+        return None;
+    }
+    // The published step must span the range, but a sensor may report
+    // finer values. Display the observation unchanged and never round it.
+    let within = (min.as_f64()?..=max.as_f64()?).contains(&value.as_f64()?);
+    (within && valid_grid([min, max, step])?).then_some("ReadOnly")
+}
+
+// Compare the endpoints in the decimal units serialized over IPC.
+// The minimum itself can lie between step multiples.
+fn valid_grid([lo, hi, step]: [&serde_json::Number; 3]) -> Option<bool> {
+    fn decimal(n: &serde_json::Number) -> Option<(i128, i32)> {
+        let text = n.to_string();
+        let (digits, power) = match text.split_once('e') {
+            Some((m, e)) => (m, e.parse::<i32>().ok()?),
+            None => (text.as_str(), 0),
+        };
+        let places = digits.split_once('.').map_or(0, |(_, f)| f.len());
+        Some((digits.replace('.', "").parse().ok()?, power - places as i32))
+    }
+
+    let (unit, power) = decimal(step)?;
+    if unit <= 0 || lo.as_f64()? >= hi.as_f64()? {
+        return None;
+    }
+    let remainder = |n| {
+        let (mut m, mut e) = decimal(n)?;
+        // Reduce before shifting so even very small steps are representable.
+        while e > power {
+            m = (m % unit) * 10;
+            e -= 1;
+        }
+        // Keep any finer digits of the offset. Equal remainders must
+        // have the same exponent after trailing zeros are removed.
+        while e < power && m % 10 == 0 {
+            m /= 10;
+            e += 1;
+        }
+        // A finer offset must fit alongside the step. Fail closed on overflow.
+        let divisor = unit.checked_mul(10_i128.checked_pow((power - e) as u32)?)?;
+        Some((m.rem_euclid(divisor), e))
+    };
+    Some(remainder(hi)? == remainder(lo)?)
+}
+
+fn known_unit(unit: &str) -> bool {
+    [
+        "percentage",
+        "%",
+        "minutes",
+        "minute",
+        "seconds",
+        "second",
+        "hours",
+        "hour",
+        "days",
+        "celsius",
+        "fahrenheit",
+        "kelvin",
+        "watt",
+        "volt",
+        "ampere",
+        "lux",
+        "pascal",
+        "ppm",
+        "mg/m3",
+        "μg/m3",
+        "Wh",
+        "kWh",
+        "m",
+        "cm",
+        "arcdegrees",
+        "mA",
+        "V",
+        "L",
+        "dB",
+    ]
+    .contains(&unit)
 }
 
 // Apply to machine names as well as visible captions. Numeric fields
