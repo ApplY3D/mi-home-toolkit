@@ -306,6 +306,107 @@ describe('device cards', () => {
     expect(mi.setProperty).not.toHaveBeenCalled()
   })
 
+  it.each(['away', 'refocused', 'held', 'released', 'pointer', 'fresh'])(
+    'scopes a generic switch press across focus changes (%s)',
+    async (pressKind) => {
+      mi.getReadings.mockImplementation(async () => stationReport('Active', 't'))
+      const { open, fixture, settle, host } = await render(station)
+      document.body.append(host)
+      const panel = await open()
+      const toggle = panel.querySelector<HTMLButtonElement>('[role=switch]')!
+      const other = panel.querySelector('select')!
+      const space = (target: HTMLElement, type: string) =>
+        target.dispatchEvent(
+          new KeyboardEvent(type, { key: ' ', code: 'Space', bubbles: true, cancelable: true })
+        )
+      toggle.focus()
+      if (pressKind === 'pointer') press(toggle)
+      else space(toggle, 'keydown')
+      if (pressKind === 'released') space(toggle, 'keyup')
+      if (pressKind === 'fresh') {
+        if (space(toggle, 'keyup')) toggle.click()
+        expect(mi.setProperty).toHaveBeenCalledExactlyOnceWith(station, 71, 4, 'switch', true)
+        return
+      }
+      if (pressKind !== 'held') other.focus()
+      if (pressKind === 'away') space(other, 'keyup')
+      const card = fixture.componentInstance.controls()!
+      const next = stationReport('Active', 'next')
+      next.services[0].properties[0].control.ticket = 'fresh'
+      mi.getReadings.mockResolvedValueOnce(next)
+      card.refresh('renew')
+      await expect.poll(() => card.busy()).toBe(false)
+      await settle()
+      expect(panel.querySelector('[role=switch]')).toBe(toggle)
+      if (pressKind === 'held' || pressKind === 'refocused') {
+        toggle.focus()
+        // A button normally clicks on Space release unless keyup is cancelled.
+        if (space(toggle, 'keyup')) toggle.click()
+      } else if (pressKind === 'released' || pressKind === 'pointer') {
+        // Losing focus after keyup or during a pointer press cannot make
+        // a delayed click current.
+        toggle.click()
+      }
+      expect(mi.setProperty).not.toHaveBeenCalled()
+      // Independent assistive activation, with no new key or pointer event.
+      toggle.click()
+      expect(mi.setProperty).toHaveBeenCalledExactlyOnceWith(station, 71, 4, 'fresh', true)
+    }
+  )
+
+  it.each(['inside', 'outside', 'cancel', 'other pointer'])(
+    'handles a generic switch released %s before a new report',
+    async (release) => {
+      mi.getReadings.mockImplementation(async () => stationReport('Active', 't'))
+      const { open, fixture, settle, host } = await render(station)
+      document.body.append(host)
+      const toggle = (await open()).querySelector<HTMLButtonElement>('[role=switch]')!
+      press(toggle)
+      const target = release === 'inside' ? toggle : document.body
+      target.dispatchEvent(
+        new PointerEvent(release === 'cancel' ? 'pointercancel' : 'pointerup', {
+          pointerId: release === 'other pointer' ? 2 : 1,
+          bubbles: true,
+        })
+      )
+      const card = fixture.componentInstance.controls()!
+      const next = stationReport('Active', 'next')
+      next.services[0].properties[0].control.ticket = 'fresh'
+      mi.getReadings.mockResolvedValueOnce(next)
+      card.refresh('renew')
+      await expect.poll(() => card.busy()).toBe(false)
+      await settle()
+      // A click with no new press is independent only after an abandoned press.
+      toggle.click()
+      if (release === 'outside' || release === 'cancel')
+        expect(mi.setProperty).toHaveBeenCalledExactlyOnceWith(station, 71, 4, 'fresh', true)
+      else expect(mi.setProperty).not.toHaveBeenCalled()
+    }
+  )
+
+  it('keeps a short generic poll visually steady but disabled', async () => {
+    mi.getReadings.mockImplementation(async () => stationReport('Active', 't'))
+    const { open, fixture, settle } = await render(station)
+    const panel = await open()
+    const toggle = panel.querySelector<HTMLButtonElement>('[role=switch]')!
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const wait = pending()
+    mi.getReadings.mockReturnValueOnce(wait.promise)
+    fixture.componentInstance.controls()!.refresh('renew')
+    await settle()
+    expect(toggle.getAttribute('aria-disabled')).toBe('true')
+    expect(panel.querySelector('app-property-control.opacity-60')).toBeNull()
+    await vi.advanceTimersByTimeAsync(300)
+    await settle()
+    expect(panel.querySelector('app-property-control.opacity-60')).not.toBeNull()
+    expect(toggle.getAttribute('aria-disabled')).toBe('true')
+    wait.resolve(stationReport('Active', 'next'))
+    await vi.advanceTimersByTimeAsync(0)
+    await settle()
+    expect(toggle.getAttribute('aria-disabled')).toBe('false')
+    expect(panel.querySelector('app-property-control.opacity-60')).toBeNull()
+  })
+
   it.each(['send', 'poll'])('explains a blocked generic activation during a %s', async (task) => {
     mi.getReadings.mockImplementation(async () => stationReport('Active', 't'))
     const { open, fixture, settle } = await render(station)
@@ -329,7 +430,7 @@ describe('device cards', () => {
     wait.resolve(task === 'send' ? { kind: 'Unknown' } : stationReport('Active', 'next'))
     await expect.poll(() => toggle.getAttribute('aria-disabled')).toBe('false')
     await settle()
-    expect(panel.textContent).not.toContain('Device busy')
+    expect(panel.textContent).toContain('Device was busy. Last change not sent.')
     if (task === 'send') expect(panel.textContent).toContain('Delivery uncertain')
     expect(mi.setProperty).toHaveBeenCalledTimes(task === 'send' ? 1 : 0)
   })
@@ -369,6 +470,178 @@ describe('device cards', () => {
       expect((await open()).querySelector('input[aria-label*="#71.37"]')).not.toBeNull()
     }
   )
+
+  async function dense(max = 10_003, min = 3, step = 5, unit: string | null = 'second') {
+    let reported = min + step
+    mi.getReadings.mockImplementation(async () => ({
+      ...available,
+      services: [
+        {
+          siid: 71,
+          label: 'Station',
+          properties: [
+            {
+              piid: 41,
+              label: 'Delay',
+              unit,
+              state: value(reported),
+              control: {
+                setting: true,
+                ticket: 'exact',
+                domain: { kind: 'Range', min, max, step },
+              },
+            },
+          ],
+        },
+      ],
+    }))
+    mi.setProperty.mockImplementation(async (_device, _s, _p, _t, next) => {
+      reported = next
+      return matched(next)
+    })
+    const page = await render(station)
+    const panel = await page.open()
+    const input = panel.querySelector<HTMLInputElement>('input[inputmode=numeric]')!
+    const type = (text: string, inputType = 'insertText') => {
+      input.value = text
+      input.dispatchEvent(new InputEvent('input', { inputType, bubbles: true }))
+    }
+    const key = (key: string, isComposing = false) =>
+      input.dispatchEvent(
+        new KeyboardEvent('keydown', { key, isComposing, bubbles: true, cancelable: true })
+      )
+    return { ...page, panel, input, type, key }
+  }
+
+  it.each([256, 257])('chooses an exact editor by interval count (%i)', async (count) => {
+    const { panel, input } = await dense(3 + 5 * count)
+    expect(!!input).toBe(count > 256)
+    expect(!!panel.querySelector('input[type=range]')).toBe(count === 256)
+  })
+
+  it('keeps an opaque full-width code read-only even with an unexpected grant', async () => {
+    const { panel, fixture } = await dense(4_294_967_295, 0, 1, null)
+    expect(panel.textContent).toContain('Delay')
+    expect(panel.querySelector('input')).toBeNull()
+    const card = fixture.componentInstance.controls()!
+    card.write(card.view()!.sections[0].fields[0], 11)
+    expect(mi.setProperty).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['3', 'Enter'],
+    ['10003', 'Done'],
+    ['6783', 'paste'],
+  ])('round-trips an exact generic range value %s on %s once', async (text, via) => {
+    const { panel, input, key, type, settle } = await dense()
+    expect(input.value).toBe('8')
+    expect(panel.textContent).toContain('10003')
+    expect(panel.textContent).toContain('step 5')
+    expect(panel.textContent).toContain(' s')
+    expect(input.dispatchEvent(new PointerEvent('pointerdown', { cancelable: true }))).toBe(true)
+    input.focus()
+    input.dispatchEvent(new Event('compositionstart'))
+    type('18')
+    change(input, '18')
+    input.dispatchEvent(new Event('compositionend'))
+    type('6')
+    type(text, via === 'paste' ? 'insertFromPaste' : 'insertText')
+    key('Enter', true)
+    expect(mi.setProperty).not.toHaveBeenCalled()
+    if (via === 'Done')
+      input.dispatchEvent(
+        new InputEvent('beforeinput', { inputType: 'insertLineBreak', cancelable: true })
+      )
+    else key('Enter')
+    expect(mi.setProperty).toHaveBeenCalledTimes(1)
+    change(input, text)
+    input.dispatchEvent(new Event('blur'))
+    await settle()
+    await expect.poll(() => input.value).toBe(text)
+    expect(mi.setProperty).toHaveBeenCalledExactlyOnceWith(station, 71, 41, 'exact', Number(text))
+  })
+
+  it('restores an exact entry on blur without sending even a valid prefix', async () => {
+    const { input, type, settle } = await dense()
+    type('13')
+    change(input, '13')
+    input.dispatchEvent(new Event('blur'))
+    await settle()
+    expect(mi.setProperty).not.toHaveBeenCalled()
+    expect(input.value).toBe('8')
+    expect(input.getAttribute('enterkeyhint')).toBe('done')
+    expect(input.labels?.[0].textContent).toContain('Enter or Done')
+  })
+
+  it.each(['key', 'paste', 'beforeinput', 'compositionstart', 'input', 'mid-edit', 'mid-IME'])(
+    'blocks an exact suffix after interrupted %s until Escape or blur',
+    async (via) => {
+      const { input, panel, type, key, fixture, settle } = await dense()
+      const card = fixture.componentInstance.controls()!
+      const wait = pending()
+      const next = structuredClone(card.readings())!
+      if (next.kind !== 'Available') throw Error('missing report')
+      const property = next.services[0].properties[0]
+      property.control!.ticket = 'fresh'
+      property.state = { kind: 'Value', value: 18, choice: null }
+      mi.getReadings.mockReturnValueOnce(wait.promise)
+      input.focus()
+      if (via === 'mid-edit') type('1')
+      if (via === 'mid-IME') input.dispatchEvent(new Event('compositionstart'))
+      card.refresh('renew')
+      await settle()
+      expect(input.getAttribute('aria-disabled')).toBe('true')
+      if (via === 'key') key('1')
+      else if (via === 'input') type('1')
+      else if (!via.startsWith('mid-'))
+        input.dispatchEvent(new InputEvent(via, { inputType: 'insertText', cancelable: true }))
+      wait.resolve(next)
+      await expect.poll(() => card.busy()).toBe(false)
+      await settle()
+      expect(panel.querySelector('input[inputmode=numeric]')).toBe(input)
+      if (via === 'compositionstart' || via === 'mid-IME')
+        input.dispatchEvent(new Event('compositionend'))
+      type('23')
+      key('Enter')
+      await settle()
+      expect(mi.setProperty).not.toHaveBeenCalled()
+      expect(input.value).toBe('18')
+      expect(panel.textContent).toContain('Entry interrupted')
+      if (via === 'key') input.dispatchEvent(new Event('blur'))
+      else expect(key('Escape')).toBe(false)
+      await settle()
+      expect(panel.open).toBe(true)
+      expect(panel.textContent).not.toContain('Entry interrupted')
+      type('123')
+      key('Enter')
+      input.dispatchEvent(new Event('blur'))
+      await settle()
+      expect(mi.setProperty).toHaveBeenCalledExactlyOnceWith(station, 71, 41, 'fresh', 123)
+    }
+  )
+
+  it('rejects invalid exact entries and cancels on Escape or a replacement report', async () => {
+    const { input, key, type, fixture, panel, settle } = await dense()
+    input.focus()
+    for (const text of ['', '-2', '10008', '10', '8.5', '3e2', '9x', ' 3', '9007199254740993']) {
+      type(text)
+      key('Enter')
+      await settle()
+      expect(input.getAttribute('aria-invalid')).toBe('true')
+    }
+    type('8')
+    key('Enter')
+    type('998')
+    key('Escape')
+    expect(input.value).toBe('8')
+    expect(panel.open).toBe(true)
+    type('123')
+    fixture.componentInstance.controls()!.refresh('manual')
+    await settle()
+    expect(input.value).toBe('8')
+    change(input, '123')
+    expect(mi.setProperty).not.toHaveBeenCalled()
+  })
 
   it('keeps More readings open across a row refresh with only the new values', async () => {
     const report = (hours: number) => ({

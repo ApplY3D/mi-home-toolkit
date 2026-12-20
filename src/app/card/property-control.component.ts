@@ -7,6 +7,7 @@ import {
   input,
   linkedSignal,
   output,
+  signal,
   viewChild,
 } from '@angular/core'
 import type { DeviceControls } from './device-controls'
@@ -23,7 +24,10 @@ import {
 @Component({
   selector: 'app-property-control',
   imports: [TileFaceComponent],
-  host: { class: 'block min-w-0', '[class.opacity-60]': 'settingBlocked()' },
+  host: {
+    class: 'block min-w-0',
+    '[class.opacity-60]': 'settingBlocked() && (!card().busy() || card().spinning())',
+  },
   template: `
     @let property = field();
     @let title = shortcutLabel(property);
@@ -46,9 +50,10 @@ import {
             [attr.aria-label]="label()"
             [attr.aria-checked]="state.value"
             [attr.aria-disabled]="blocked()"
-            (pointerdown)="pressToggle()"
-            (pointercancel)="pressed = undefined"
+            (pointerdown)="pressToggle($event)"
             (keydown)="toggleKey($event)"
+            (keyup)="toggleKeyUp($event)"
+            (blur)="toggleBlur()"
             (click)="toggle(!state.value)"
           >
             @if (powerStyle() || shortcut()) {
@@ -60,33 +65,72 @@ import {
           </button>
         }
         @case ('Range') {
-          <label class="relative block rounded-full" [attr.title]="title">
-            <app-tile-face
-              [field]="property"
-              [panel]="!shortcut()"
-              [amount]="draft()"
-              [wide]="wide()"
-            />
-            <input
-              #slider
-              type="range"
-              class="absolute inset-0 size-full cursor-ew-resize touch-pan-y opacity-0"
-              [attr.aria-label]="label()"
-              [attr.aria-valuetext]="draft() + property.unit"
-              [min]="domain.min"
-              [max]="domain.max"
-              [step]="domain.step"
-              [value]="draft()"
-              [attr.aria-disabled]="blocked()"
-              (pointerdown)="drag($event)"
-              (wheel)="wheel($event, slider)"
-              (keydown)="keyDown($event)"
-              (keyup)="keyUp($event)"
-              (blur)="cancel()"
-              (input)="preview(slider)"
-              (change)="change(slider)"
-            />
-          </label>
+          @if (control.setting && (domain.max - domain.min) / domain.step > sliderIntervals) {
+            <label class="flex flex-wrap items-center justify-between gap-2">
+              <span class="min-w-0">
+                {{ title }}
+                <span class="secondary block" [class.text-error]="invalidNumber()">
+                  {{ domain.min }}–{{ domain.max }}{{ property.unit }}, step {{ domain.step }}
+                  <span class="block">Enter or Done to set</span>
+                </span>
+              </span>
+              <input
+                #slider
+                type="text"
+                inputmode="numeric"
+                enterkeyhint="done"
+                autocomplete="off"
+                spellcheck="false"
+                class="input w-36 max-w-full text-end tabular-nums"
+                [value]="draft()"
+                [readOnly]="interrupted()"
+                [attr.aria-disabled]="blocked() || interrupted()"
+                [attr.aria-invalid]="invalidNumber()"
+                (pointerdown)="!unavailable()"
+                (beforeinput)="beforeNumber($event)"
+                (paste)="allowNumber()"
+                (compositionstart)="composing = true; typeNumber(slider)"
+                (compositionend)="composing = false"
+                (input)="typeNumber(slider)"
+                (keydown)="numberKey($event)"
+                (blur)="leaveNumber()"
+              />
+            </label>
+            @if (interrupted()) {
+              <p role="status" class="secondary">
+                Entry interrupted. Press Escape or leave this field, then enter the full number
+                again.
+              </p>
+            }
+          } @else {
+            <label class="relative block rounded-full" [attr.title]="title">
+              <app-tile-face
+                [field]="property"
+                [panel]="!shortcut()"
+                [amount]="draft()"
+                [wide]="wide()"
+              />
+              <input
+                #slider
+                type="range"
+                class="absolute inset-0 size-full cursor-ew-resize touch-pan-y opacity-0"
+                [attr.aria-label]="label()"
+                [attr.aria-valuetext]="draft() + property.unit"
+                [min]="domain.min"
+                [max]="domain.max"
+                [step]="domain.step"
+                [value]="draft()"
+                [attr.aria-disabled]="blocked()"
+                (pointerdown)="drag($event)"
+                (wheel)="wheel($event, slider)"
+                (keydown)="keyDown($event)"
+                (keyup)="keyUp($event)"
+                (blur)="cancel()"
+                (input)="preview(slider)"
+                (change)="change(slider)"
+              />
+            </label>
+          }
           @if (presets().length) {
             <div
               role="group"
@@ -204,14 +248,16 @@ import {
         <span class="font-medium">{{ property.text ?? format(property.row) }}</span>
       </div>
     }
-    @if (explainBlock()) {
+    @if (busyNotice()) {
       <p role="status" class="secondary">
         {{
           card().busy()
             ? 'Device busy. Try again shortly.'
-            : 'Refresh status to update this setting.'
+            : 'Device was busy. Last change not sent.'
         }}
       </p>
+    } @else if (explainBlock()) {
+      <p role="status" class="secondary">Refresh status to update this setting.</p>
     }
   `,
 })
@@ -227,29 +273,65 @@ export class PropertyControlComponent {
   settingBlocked = computed(() => this.card().settingBlocked(this.field()))
   blocked = computed(() => !!this.field().passive || this.card().locked() || this.settingBlocked())
   explainBlock = linkedSignal({ source: this.settingBlocked, computation: () => false })
-  private unavailable() {
-    if (this.settingBlocked()) this.explainBlock.set(true)
+  protected busyNotice = signal(false)
+  private noticeTimer?: ReturnType<typeof setTimeout>
+  protected unavailable() {
+    // Keep the refusal readable even if the read finishes immediately.
+    clearTimeout(this.noticeTimer)
+    const busy = this.settingBlocked() && this.card().busy()
+    this.busyNotice.set(busy)
+    if (busy) this.noticeTimer = setTimeout(() => this.busyNotice.set(false), 3000)
+    else if (this.settingBlocked()) this.explainBlock.set(true)
     return this.blocked()
   }
 
   // Keep focus across polls, but bind a press to the report that started it.
-  protected pressed?: Field['reported'] | null
-  pressToggle() {
-    this.pressed = this.field().reported.control?.setting
-      ? this.unavailable()
-        ? null
-        : this.field().reported
-      : undefined
+  private pressed?: { report?: Field['reported']; holdingSpace: boolean }
+  private pressListeners?: AbortController
+  pressToggle(event: PointerEvent | KeyboardEvent) {
+    this.pressListeners?.abort()
+    this.pressed = undefined
+    if (!this.field().reported.control?.setting) return
+    this.pressed = {
+      report: this.unavailable() ? undefined : this.field().reported,
+      holdingSpace: 'key' in event && event.key === ' ',
+    }
+    if (!('pointerId' in event)) return
+    // A release elsewhere won't click this button. Don't consume a later
+    // assistive click with the abandoned press, even if the report changed.
+    const button = event.currentTarget as HTMLElement
+    const listeners = (this.pressListeners = new AbortController())
+    const release = (end: PointerEvent) => {
+      if (end.pointerId !== event.pointerId) return
+      listeners.abort()
+      if (end.type === 'pointercancel' || !end.composedPath().includes(button))
+        this.pressed = undefined
+    }
+    const options = { capture: true, signal: listeners.signal }
+    document.addEventListener('pointerup', release, options)
+    document.addEventListener('pointercancel', release, options)
   }
   toggleKey(event: KeyboardEvent) {
     if (event.key !== ' ' && event.key !== 'Enter') return
     if (event.repeat && this.field().reported.control?.setting) event.preventDefault()
-    else this.pressToggle()
+    else this.pressToggle(event)
+  }
+  toggleBlur() {
+    // A button loses its pending Space activation when focus leaves.
+    // Keep the report guard for pointer presses and already released keys.
+    if (this.pressed?.holdingSpace) this.pressed = undefined
+  }
+  toggleKeyUp(event: KeyboardEvent) {
+    if (event.key !== ' ' || !this.field().reported.control?.setting) return
+    if (this.pressed?.holdingSpace) this.pressed.holdingSpace = false
+    // Focus can return before the abandoned key is released.
+    else event.preventDefault()
   }
   toggle(value: boolean) {
+    this.pressListeners?.abort()
     const pressed = this.pressed
     this.pressed = undefined
-    if (pressed === undefined || pressed === this.field().reported) this.commit(value)
+    if (pressed === undefined || pressed.report === this.field().reported) this.commit(value)
   }
   apply = output<number | boolean>()
   format = format
@@ -288,6 +370,80 @@ export class PropertyControlComponent {
     computation: ({ row: { state } }, previous) =>
       this.gesture && previous ? previous.value : state.kind === 'Value' ? state.value : '',
   })
+  // Use a precise editor above the HA auto-mode slider threshold.
+  // https://github.com/home-assistant/frontend/blob/5226d145023210d2ddc772f568b1e5b971123a32/src/data/number.ts#L8-L19
+  readonly sliderIntervals = 256
+  protected composing = false
+  invalidNumber = computed(() => {
+    const domain = this.field().row.control?.domain
+    const text = String(this.draft())
+    const n = Number(text)
+    return (
+      domain?.kind !== 'Range' ||
+      !/^-?\d+$/.test(text) ||
+      !Number.isSafeInteger(n) ||
+      n < domain.min ||
+      n > domain.max ||
+      (n - domain.min) % domain.step !== 0
+    )
+  })
+
+  // A refused digit can turn the rest of the entry into a different valid
+  // number. Keep the field editable until the first refusal so software
+  // keyboards can signal it through beforeinput, even without a keydown.
+  protected interrupted = signal(false)
+  protected allowNumber() {
+    if (this.blocked()) this.interrupted.set(true)
+    return !this.interrupted()
+  }
+
+  protected beforeNumber(event: InputEvent) {
+    if (event.inputType !== 'insertLineBreak' && event.inputType !== 'insertParagraph')
+      return this.allowNumber()
+    if (!event.isComposing) this.commitNumber()
+    return false
+  }
+
+  typeNumber(input: HTMLInputElement) {
+    if (!this.allowNumber()) return this.reset(input)
+    const edit = this.gesture ?? this.begin()
+    if (!edit || edit.field.reported !== this.field().reported) {
+      this.interrupted.set(true)
+      return this.reset(input)
+    }
+    edit.slider = input
+    this.draft.set(input.value)
+  }
+
+  numberKey(event: KeyboardEvent) {
+    if (event.isComposing) return
+    if (event.key === 'Escape' && (this.gesture || this.interrupted())) {
+      event.preventDefault()
+      event.stopPropagation()
+      this.leaveNumber()
+    } else if (event.key === 'Enter') {
+      event.preventDefault()
+      if (!event.repeat) this.commitNumber()
+    } else if (
+      (event.key.length === 1 && !event.metaKey && !event.ctrlKey) ||
+      event.key === 'Backspace' ||
+      event.key === 'Delete'
+    ) {
+      if (!this.allowNumber()) event.preventDefault()
+    }
+  }
+
+  protected leaveNumber() {
+    this.cancel()
+    this.composing = false
+    this.interrupted.set(false)
+  }
+
+  private commitNumber() {
+    if (this.gesture && !this.interrupted() && !this.composing && !this.invalidNumber())
+      this.finish(Number(this.draft()))
+  }
+
   private slider = viewChild<ElementRef<HTMLInputElement>>('slider')
 
   constructor() {
@@ -521,6 +677,8 @@ export class PropertyControlComponent {
 
   cancel = () => {
     const slider = this.release()
+    // A read or an expired grant may have cancelled a partial entry.
+    if (slider?.inputMode === 'numeric') this.interrupted.set(true)
     this.card().endEdit(this.cancel)
     this.reset(slider)
   }
@@ -543,6 +701,8 @@ export class PropertyControlComponent {
   }
 
   ngOnDestroy() {
+    clearTimeout(this.noticeTimer)
+    this.pressListeners?.abort()
     this.cancel()
   }
 

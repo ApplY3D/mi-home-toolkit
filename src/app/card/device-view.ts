@@ -175,6 +175,17 @@ export function remembered({ reported }: Field) {
 
 export function granted(field: Field) {
   const { control, state } = field.row
+  const domain = control?.domain
+  // A unitless full-width code has no usable scale (722231.switch.sw3b01 11.3).
+  if (
+    control?.setting &&
+    !field.unit &&
+    domain?.kind === 'Range' &&
+    domain.min === 0 &&
+    domain.max === 0xffff_ffff &&
+    domain.step === 1
+  )
+    return false
   return (
     !!control?.ticket &&
     state.kind === 'Value' &&
