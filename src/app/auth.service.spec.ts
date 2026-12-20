@@ -1628,7 +1628,10 @@ describe('desktop sign-in and devices', () => {
     await expect.poll(() => !!button(page, 'Turn on for 2 lights')).toBe(true)
   })
 
-  it('waits for a change to settle before hiding its card from search', async () => {
+  it.each([
+    ['Rejected', 'Request rejected'],
+    ['Unknown', 'Delivery uncertain'],
+  ] as const)('keeps the %s outcome visible beside search results', async (kind, notice) => {
     vi.stubGlobal('IntersectionObserver', undefined)
     try {
       vi.mocked(MiService.prototype.getReadings).mockResolvedValue({
@@ -1644,7 +1647,7 @@ describe('desktop sign-in and devices', () => {
           },
         ],
       })
-      const reply = pending<{ kind: 'Rejected' }>()
+      const reply = pending<{ kind: typeof kind }>()
       const send = vi.spyOn(MiService.prototype, 'setLight').mockReturnValue(reply.promise)
       const { page, fixture } = await renderLampList()
       const card = page.querySelector<HTMLElement>('app-device')!
@@ -1657,7 +1660,18 @@ describe('desktop sign-in and devices', () => {
       search.dispatchEvent(new Event('input'))
       fixture.detectChanges()
       expect(card.hidden).toBe(false)
-      reply.resolve({ kind: 'Rejected' })
+      reply.resolve({ kind })
+      await expect.poll(() => card.querySelector('article [role=status]')?.textContent).toContain(notice)
+      expect(card.hidden).toBe(false)
+      expect(page.textContent).toContain('Devices found: 1')
+      const refresh = card.querySelector<HTMLButtonElement>('[aria-label="Refresh device"]')!
+      ipc.mockRejectedValueOnce({ kind: 'RequestFailed' })
+      refresh.click()
+      await expect.poll(() => card.textContent).toContain('Device request failed')
+      expect(card.hidden).toBe(false)
+      expect(card.textContent).toContain(notice)
+      ipc.mockResolvedValueOnce([light])
+      refresh.click()
       await expect.poll(() => card.hidden).toBe(true)
       expect(send).toHaveBeenCalledTimes(1)
     } finally {

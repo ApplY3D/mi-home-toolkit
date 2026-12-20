@@ -482,6 +482,224 @@ describe('a bulb that answers at home', () => {
     expect(button('Use white')).toBeUndefined()
   })
 
+  it.each([
+    [true, 0, 4000, 'direct'],
+    [true, 300, 4000, 'direct'],
+    [true, 300, 5000, 'direct'],
+    [true, 300, 4000, 'from 5000'],
+    [true, 300, 4000, 'cancel'],
+    [true, 5000, 4000, 'direct'],
+    [false, 0, 4000, 'direct'],
+    [false, 300, 4000, 'direct'],
+    [false, 5000, 4000, 'direct'],
+  ] as const)('returns to white=%s after %i ms, %i K %s', async (white, delay, kelvin, change) => {
+    house.lanOnly.set(true)
+    house.set({ white, Rgb: white ? 0xff8000 : 0xffac44 })
+    const send = house.setLight.getMockImplementation()!
+    house.setLight.mockImplementationOnce(async (...args) => {
+      const reply = await send(...args)
+      await new Promise((resolve) => setTimeout(resolve, 600))
+      return reply
+    })
+    const { open, button, host, advance, card } = await render()
+    await open()
+    const color = () => host.querySelector<HTMLElement>('dialog [aria-label*="Amber"]')!.click()
+    const warmth = () => button((white ? kelvin : 2700) + ' K')!.click()
+    if (white) color()
+    else warmth()
+    if (delay) await advance(delay)
+    if (change === 'from 5000') {
+      button('5000 K')!.click()
+      await advance(50)
+    }
+    if (white) warmth()
+    else color()
+    if (change === 'cancel') {
+      await advance(50)
+      color()
+      await advance(6000)
+      expect(house.sent).toEqual(['local Rgb 16755780'])
+      expect(card().message()).toBe('')
+      return
+    }
+    await advance(6000)
+    expect(house.sent).toEqual(
+      white
+        ? ['local Rgb 16755780', 'local Temperature ' + kelvin]
+        : ['local Temperature 2700', 'local Rgb 16755780']
+    )
+    expect(house.state.white).toBe(white)
+    expect(house.reads).toEqual(['home'])
+    expect(card().message()).toBe('')
+  })
+
+  it.each([
+    'unknown mode',
+    'both inactive',
+    'changed color',
+    'changed warmth',
+    'no grant',
+    'missing power',
+    'incomplete',
+    'Unsent on renewal',
+    'Unknown on renewal',
+    'route',
+    'expired',
+    'Unknown',
+    'Rejected',
+    'Renewed',
+    'pending',
+  ])('never recalls warmth after a color with %s', async (reason) => {
+    house.set({ white: true })
+    const send = house.setLight.getMockImplementation()!
+    house.setLight.mockImplementationOnce(async (...args) => {
+      if (reason === 'Unsent on renewal') house.fail = 'Unsent'
+      const reply = await send(...args)
+      await new Promise((resolve) => setTimeout(resolve, reason === 'expired' ? 16_000 : 600))
+      if (reason === 'Unsent on renewal' || reason === 'Unknown on renewal') {
+        session.set({ ...session()!, revision: 1 })
+        return reason === 'Unsent on renewal' ? reply : { kind: 'Unknown' }
+      }
+      if (reason === 'Unknown' || reason === 'Rejected' || reason === 'Renewed')
+        return { kind: reason }
+      if (reply.kind !== 'Acknowledged' || reply.view?.kind !== 'Available')
+        throw Error('expected local view')
+      if (reason === 'pending') return { ...reply, pending: true }
+      if (reason === 'route') {
+        house.home = false
+        return { ...reply, view: undefined }
+      }
+      const rows = reply.view.lights!
+      const color = rows.find((row) => row.field === 'Rgb')!
+      const warmth = rows.find((row) => row.field === 'Temperature')!
+      if (reason === 'unknown mode') warmth.inactive = false
+      if (reason === 'both inactive') color.inactive = true
+      if (reason === 'changed color') color.state = { kind: 'Value', value: 0x123456, choice: null }
+      if (reason === 'changed warmth') warmth.state = { kind: 'Value', value: 3500, choice: null }
+      if (reason === 'no grant') delete warmth.control
+      if (reason === 'missing power') reply.view.lights = rows.filter((r) => r.field !== 'Power')
+      if (reason === 'incomplete') reply.view.batchFailed = true
+      return reply
+    })
+    const { open, button, host, advance, card } = await render()
+    await open()
+    host.querySelector<HTMLElement>('dialog [aria-label*="Amber"]')!.click()
+    await advance(300)
+    button('4000 K')!.click()
+    await advance(20_000)
+    expect(house.setLight).toHaveBeenCalledTimes(1)
+    expect(house.setProperty).not.toHaveBeenCalled()
+    expect(card().message()).toContain('not sent')
+    if (reason === 'Unsent on renewal') expect(card().message()).toContain('Nothing sent')
+    if (reason === 'Unknown on renewal') expect(card().message()).toContain('Delivery uncertain')
+    expect(card().pending()).toBe(false)
+  })
+
+  it('does not turn a pending cloud color into a local recall', async () => {
+    house.home = false
+    house.set({ white: true })
+    const { write, advance, card } = await render()
+    house.during = () => {
+      write('Temperature', 4000)
+      house.home = true
+    }
+    write('Rgb', 0xffac44)
+    await advance(5000)
+    expect(house.sent).toEqual(['cloud Rgb 16755780'])
+    expect(card().message()).toContain('Warmth · Last change not sent')
+  })
+
+  it.each([
+    ['success', 50, 100, ''],
+    ['success', 300, 3500, ''],
+    ['pending', 150, 100, 'Pending.'],
+    ['Unknown', 100, 100, 'Delivery uncertain'],
+    ['Rejected', 100, 100, 'Request rejected'],
+    ['Renewed', 100, 100, 'Session renewed'],
+    ['revision', 100, 100, 'Change unconfirmed'],
+    ['Unsent', 100, 100, 'Nothing sent'],
+    ['late Unsent', 100, 100, 'Nothing sent'],
+    ['late Unknown', 100, 100, 'Change unconfirmed'],
+  ] as const)(
+    'keeps dropped warmth across On (%s, %i/%i ms)',
+    async (result, gap, delay, notice) => {
+      const send = house.setLight.getMockImplementation()!
+      house.setLight
+        .mockImplementationOnce(async (...args) => {
+          const reply = await send(...args)
+          await new Promise((resolve) => setTimeout(resolve, 800))
+          return reply
+        })
+        .mockImplementationOnce(async (...args) => {
+          await new Promise((resolve) => setTimeout(resolve, delay))
+          if (result === 'revision' || result === 'Unsent')
+            session.set({ ...session()!, revision: 1 })
+          if (result === 'Unsent' || result === 'late Unsent') return { kind: 'Unsent' }
+          if (result === 'late Unknown') return { kind: 'Unknown' }
+          if (result === 'Rejected' || result === 'Renewed' || result === 'Unknown')
+            return { kind: result }
+          const reply = await send(...args)
+          return result === 'pending' && reply.kind === 'Acknowledged'
+            ? { ...reply, pending: true }
+            : reply
+        })
+      const { open, button, host, advance, card, fixture } = await render()
+      await open()
+      const power = () => host.querySelector<HTMLElement>('dialog [role=switch]')!.click()
+      power()
+      await advance(gap)
+      power()
+      await advance(gap)
+      button('2700 K')!.click()
+      await advance(800 - 2 * gap)
+      const dropped = 'Warmth · Last change not sent'
+      expect(card().message()).toContain(dropped)
+      if (result === 'late Unsent' || result === 'late Unknown') {
+        session.set({ ...session()!, revision: 1 })
+        fixture.componentRef.setInput('device', { ...bulb, rowRef: 'new' })
+        await advance()
+        expect(card().message()).toContain('Change unconfirmed')
+        expect(card().message()).toContain(dropped)
+      }
+      if (delay > 3000) {
+        await advance(3000)
+        expect(card().message()).toContain(dropped)
+        await advance(delay - 3000)
+      } else await advance(delay)
+      expect(house.setLight.mock.calls.map(([, key, , v]) => [key, v])).toEqual([
+        ['Power', false],
+        ['Power', true],
+      ])
+      if (notice) expect(card().message()).toContain(notice)
+      if (notice === 'Nothing sent') expect(card().message()).not.toContain('unconfirmed')
+      else expect(card().message()).not.toContain('Nothing sent')
+      expect(card().message()).toContain(dropped)
+      await advance(5000)
+      expect(host.textContent).toContain(dropped)
+      expect(card().message()).not.toMatch(/Pending|Still sending/)
+      expect(card().pending()).toBe(false)
+      expect(house.setLight).toHaveBeenCalledTimes(2)
+      expect(house.setProperty).not.toHaveBeenCalled()
+      if (result === 'Unknown') {
+        const refresh = host.querySelector<HTMLElement>('[aria-label="Refresh device"]')!
+        house.getReadings.mockRejectedValueOnce(Error())
+        refresh.click()
+        await advance()
+        expect(card().message()).toContain(dropped)
+        expect(card().message()).toContain(notice)
+        refresh.click()
+        await advance()
+        expect(card().message()).toBe('')
+      }
+      if (result === 'success') {
+        button('2700 K')!.click()
+        await advance()
+        expect(house.sent.at(-1)).toBe('local Temperature 2700')
+        expect(card().message()).toBe('')
+      }
+    }
+  )
+
   it('switches to a stored color from its preset button', async () => {
     house.set({ Rgb: 0xffac44, white: true })
     const { host, advance, field } = await render()
@@ -1440,6 +1658,61 @@ describe('a bulb that answers at home', () => {
     )
   }
 
+  it.each(['included', 'missing', 'unavailable', 'partial', 'unverified', 'stale'])(
+    'checks the changed setting in a bounded report (%s)',
+    async (outcome) => {
+      house.lanOnly.set(true)
+      const report = () => ({ ...fanReport('Active', true, 1, 2), truncated: true, omitted: 22 })
+      house.getReadings.mockImplementation(async () => report())
+      house.setProperty.mockResolvedValueOnce({ kind: 'Unknown' })
+      const { card, write, advance, host, fixture } = await render(fanDevice)
+      write('Speed', 3)
+      await advance()
+      expect(card().message()).toContain('Delivery uncertain')
+      fixture.componentRef.setInput('device', { ...fanDevice, rowRef: 'new' })
+      await advance()
+      const result = report()
+      const fields = result.services[0].properties
+      if (outcome === 'missing') fields.splice(1, 1)
+      if (outcome === 'unavailable') fields[1].state = { kind: 'Unavailable' }
+      if (outcome === 'partial') result.batchFailed = true
+      if (outcome === 'unverified') result.verifySpec = true
+      house.getReadings.mockResolvedValueOnce(outcome === 'stale' ? { kind: 'Stale' } : result)
+      host.querySelector<HTMLElement>('[aria-label="Refresh device"]')!.click()
+      await advance()
+      if (outcome === 'included') expect(card().message()).toBe('')
+      else expect(card().message()).toContain('Delivery uncertain')
+      expect(house.setProperty).toHaveBeenCalledOnce()
+    }
+  )
+
+  it.each(['away', 'returned', 'queued', 'new notice', 'new owner'])(
+    'reports lost delivery while a change is hidden (%s)',
+    async (scenario) => {
+      const { card, show, advance, fixture, write } = await render()
+      let finish!: (result: WriteResult) => void
+      house.setLight.mockReturnValueOnce(new Promise((resolve) => (finish = resolve)))
+      write('Brightness', 20)
+      await advance()
+      if (scenario === 'queued') write('Power', false)
+      show(false)
+      if (scenario === 'returned') show(true)
+      if (scenario === 'new notice') card().message.set('New notice')
+      if (scenario === 'new owner') fixture.componentRef.setInput('device', { ...bulb, uid: 2 })
+      await advance()
+      finish({ kind: 'Unknown' })
+      await advance()
+      show(true)
+      await advance(20_000)
+      if (scenario === 'new notice') expect(card().message()).toBe('New notice')
+      else if (scenario === 'new owner') expect(card().message()).toBe('')
+      else expect(card().message()).toContain('Delivery uncertain')
+      if (scenario === 'queued') expect(card().message()).toContain('not sent')
+      expect(card().pending()).toBe(false)
+      expect(house.setLight).toHaveBeenCalledOnce()
+    }
+  )
+
   for (const only of [false, true]) {
     it.each(['miss', 'Unsent', 'gone', 'MIoT', 'cache clear'])(
       'allows bounded delayed recovery after %s on a proven offline listing, LAN only=' + only,
@@ -1565,6 +1838,18 @@ describe('a bulb that answers at home', () => {
       expect(house.getReadings).toHaveBeenCalledTimes(3)
     }
   )
+
+  it('reports definitely unsent on renewal without a cloud replay', async () => {
+    const { write, advance, card } = await render()
+    house.fail = 'Unsent'
+    house.during = () => session.update((s) => ({ ...s!, revision: 1 }))
+    write('Brightness', 50)
+    await advance(20_000)
+    expect(card().message()).toContain('Nothing sent')
+    expect(card().message()).not.toContain('unconfirmed')
+    expect(house.sent).toEqual([])
+    expect(house.setProperty).not.toHaveBeenCalled()
+  })
 
   describe('with LAN only', () => {
     const start = async (device: Partial<Device> = {}) => {

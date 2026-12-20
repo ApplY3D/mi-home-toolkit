@@ -559,8 +559,10 @@ export class PropertyControlComponent {
     if (domain.kind === 'Rgb') this.draft.set(value)
     // Two choices can arrive before the next paint.
     const choice = this.card().choices().get(this.field().key)
-    // At home, choosing a remembered color or warmth again switches to it.
-    const recall = !choice && remembered(this.field())
+    // The opposite mode may already be on its way, even before the next paint.
+    const recall =
+      (!choice && remembered(this.field())) ||
+      ((!choice || choice.superseded) && this.card().pendingMode(this.field()))
     if (value === (choice?.value ?? state.value) && !recall) {
       if (this.field().idle || this.field().storedWarmth) {
         const setting = this.field().storedWarmth ? 'temperature' : 'color'

@@ -17,7 +17,7 @@ import { HelpTipComponent } from '../dialogs/help-tip.component'
 import { ChevronComponent, IconComponent } from '../icon/icon.component'
 import { MiService } from '../mi.service'
 import type { Device } from '../types'
-import { DeviceControls, type OfflineCheck } from './device-controls'
+import { DeviceControls, type DeviceNotice, type OfflineCheck } from './device-controls'
 import { DeviceDetailsComponent } from './device-details.component'
 import { DeviceReadingsComponent } from './device-readings.component'
 import { DeviceThumbnailComponent } from './device-thumbnail.component'
@@ -85,9 +85,9 @@ export class DeviceComponent {
     this.offlineEndpoint()
     return signal<OfflineCheck | undefined>(undefined)
   })
-  private notice = computed(() => {
+  private notice = computed<DeviceNotice>(() => {
     this.presentation()
-    return signal('')
+    return { message: signal('') }
   })
   panel = linkedSignal({ source: this.presentation, computation: () => false })
   details = signal(false)
@@ -265,10 +265,10 @@ export class DeviceComponent {
     if (event.relatedTarget) this.focused = null
   }
 
-  resume() {
+  resume(manual = false) {
     if (this.destroy.destroyed) return
     if (document.hidden || this.manual()) this.controls()?.hidden()
-    else if (this.visible || this.panel()) this.controls()?.visible()
+    else if (this.visible || this.panel()) this.controls()?.visible(manual)
   }
 
   open() {
@@ -353,17 +353,36 @@ export class DeviceComponent {
     }
     card.cancelEdit()
     card.refreshingDevice.set(true)
+    const notice = card.message()
+    const target = this.notice().target
+    const revision = this.mi.auth.session()?.revision
+    let checkStatus = false
     try {
       const updated = await this.mi.getDevice(card.device.did)
-      if (this.destroy.destroyed || this.controls() !== card) return
-      this.refreshFailed.set(false)
-      this.queue.replace(card.device.did, updated)
-      this.currentDevice.set(updated)
+      if (this.destroy.destroyed) return
+      const current = this.controls()
+      const sameNotice =
+        !!notice &&
+        !afterCommand &&
+        revision === this.mi.auth.session()?.revision &&
+        current?.message === card.message &&
+        current.message() === notice &&
+        this.notice().target === target
+      // A racing list may already have rendered an interim row. Only follow
+      // the accepted inventory, never a superseded card response.
+      if (current === card || (sameNotice && updated && this.mi.currentRow(updated))) {
+        this.refreshFailed.set(false)
+        this.queue.replace(card.device.did, updated)
+        this.currentDevice.set(updated)
+      }
+      const next = this.controls()
+      checkStatus =
+        sameNotice && !!updated && next?.device === updated && next.message === card.message
     } catch {
       if (!this.destroy.destroyed && this.controls() === card) this.refreshFailed.set(true)
     } finally {
       card.refreshingDevice.set(false)
-      if (this.controls() === card) this.resume()
+      if (checkStatus || this.controls() === card) this.resume(checkStatus)
     }
   }
 }

@@ -84,6 +84,72 @@ async function mount() {
   return { page, cards, read, send, full, one, raw, reveal, click, info, refresh, fixture }
 }
 
+it.each(['complete', 'offline', 'failed', 'missing', 'newer warning'])(
+  'checks the current card status after a racing list replacement (%s)',
+  async (outcome) => {
+    vi.stubGlobal('IntersectionObserver', undefined)
+    try {
+      const { page, cards, read, send, refresh, full, one, fixture } = await mount()
+      const reply = (Ok: unknown) => ({ session: initial, result: { Ok } })
+      const power = {
+        piid: 1,
+        hint: 'Power',
+        label: 'Power',
+        state: { kind: 'Value', value: true },
+        control: { ticket: 'switch', domain: { kind: 'Toggle' } },
+      }
+      const status = (piid = 1) =>
+        reply({
+          kind: 'Available',
+          truncated: false,
+          verifySpec: false,
+          services: [{ siid: 2, label: 'Light', properties: [{ ...power, piid }] }],
+        })
+      read.mockImplementation(() => status())
+      const reload = () =>
+        page.querySelector<HTMLButtonElement>('[aria-label="Refresh devices"]')!.click()
+      full.mockResolvedValueOnce(list([refreshed, hall], 0, 2))
+      reload()
+      const toggle = () => cards()[0].querySelector<HTMLButtonElement>('article [role=switch]')
+      await expect.poll(toggle).not.toBeNull()
+      send.mockResolvedValueOnce(reply({ kind: 'Unknown' }))
+      toggle()!.click()
+      const message = () => cards()[0].textContent
+      await expect.poll(message).toContain('Delivery uncertain')
+      let finish!: (v: unknown) => void
+      one.mockReturnValueOnce(new Promise((resolve) => (finish = resolve)))
+      refresh(0)
+      await expect.poll(() => one.mock.calls.length).toBe(1)
+      full.mockResolvedValueOnce(list([{ ...desk, name: 'Interim', rowRef: 'i' }, hall], 0, 3))
+      reload()
+      await expect.poll(message).toContain('Interim')
+      await fixture.whenStable()
+      expect(message()).toContain('Delivery uncertain')
+      if (outcome === 'newer warning') {
+        // The interim card can report a new unknown outcome with identical wording.
+        send.mockResolvedValueOnce(reply({ kind: 'Unknown' }))
+        toggle()!.click()
+        await expect.poll(() => send.mock.calls.length).toBe(2)
+        await expect.poll(message).toContain('Delivery uncertain')
+        await fixture.whenStable()
+      }
+      if (outcome === 'failed') read.mockRejectedValueOnce({ kind: 'RequestFailed' })
+      if (outcome === 'offline') read.mockReturnValueOnce(reply({ kind: 'Offline' }))
+      if (outcome === 'missing') read.mockReturnValueOnce(status(2))
+      read.mockClear()
+      finish(list([{ ...desk, name: 'Current', rowRef: 'k' }, hall], 0, 4))
+      await expect.poll(message).toContain('Current')
+      await fixture.whenStable()
+      expect(read).toHaveBeenCalledOnce()
+      if (outcome === 'complete') expect(message()).not.toContain('Delivery uncertain')
+      else expect(message()).toContain('Delivery uncertain')
+      expect(send).toHaveBeenCalledTimes(outcome === 'newer warning' ? 2 : 1)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  }
+)
+
 it.each([5, 6])(
   'resolves a list error only for a current full reply racing a card refresh (v%s)',
   async (version) => {
