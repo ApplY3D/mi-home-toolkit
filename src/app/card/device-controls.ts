@@ -300,6 +300,7 @@ export class DeviceControls {
   choices = signal<ReadonlyMap<string, Choice>>(new Map())
   pending = computed(() => this.choices().size > 0)
   private checking = computed(() => [...this.choices().values()].some((c) => c.checking))
+  spinning = signal(false)
   busy = computed(() => this.working() || this.manual() || this.pending())
   // Property controls accept the next choice while an earlier one settles. A
   // replacement card shows the last view without grants until its own read.

@@ -92,7 +92,7 @@ export class DeviceComponent {
   panel = linkedSignal({ source: this.presentation, computation: () => false })
   details = signal(false)
   editing = signal(false)
-  spinning = signal(false)
+  spinning = computed(() => this.controls()?.spinning() ?? false)
   private editor = viewChild(ShortcutOrderComponent)
   private title = viewChild<ElementRef<HTMLElement>>('title')
   private infoLink = viewChild<ElementRef<HTMLButtonElement>>('infoLink')
@@ -161,11 +161,12 @@ export class DeviceComponent {
   constructor() {
     // Share one delay across the card and panel. Fast local replies keep the refresh icon.
     afterRenderEffect((cleanup) => {
-      if (!this.controls()?.busy()) return
-      const timer = setTimeout(() => this.spinning.set(true), 300)
+      const card = this.controls()
+      if (!card?.busy()) return
+      const timer = setTimeout(() => card.spinning.set(true), 300)
       cleanup(() => {
         clearTimeout(timer)
-        this.spinning.set(false)
+        card.spinning.set(false)
       })
     })
     afterRenderEffect(() => {
