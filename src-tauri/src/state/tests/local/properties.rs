@@ -538,7 +538,18 @@ async fn setting_uses_the_same_local_field_once_after_checking_even_unhinted_pee
         (71, 29, json!(2), Some((71, 37, json!(13)))),
         (71, 29, json!(2), Some((71, 6, json!(false)))),
         (71, 29, json!(2), Some((71, 29, json!(2)))),
+        (71, 37, json!(13), Some((71, 4, json!(0)))),
     ] {
+        let mut spec = spec.clone();
+        let mut companion = json!(true);
+        if matches!(drift, Some((71, 4, _))) {
+            spec["services"][1]["properties"][0] = json!({
+                "iid":4,"type":"urn:miot-spec-v2:property:mode:00000008",
+                "format":"uint8","access":["read"],
+                "value-list":[{"value":7,"description":"Auto"}]
+            });
+            companion = json!(7);
+        }
         let rig = Rig::new(false).await;
         rig.home.bulb.lock().unwrap().miot = true;
         let target = ReadTarget {
@@ -560,7 +571,7 @@ async fn setting_uses_the_same_local_field_once_after_checking_even_unhinted_pee
                 [71, 29, 9],
                 [71, 37, 10],
                 [71, 6, true],
-                [71, 4, true],
+                [71, 4, companion],
                 [19, 17, false],
                 [19, 4, 25]
             ]);

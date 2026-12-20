@@ -2693,3 +2693,39 @@ test('panel settings send one typed cloud property after exact keyed preflight',
   }
   assert.equal(calls.filter(c => c.url.endsWith('/prop/set')).length, cases.length)
 })
+
+test('a single listed mode is evidence only and must survive cloud preflight', async t => {
+  const model = 'unseen.console.z'
+  const type = 'urn:miot-spec-v2:device:console:0000ABCD:demo-z:4:0000C808'
+  const target = { did: 'd1', model, specType: type }
+  const spec = { type, services: [{
+    iid: 33, type: 'urn:miot-spec-v2:service:palette:00007F91:demo-z:2:0000C808',
+    properties: [
+      { iid: 8, type: 'urn:miot-spec-v2:property:mode:00000008:demo-z:1',
+        format: 'uint8', access: ['read', 'write'], 'value-list': [{ value: 3, description: '自动' }] },
+      { iid: 42, type: 'urn:miot-spec-v2:property:chime:00000A19:demo-z:1',
+        format: 'bool', access: ['read', 'write'] },
+    ],
+  }] }
+  const result = mode => response({ code: 0, result: [
+    { ...reading, siid: 33, piid: 42, value: false },
+    { ...reading, siid: 33, piid: 8, value: mode },
+  ] })
+  const { calls, invoke, login } = await fixture(
+    t, sign(), direct(), token(), inventory({ ...lamp, model, spec_type: type }),
+    response({ instances: [{ model, type, version: 4 }] }), response(spec), result(3), result(4)
+  )
+  const { id: sessionId } = await login().result
+  await invoke('get_devices', { sessionId })
+  const view = await invoke('get_readings', { sessionId, target, refreshSpec: false })
+  const [mode, chime] = view.services[0].properties
+  assert.equal(mode.control, undefined)
+  assert.equal(chime.control.setting, true)
+  const change = { target, siid: 33, piid: 42, ticket: chime.control.ticket, value: true }
+  assert.deepEqual(await invoke('set_property', { sessionId, change }), { kind: 'Stale' })
+  assert.deepEqual(await invoke('set_property', { sessionId, change }), { kind: 'Stale' })
+  assert.equal(calls.filter(c => c.url.endsWith('/prop/set')).length, 0)
+  assert.deepEqual(JSON.parse(calls.at(-1).fields.get('data')).params, [
+    { did: 'd1', siid: 33, piid: 8 }, { did: 'd1', siid: 33, piid: 42 },
+  ])
+})

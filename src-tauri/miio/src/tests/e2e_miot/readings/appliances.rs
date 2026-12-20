@@ -5,12 +5,18 @@ use super::*;
 use crate::miot::{Change, WriteResult};
 
 async fn fixture(spec: &Value) -> (Client, Catalog, ReadTarget) {
+    appliance(spec, true).await
+}
+
+async fn appliance(spec: &Value, pinned: bool) -> (Client, Catalog, ReadTarget) {
     let model = "example.appliance.north";
     let urn = spec["type"].as_str().unwrap();
     let version: u32 = urn.split(':').nth(6).unwrap().parse().unwrap();
     let index = json!({"instances":[{"model":model,"type":urn,"version":version}]});
     let mut item = device("d1", "Example", model, true);
-    item["spec_type"] = json!(urn);
+    if pinned {
+        item["spec_type"] = json!(urn);
+    }
     let mi = authenticated(vec![
         inventory(vec![item]),
         response(200, &index.to_string()),
@@ -22,7 +28,7 @@ async fn fixture(spec: &Value) -> (Client, Catalog, ReadTarget) {
         Catalog::default(),
         ReadTarget {
             model: model.into(),
-            spec_type: Some(urn.into()),
+            spec_type: pinned.then(|| urn.into()),
             ..target()
         },
     )
@@ -1270,4 +1276,237 @@ async fn matched_dimming_retires_generic_and_action_tickets_but_allows_another_d
         dim.ticket = result["check"]["ticket"].as_str().unwrap().into();
     }
     assert_eq!(mi.transport.finish().len(), 8);
+}
+
+fn extended_station() -> Value {
+    let mut spec = settings();
+    spec["type"] = json!("urn:miot-spec-v2:device:station:0000ABCD:example-north:3:0000C808");
+    let service = &mut spec["services"][1];
+    service["type"] = json!("urn:miot-spec-v2:service:palette:00007F91:example-north:2:0000C808");
+    for p in service["properties"].as_array_mut().unwrap() {
+        p["type"] = json!(format!("{}:example-north:1", p["type"].as_str().unwrap()));
+    }
+    spec
+}
+
+#[tokio::test]
+async fn omitted_property_extension_needs_an_exact_pin_and_matching_owners() {
+    let doc = extended_station();
+    let (mi, catalog, t) = fixture(&doc).await;
+    let services = report(&mi, &catalog, &t, &station()).await;
+    let p = &services[1]["properties"][1];
+    assert_eq!(p["detail"], "Choice");
+    assert_eq!(p["control"]["setting"], true);
+    let change = request(&t, 71, p, json!(2));
+    // Power has the same omission. It must still be true at preflight.
+    let fresh = [row(71, 6, json!(false)), row(71, 29, json!(9))];
+    mi.transport
+        .append_response(response(200, &json!({"code":0,"result":fresh}).to_string()));
+    assert!(matches!(
+        mi.set_property(&catalog, "ru", &change, || true).await,
+        Ok(WriteResult::Stale)
+    ));
+    assert_eq!(mi.transport.finish().len(), 5);
+
+    let (mi, catalog, t) = appliance(&doc, false).await;
+    let services = report(&mi, &catalog, &t, &station()).await;
+    let p = &services[1]["properties"][1];
+    assert_eq!(p["piid"], 29);
+    assert!(p.get("detail").is_none() && p.get("control").is_none());
+    mi.transport.finish();
+
+    for (from, to) in [
+        (
+            "theme:00000A20:example-north:1",
+            "theme:00000A20:example-north:1:0000C809",
+        ),
+        ("theme:00000A20:example-north:1", "theme:00000A20"),
+        ("theme:00000A20:example-north", "theme:00000A20:other"),
+        ("miot-spec-v2:property:theme", "vendor-spec:property:theme"),
+        ("palette:00007F91:example-north", "palette:00007F91:other"),
+        ("2:0000C808", "2:0000C809"),
+        (
+            "on:00000006:example-north:1",
+            "on:00000006:example-north:1:0000C809",
+        ),
+        ("on:00000006:example-north", "on:00000006:other"),
+    ] {
+        let mutated: Value = serde_json::from_str(&doc.to_string().replace(from, to)).unwrap();
+        assert_ne!(doc, mutated);
+        let (mi, catalog, t) = fixture(&mutated).await;
+        let services = report(&mi, &catalog, &t, &station()).await;
+        assert!(
+            services[1]["properties"][1].get("control").is_none(),
+            "{to}"
+        );
+        mi.transport.finish();
+    }
+    let mut reverse = doc;
+    reverse["services"][1]["type"] =
+        json!("urn:miot-spec-v2:service:palette:00007F91:example-north:2");
+    reverse["services"][1]["properties"][1]["type"] =
+        json!("urn:miot-spec-v2:property:theme:00000A20:example-north:1:0000C808");
+    let (mi, catalog, t) = fixture(&reverse).await;
+    let services = report(&mi, &catalog, &t, &station()).await;
+    let p = &services[1]["properties"][1];
+    assert!(p.get("detail").is_none() && p.get("control").is_none());
+    mi.transport.finish();
+}
+
+#[tokio::test]
+async fn omitted_extension_does_not_turn_an_opaque_word_into_a_slider() {
+    for (unit, max, allowed) in [
+        ("none", u32::MAX, false),
+        ("none", 97, true),
+        ("minutes", u32::MAX, true),
+    ] {
+        let mut spec = extended_station();
+        let p = &mut spec["services"][1]["properties"][2];
+        p["format"] = json!("uint32");
+        p["unit"] = json!(unit);
+        p["value-range"] = json!([0, max, 1]);
+        let (mi, catalog, t) = fixture(&spec).await;
+        let services = report(&mi, &catalog, &t, &station()).await;
+        assert_eq!(
+            services[1]["properties"][2]["control"]["setting"] == true,
+            allowed
+        );
+        mi.transport.finish();
+    }
+}
+
+#[tokio::test]
+async fn omitted_extension_never_repairs_a_specialized_power_denial() {
+    for (device, service) in [
+        ("switch:0000A003", "switch:0000780C"),
+        ("light:0000A001", "light:00007802"),
+    ] {
+        let mut spec = extended_station();
+        spec["type"] = json!(format!(
+            "urn:miot-spec-v2:device:{device}:example-north:3:0000C808"
+        ));
+        spec["services"][1]["type"] = json!(format!(
+            "urn:miot-spec-v2:service:{service}:example-north:1:0000C808"
+        ));
+        spec["services"][1]["properties"][3]["access"] = json!(["read", "write"]);
+        let (mi, catalog, t) = fixture(&spec).await;
+        let services = report(&mi, &catalog, &t, &station()).await;
+        let fields = services[1]["properties"].as_array().unwrap();
+        assert_eq!(fields.len(), 4);
+        assert!(fields.iter().all(|p| p.get("control").is_none()));
+        mi.transport.finish();
+    }
+}
+
+fn single_mode() -> Value {
+    let mut doc = settings();
+    doc["services"][1]["properties"][0] = json!({
+        "iid":43, "type":"urn:miot-spec-v2:property:mode:00000008",
+        "format":"uint8","access":["read","write"],
+        "value-list":[{"value":7,"description":"自动"}]
+    });
+    doc
+}
+
+#[tokio::test]
+async fn singleton_mode_is_read_evidence_only_and_must_still_match() {
+    let mut rows = station();
+    rows[4] = row(71, 43, json!(7));
+    for mode in [
+        row(71, 43, json!(0)),
+        json!({"did":"d1","siid":71,"piid":43,"code":-704220043}),
+        row(71, 43, json!(7)),
+    ] {
+        let matched = mode["value"] == 7;
+        let (mi, catalog, t) = fixture(&single_mode()).await;
+        let services = report(&mi, &catalog, &t, &rows).await;
+        let fields = &services[1]["properties"];
+        assert_eq!(fields[0]["piid"], 43);
+        assert!(fields[0].get("control").is_none());
+        let change = request(&t, 71, &fields[1], json!(2));
+        let fresh = [row(71, 29, json!(9)), mode, row(71, 6, json!(true))];
+        let reply = |result: Value| {
+            mi.transport.append_response(response(
+                200,
+                &json!({"code":0,"result":result}).to_string(),
+            ))
+        };
+        reply(json!(fresh));
+        if matched {
+            reply(json!([{"did":"d1","siid":71,"piid":29,"code":0}]));
+            reply(json!([row(71, 29, json!(2))]));
+        }
+        let write = || mi.set_property(&catalog, "ru", &change, || true);
+        let result = serde_json::to_value(write().await.unwrap()).unwrap();
+        assert!(matches!(write().await, Ok(WriteResult::Stale)));
+        let sent = mi.transport.finish();
+        if matched {
+            assert_eq!(result["check"]["kind"], "Matched");
+            assert_eq!(sent.len(), 7);
+            assert_request(
+                &mi,
+                &sent[5],
+                "/miotspec/prop/set",
+                json!({"params":[{"did":"d1","siid":71,"piid":29,"value":2}]}),
+            );
+        } else {
+            assert_eq!(result["kind"], "Stale");
+            assert_eq!(sent.len(), 5);
+        }
+        let keys = [6, 43, 29].map(|piid| json!({"did":"d1","siid":71,"piid":piid}));
+        assert_request(
+            &mi,
+            &sent[4],
+            "/miotspec/prop/get",
+            json!({"datasource":1,"params":keys}),
+        );
+    }
+}
+
+#[tokio::test]
+async fn singleton_mode_needs_a_unique_readable_typed_value() {
+    let doc = single_mode();
+    let mut rows = station();
+    rows[4] = row(71, 43, json!(7));
+    for (field, bad) in [
+        ("access", json!(["write"])),
+        ("format", json!("float")),
+        ("unit", json!("minutes")),
+        ("type", json!("urn:vendor-spec:property:mode:00000008")),
+        (
+            "type",
+            json!("urn:miot-spec-v2:property:mode:00000008:other:1"),
+        ),
+        ("type", json!("urn:miot-spec-v2:property:profile:00000008")),
+        ("value-list", json!([{"value":7,"description":"  "}])),
+        (
+            "value-list",
+            json!([{"value":7,"description":"Auto"},{"value":7,"description":"Other"}]),
+        ),
+        ("value-list", json!([{"value":8,"description":"Auto"}])),
+    ] {
+        let mut spec = doc.clone();
+        spec["services"][1]["properties"][0][field] = bad;
+        let (mi, catalog, t) = fixture(&spec).await;
+        let services = report(&mi, &catalog, &t, &rows).await;
+        let target = services[1]["properties"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["piid"] == 29)
+            .unwrap();
+        assert!(target.get("control").is_none(), "{field}");
+        mi.transport.finish();
+    }
+    let (mi, catalog, t) = fixture(&doc).await;
+    // A keyed failure can spare an unrelated speaker but never the
+    // adjustment that depends on the unavailable singleton.
+    rows[4] = json!({"did":"d1","siid":71,"piid":43,"code":-704220043});
+    let services = report(&mi, &catalog, &t, &rows).await;
+    assert!(services[1]["properties"][1].get("control").is_none());
+    assert_eq!(services[0]["properties"][0]["control"]["setting"], true);
+    rows.remove(4);
+    let services = report(&mi, &catalog, &t, &rows).await;
+    assert!(services[1]["properties"][1].get("control").is_none());
+    mi.transport.finish();
 }
