@@ -1,6 +1,15 @@
-import { ChangeDetectionStrategy, Component, computed, inject, model, signal } from '@angular/core'
+import {
+  ChangeDetectionStrategy,
+  Component,
+  computed,
+  inject,
+  input,
+  model,
+  output,
+  signal,
+} from '@angular/core'
 import { AuthService } from '../../auth.service'
-import { IconComponent } from '../../icon/icon.component'
+import { ChevronComponent, IconComponent } from '../../icon/icon.component'
 import { DialogDirective } from '../dialog.directive'
 import { MiService } from '../../mi.service'
 
@@ -18,10 +27,28 @@ import { MiService } from '../../mi.service'
     >
       <form class="modal-box" (submit)="$event.preventDefault(); setCountry(select.value)">
         <div class="sheet-head">
-          <app-icon icon="server" class="sheet-icon" />
+          @if (fromSetup()) {
+            <button
+              type="button"
+              class="icon-button"
+              title="Back"
+              [disabled]="saving()"
+              (click)="back(select)"
+            >
+              <app-chevron class="rotate-90" /><span class="sr-only">Back</span>
+            </button>
+          } @else {
+            <app-icon icon="server" class="sheet-icon" />
+          }
           <h2 id="country-title">Server location</h2>
         </div>
-        <select #select class="select" aria-labelledby="country-title" [disabled]="saving()">
+        <select
+          #select
+          autofocus
+          class="select"
+          aria-labelledby="country-title"
+          [disabled]="saving()"
+        >
           @for (country of countries(); track country[0]) {
             <option [value]="country[0]" [selected]="country[0] === authService.session()?.country">
               {{ country[1] }}
@@ -35,14 +62,16 @@ import { MiService } from '../../mi.service'
           <p role="status">A server change is still pending.</p>
         }
         <div class="sheet-actions">
-          <button
-            type="button"
-            (click)="close(select)"
-            [disabled]="status() === 'pending'"
-            class="btn"
-          >
-            Cancel
-          </button>
+          @if (!fromSetup()) {
+            <button
+              type="button"
+              (click)="close(select)"
+              [disabled]="status() === 'pending'"
+              class="btn"
+            >
+              Cancel
+            </button>
+          }
           <button
             class="btn btn-primary"
             type="submit"
@@ -59,10 +88,12 @@ import { MiService } from '../../mi.service'
     </dialog>
   `,
   changeDetection: ChangeDetectionStrategy.Eager,
-  imports: [IconComponent, DialogDirective],
+  imports: [ChevronComponent, IconComponent, DialogDirective],
 })
 export class SetCountryDialogComponent {
   visible = model(false)
+  fromSetup = input(false)
+  returned = output()
 
   authService = inject(AuthService)
   miService = inject(MiService)
@@ -70,6 +101,12 @@ export class SetCountryDialogComponent {
 
   status = signal<'idle' | 'pending' | 'detached' | 'error'>('idle')
   saving = computed(() => this.status() === 'pending' || this.status() === 'detached')
+
+  back(select: HTMLSelectElement) {
+    if (!this.visible() || !this.fromSetup() || this.saving()) return
+    this.returned.emit()
+    this.reset(select)
+  }
 
   close(select: HTMLSelectElement) {
     if (this.status() !== 'pending') this.reset(select)

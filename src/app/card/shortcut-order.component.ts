@@ -72,7 +72,7 @@ export class ShortcutOrderComponent {
   // drag target. Only layout keys and widths leave this component.
   view!: NonNullable<ReturnType<DeviceControls['view']>>
   summary = ''
-  showLan = false
+  lanEnabled?: boolean
   draft = signal<Layout | null>(null)
   private loaded = signal<Layout | null>(null)
   private initial: string | null = null
@@ -119,7 +119,8 @@ export class ShortcutOrderComponent {
     const card = this.card()
     this.view = card.view()!
     this.summary = this.view.summary || card.status()
-    this.showLan = card.showLanOnCard
+    const lan = card.lan()
+    this.lanEnabled = card.showLanOnCard && lan?.kind === 'Available' ? lan.enabled : undefined
     this.rebase(card.order())
   }
 

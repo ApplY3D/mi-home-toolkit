@@ -184,6 +184,13 @@ If the result is uncertain, check the device or refresh its status.
 
 [Releases](../../releases)
 
+Choose **Settings → Check for updates** to compare the installed version
+with the latest published stable release. This sends a single request
+directly to GitHub without cookies, account or device data. Reopen Settings
+to check again. If an update is available, **View on GitHub** opens the
+release in your browser and stays available while the device list is open.
+The app never checks at startup or installs updates.
+
 ## Development
 
 Install the project dependencies with `pnpm install --frozen-lockfile`.

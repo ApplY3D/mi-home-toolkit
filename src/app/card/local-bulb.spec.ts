@@ -9,6 +9,7 @@ import { DeviceComponent } from './device.component'
 import type { Field, Layout } from './device-view'
 import { Layouts, type Scope } from './layouts'
 import { ReadQueue } from './read-queue'
+import { YeelightCards } from './yeelight-cards'
 
 const bulb = {
   did: '1',
@@ -990,6 +991,166 @@ describe('a bulb that answers at home', () => {
     expect(card().message()).toBe('')
   })
 
+  it('remembers a global card choice and tolerates invalid or denied storage', () => {
+    const cards = new YeelightCards()
+    expect(cards.value()).toBe('When disabled')
+    for (const choice of cards.choices) {
+      cards.choose(choice)
+      expect(new YeelightCards().value()).toBe(choice)
+    }
+    localStorage.setItem('yeelight-cards-v1', 'bad')
+    expect(new YeelightCards().value()).toBe('When disabled')
+    vi.stubGlobal('localStorage', undefined)
+    const temporary = new YeelightCards()
+    expect(temporary.value()).toBe('When disabled')
+    temporary.choose('Never')
+    expect(temporary.value()).toBe('Never')
+    expect(temporary.unsaved()).toBe(true)
+  })
+
+  it('shows both states with Always and uses the rotated ticket for the next change', async () => {
+    TestBed.inject(YeelightCards).choose('Always')
+    const { host, advance, edit } = await render()
+    await advance(1500)
+    const toggle = () =>
+      host.querySelector<HTMLButtonElement>('article app-lan-control [role=switch]')!
+    expect(toggle().getAttribute('aria-checked')).toBe('true')
+    for (const value of [false, true]) {
+      house.setLight.mockResolvedValueOnce({
+        kind: 'Acknowledged',
+        pending: false,
+        check: { kind: 'Matched', ticket: 'next', state: { kind: 'Value', value, choice: null } },
+      })
+      toggle().click()
+      await advance()
+      expect(house.setLight).toHaveBeenLastCalledWith(bulb, 'Lan', value ? 'next' : 'lan', value)
+      expect(toggle().getAttribute('aria-checked')).toBe(String(value))
+    }
+    expect(house.setLight).toHaveBeenCalledTimes(2)
+    await edit()
+    expect(host.querySelector('app-shortcut-order .lan-row .device-switch.enabled')).not.toBeNull()
+  })
+
+  it('keeps the outcome but drops the ticket when a pending switch is hidden', async () => {
+    const cards = TestBed.inject(YeelightCards)
+    cards.choose('Always')
+    const { host, advance, card } = await render()
+    await advance(1500)
+    house.setLight.mockImplementationOnce(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 500))
+      return {
+        kind: 'Acknowledged',
+        pending: true,
+        check: {
+          kind: 'Matched',
+          ticket: 'unused',
+          state: { kind: 'Value', value: false, choice: null },
+        },
+      } as WriteResult
+    })
+    const toggle = host.querySelector<HTMLButtonElement>('article app-lan-control [role=switch]')!
+    toggle.click()
+    await advance()
+    expect(toggle.textContent).toContain('Turning off')
+    cards.choose('Never')
+    await advance()
+    await advance(300_000)
+    toggle.click()
+    expect(card().message()).toContain('Pending')
+    expect(card().lan()).toBeNull()
+    expect(house.setLight).toHaveBeenCalledExactlyOnceWith(bulb, 'Lan', 'lan', false)
+    expect(house.readLanControl).toHaveBeenCalledOnce()
+  })
+
+  it('checks on demand with Never and keeps Device info usable across card choices', async () => {
+    const cards = TestBed.inject(YeelightCards)
+    cards.choose('Never')
+    const { host, advance, card, open, button } = await render()
+    await advance(300_000)
+    card().refresh('manual')
+    await advance(2000)
+    await open()
+    expect(house.readLanControl).not.toHaveBeenCalled()
+    button('Device info')!.click()
+    await advance()
+    expect(house.readLanControl).toHaveBeenCalledOnce()
+    const toggle = host.querySelector<HTMLButtonElement>('dialog app-lan-control [role=switch]')!
+    for (const choice of cards.choices) {
+      cards.choose(choice)
+      await advance()
+      expect(toggle.isConnected).toBe(true)
+      expect(toggle.getAttribute('aria-checked')).toBe('true')
+      expect(!!host.querySelector('article app-lan-control')).toBe(choice === 'Always')
+    }
+    house.setLight.mockResolvedValueOnce({
+      kind: 'Acknowledged',
+      pending: false,
+      check: {
+        kind: 'Matched',
+        ticket: 'next',
+        state: { kind: 'Value', value: false, choice: null },
+      },
+    })
+    toggle.click()
+    await advance()
+    expect(house.setLight).toHaveBeenCalledExactlyOnceWith(bulb, 'Lan', 'lan', false)
+    expect(toggle.getAttribute('aria-checked')).toBe('false')
+    expect(host.querySelector('article app-lan-control')).toBeNull()
+    button('Back')!.click()
+    await advance(300_000)
+    expect(card().lan()).toBeNull()
+    expect(house.readLanControl).toHaveBeenCalledOnce()
+  })
+
+  it('drops late card grants with Never and renews an enabled switch only with Always', async () => {
+    const cards = TestBed.inject(YeelightCards)
+    house.readLanControl.mockImplementationOnce(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 500))
+      return { kind: 'Available', enabled: false, ticket: 'late' }
+    })
+    const { advance, card, edit, host } = await render()
+    await advance(1500)
+    expect(card().checkingLan()).toBe(true)
+    cards.choose('Never')
+    await advance()
+    await advance(300_000)
+    expect(card().lan()).toBeNull()
+    expect(house.readLanControl).toHaveBeenCalledOnce()
+    cards.choose('Always')
+    await advance()
+    await advance(2000)
+    expect(card().showLanOnCard).toBe(true)
+    expect(house.readLanControl).toHaveBeenCalledTimes(2)
+    await advance(300_000)
+    expect(house.readLanControl.mock.calls.length).toBeGreaterThan(2)
+    cards.choose('When disabled')
+    await advance()
+    const count = house.readLanControl.mock.calls.length
+    await advance(300_000)
+    expect(house.readLanControl).toHaveBeenCalledTimes(count)
+    expect(card().showLanOnCard).toBe(false)
+    cards.choose('Never')
+    await advance()
+    await edit()
+    expect(host.querySelector('app-shortcut-order .lan-row')).toBeNull()
+    expect(house.setLight).not.toHaveBeenCalled()
+  })
+
+  it.each(['LAN only', 'offline'])('does not check even with Always while %s', async (reason) => {
+    TestBed.inject(YeelightCards).choose('Always')
+    house.lanOnly.set(reason === 'LAN only')
+    const { advance, open, button, host } = await render({
+      ...bulb,
+      isOnline: reason !== 'offline',
+    })
+    await advance(2000)
+    await open()
+    button('Device info')!.click()
+    await advance()
+    expect(house.readLanControl).not.toHaveBeenCalled()
+    expect(host.querySelector('app-lan-control [role=switch]')).toBeNull()
+  })
+
   it('checks once in Auto and leaves an enabled switch in Device info', async () => {
     const { host, open, button, advance } = await render()
     await advance(1500)
@@ -1035,7 +1196,9 @@ describe('a bulb that answers at home', () => {
       await edit()
       expect(host.querySelector('app-shortcut-order')).not.toBeNull()
       expect(!!host.querySelector('article app-lan-control')).toBe(!enabled)
-      expect(!!host.querySelector('app-shortcut-order .lan-row')).toBe(!enabled)
+      expect(host.querySelector('app-shortcut-order .lan-row')?.textContent?.trim()).toBe(
+        enabled ? undefined : 'Yeelight LAN control'
+      )
     }
   )
 
@@ -1069,13 +1232,27 @@ describe('a bulb that answers at home', () => {
     expect(button('Allow direct')).toBeUndefined()
     button('Device info')!.click()
     await advance()
-    const help = host.querySelector<HTMLButtonElement>('[aria-label="About LAN control"]')!
-    const tip = host.querySelector('[role=tooltip]')!
+    for (const view of ['article', 'dialog']) {
+      const row = host.querySelector(`${view} app-lan-control .lan-row`)!
+      expect(row.querySelector('span')!.textContent).toBe('Yeelight LAN control')
+      expect(row.querySelector('[role=switch]')!.getAttribute('aria-label')).toBe(
+        'Yeelight LAN control · Desk lamp'
+      )
+      expect(row.querySelector('small')).toBeNull()
+    }
+    const help = host.querySelector<HTMLButtonElement>(
+      'dialog [aria-label="About Yeelight LAN control"]'
+    )!
+    const tip = host.querySelector('dialog [role=tooltip]')!
+    expect(help.getAttribute('aria-describedby')).toBe(tip.id)
+    expect(tip.id).not.toBe(host.querySelector('article [role=tooltip]')!.id)
+    expect(tip.textContent).toContain('Xiaomi Cloud')
+    expect(tip.textContent).toContain('without a password')
     expect(tip.classList.contains('invisible')).toBe(true)
     help.click()
     await advance()
     expect(tip.classList.contains('invisible')).toBe(false)
-    expect(tip.textContent).toContain('doesn’t affect miIO')
+    expect(tip.textContent).toContain('uses Xiaomi miIO for local commands')
     help.dispatchEvent(
       new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
     )

@@ -34,7 +34,7 @@ import { supportsLan } from '../card/device-view'
           type="button"
           class="btn btn-ghost"
           aria-haspopup="dialog"
-          (click)="changeCountryDialogVisible.set(true)"
+          (click)="server.set('header')"
         >
           <app-icon icon="server" class="size-4 shrink-0" />
           Server · {{ country() }}
@@ -185,14 +185,26 @@ import { supportsLan } from '../card/device-view'
     </main>
 
     @if (lanOpen()) {
-      <app-lan-setup [inventory]="lanDevices" (closed)="closeLan($event)" />
+      <app-lan-setup
+        [inventory]="lanDevices"
+        [fromSettings]="lanRequested() === 'settings'"
+        [pickingServer]="server() === 'setup'"
+        (server)="server.set('setup')"
+        (closed)="closeLan($event)"
+      />
     }
-    <app-set-country-dialog [(visible)]="changeCountryDialogVisible" />
+    <app-set-country-dialog
+      [visible]="!!server()"
+      [fromSetup]="server() === 'setup' && lanOpen()"
+      (returned)="server.set(null)"
+      (visibleChange)="closeServer()"
+    />
     <app-settings-dialog
       [(visible)]="settingsVisible"
       [offersSetup]="hasLan()"
       [setupBlocked]="lanBlocked"
-      (setup)="lanRequested.set(true)"
+      [setupOpen]="lanRequested() === 'settings'"
+      (setup)="lanRequested.set('settings')"
       (cleared)="reloadCards()"
     />
 
@@ -226,7 +238,7 @@ import { supportsLan } from '../card/device-view'
   ],
 })
 class DeviceListComponent {
-  changeCountryDialogVisible = signal(false)
+  server = signal<'header' | 'setup' | null>(null)
   settingsVisible = signal(false)
 
   miService = inject(MiService)
@@ -257,9 +269,9 @@ class DeviceListComponent {
   private setupAtStart = this.authService.takeLanSetup(this.miService.sessionId)
   // Setup works through the cloud. A change to or from LAN only drops the
   // request, so nothing opens later by itself.
-  lanRequested = linkedSignal<boolean, boolean>({
+  lanRequested = linkedSignal<boolean, 'startup' | 'settings' | null>({
     source: this.authService.lanOnly,
-    computation: (only, previous) => !only && !previous && this.setupAtStart,
+    computation: (only, previous) => (!only && !previous && this.setupAtStart ? 'startup' : null),
   })
   private settingsButton = viewChild<ElementRef<HTMLButtonElement>>('settingsButton')
   private commands = viewChild(ExecuteCommandDialogComponent)
@@ -278,7 +290,14 @@ class DeviceListComponent {
     })
   })
 
-  closeLan(changeServer: boolean) {
+  // Only the empty setup can open the server picker. Back reveals that same
+  // sheet. Cancel, a native close or a successful change ends the flow.
+  closeServer() {
+    if (this.server() === 'setup') this.closeLan(false)
+    this.server.set(null)
+  }
+
+  closeLan(back: boolean) {
     if (!this.lanRequested()) return
     // A LAN read replaces that light's grant. Resume visible cards with
     // fresh views and leave offscreen cards to their normal visibility hook.
@@ -287,10 +306,10 @@ class DeviceListComponent {
       if (controls && supportsLan(controls.device) && controls.device.isOnline)
         controls.invalidate()
     }
-    this.lanRequested.set(false)
+    this.lanRequested.set(null)
     // The server dialog also returns here when it closes.
     this.settingsButton()?.nativeElement.focus()
-    if (changeServer) this.changeCountryDialogVisible.set(true)
+    if (back) this.settingsVisible.set(true)
   }
 
   // Visible cards read again now, the others when they come into view.
@@ -343,7 +362,7 @@ class DeviceListComponent {
     () =>
       !this.listReady() ||
       this.devicesQuery.isFetching() ||
-      this.changeCountryDialogVisible() ||
+      !!this.server() ||
       !!this.commands()?.draft() ||
       !!this.commands()?.pendingDevices().length ||
       this.refreshingDevice() ||
@@ -352,9 +371,9 @@ class DeviceListComponent {
 
   lanOpen = computed(
     () =>
-      this.lanRequested() &&
+      this.server() !== 'header' &&
+      !!this.lanRequested() &&
       this.listReady() &&
-      !this.changeCountryDialogVisible() &&
       !this.settingsVisible() &&
       !this.refreshingDevice()
   )

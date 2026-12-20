@@ -15,6 +15,7 @@ import type {
 import { platform } from '../platform/platform'
 import type { MiService, RawRoute } from '../mi.service'
 import { ReadQueue } from './read-queue'
+import type { YeelightCards } from './yeelight-cards'
 import { writeMessage } from './write-message'
 import {
   answersAtHome,
@@ -487,13 +488,20 @@ export class DeviceControls {
   get hasLan() {
     return !this.lanOnly && supportsLan(this.device)
   }
+  private get canCheckLan() {
+    return this.hasLan && this.device.isOnline && !this.offline() && !this.cloudOffline()
+  }
+  private get wantsLan() {
+    return this.canCheckLan && (this.info || this.yeelight.value() !== 'Never')
+  }
   get showLanOnCard() {
     const lan = this.lan()
+    const choice = this.yeelight.value()
     return (
-      this.hasLan &&
-      !this.offline() &&
+      this.canCheckLan &&
+      choice !== 'Never' &&
       lan?.kind === 'Available' &&
-      lan.enabled === false &&
+      (lan.enabled === false || (lan.enabled === true && choice === 'Always')) &&
       !!lan.ticket
     )
   }
@@ -559,6 +567,7 @@ export class DeviceControls {
     readonly reviewing: () => boolean,
     private notice: DeviceNotice,
     private offlineCheck: WritableSignal<OfflineCheck | undefined>,
+    private yeelight: YeelightCards,
     private current: () => boolean
   ) {}
 
@@ -769,7 +778,16 @@ export class DeviceControls {
 
   showInfo(open: boolean) {
     this.info = open
-    if (this.hasLan && !this.pending()) this.schedule()
+    this.updateLanVisibility()
+  }
+
+  updateLanVisibility() {
+    if (!this.hasLan) return
+    if (!this.wantsLan) {
+      this.cancelLan?.()
+      this.forgetLan()
+    }
+    if (!this.pending()) this.schedule()
   }
 
   // Only successful, actionable views need a replacement before the grants expire.
@@ -792,12 +810,7 @@ export class DeviceControls {
     }
     const waits = []
     const defer =
-      this.lanWanted &&
-      this.hasLan &&
-      this.device.isOnline &&
-      !this.info &&
-      this.local() === 'Active' &&
-      this.stamp
+      this.lanWanted && this.wantsLan && !this.info && this.local() === 'Active' && this.stamp
         ? settingDelay - this.stamp.age()
         : 0
     if (defer > 0) waits.push(defer)
@@ -1007,10 +1020,10 @@ export class DeviceControls {
     this.reconcile(previous)
   }
 
-  // Once enabled, only Device info needs a fresh ticket to turn it off.
   private needsLanRenewal() {
+    if (!this.wantsLan) return false
     const lan = this.lan()
-    if (lan?.kind === 'Available') return this.info || !lan.enabled
+    if (lan?.kind === 'Available') return !!lan.ticket && (this.info || this.showLanOnCard)
     return lan?.kind === 'Busy' && !this.lanRechecked
   }
 
@@ -1039,12 +1052,10 @@ export class DeviceControls {
     const lan = this.lan()
     const due = (this.lanStamp?.remaining() ?? 0) <= renewBefore
     if (
-      !this.hasLan ||
-      !this.device.isOnline ||
+      !this.wantsLan ||
       this.checkingLan() ||
       this.edit ||
       this.readings() === undefined ||
-      this.cloudOffline() ||
       !(this.lanWanted || (this.needsLanRenewal() && due))
     )
       return
@@ -1059,7 +1070,14 @@ export class DeviceControls {
       this.device.did,
       async () => {
         this.cancelLan = undefined
-        if (!live() || this.busy() || this.edit) return settle()
+        if (
+          !live() ||
+          !this.wantsLan ||
+          this.busy() ||
+          this.edit ||
+          (!this.lanWanted && !this.needsLanRenewal())
+        )
+          return settle()
         const stamp = new GrantStamp(this.mi)
         this.lanStamp = undefined
         const result = await this.mi
@@ -1081,6 +1099,7 @@ export class DeviceControls {
           }
           return
         }
+        if (!this.wantsLan) return
         this.renewals = 0
         this.lanWanted = false
         this.lanRechecked = lan?.kind === 'Busy'
@@ -1513,6 +1532,7 @@ export class DeviceControls {
             check.state.kind === 'Value' &&
             typeof check.state.value === 'boolean'
           ) {
+            if (!this.wantsLan || !this.lanStamp) return this.forgetLan()
             this.lan.set({ kind: 'Available', ticket: check.ticket, enabled: check.state.value })
             return
           }
@@ -1534,13 +1554,14 @@ export class DeviceControls {
       this.lan() !== lan ||
       lan.kind !== 'Available' ||
       !lan.ticket ||
-      !this.hasLan ||
+      !this.wantsLan ||
+      (!this.info && !this.showLanOnCard) ||
       this.checkingLan() ||
       typeof lan.enabled !== 'boolean'
     )
       return
     this.send(
-      'LAN control',
+      'Yeelight LAN control',
       () => this.mi.setLight(this.device, 'Lan', lan.ticket, !lan.enabled),
       true
     )

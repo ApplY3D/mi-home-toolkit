@@ -182,11 +182,10 @@ import { IconComponent } from '../icon/icon.component'
                 "
                 (change)="setupLan.set(setup.checked)"
               />
-              Set up Yeelight LAN control via Xiaomi Cloud
+              Set up Yeelight LAN control
             </label>
-            <app-help-tip label="About LAN control setup" tipId="setup-tip">
-              After sign-in, pick the lights to turn it on for. Nothing changes until
-              you confirm.
+            <app-help-tip label="About Yeelight LAN control setup" tipId="setup-tip">
+              After sign-in, choose lights and confirm to enable LAN control via Xiaomi Cloud.
             </app-help-tip>
           </div>
         }

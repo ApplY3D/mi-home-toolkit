@@ -86,7 +86,14 @@ test('the production browser bundle starts, signs in and signs out without persi
   assert.equal(document.querySelectorAll('input[type=checkbox]').length, 1)
   assert.equal(setup().checked, false)
   assert.match(document.body.textContent, /trusted proxy at http:\/\/localhost:1304/)
-  assert.match(document.body.textContent, /Yeelight LAN control via Xiaomi Cloud/)
+  const checkSetupLabel = () => {
+    assert.equal(setup().closest('label').textContent.trim(), 'Set up Yeelight LAN control')
+    assert.match(
+      document.querySelector('#setup-tip').textContent,
+      /confirm to enable LAN control via Xiaomi Cloud/
+    )
+  }
+  checkSetupLabel()
   assert.doesNotMatch(document.body.innerText, /Remember me|Saved accounts/)
   assert.deepEqual([requests.length, registryChecks], [0, 0])
 
@@ -144,6 +151,7 @@ test('the production browser bundle starts, signs in and signs out without persi
   assert.match(document.querySelector('img').src, /^data:image\/svg\+xml;base64,/)
   assert.doesNotMatch(document.body.innerHTML, /scan-only|poll-only|Remember me/)
   assert.equal(window.localStorage.length + window.sessionStorage.length, 0)
+  checkSetupLabel()
   setup().click()
   poll.resolve(direct())
   await waitFor(() => document.body.textContent.includes('No devices found for China'))

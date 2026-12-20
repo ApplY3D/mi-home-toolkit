@@ -1476,7 +1476,7 @@ describe('desktop sign-in and devices', () => {
     await fixture.whenStable()
     expect(settings(page).open).toBe(true)
     expect(ipc.mock.calls.filter(([cmd]) => cmd === 'read_lan_control')).toHaveLength(reads)
-    return button(settings(page), 'Set up LAN control')
+    return button(settings(page), 'Set up Yeelight LAN control')
   }
   const blocked = (row: HTMLElement) => row.getAttribute('aria-disabled') === 'true'
 
@@ -1590,9 +1590,121 @@ describe('desktop sign-in and devices', () => {
     await auth.login(credentials)
     const fixture = TestBed.createComponent(DevicesPageComponent)
     const page: HTMLElement = fixture.nativeElement
-    await expect.poll(() => !!button(page, 'Set up LAN control')).toBe(true)
+    await expect.poll(() => !!button(page, 'Set up Yeelight LAN control')).toBe(true)
     return { page, fixture }
   }
+
+  it('keeps setup available when Settings hides the switch on cards', async () => {
+    const { page, fixture } = await renderLampList()
+    const trigger = await openSettings(page, fixture)
+    const group = settings(page).querySelector<HTMLElement>('[aria-labelledby=yeelight-title]')!
+    try {
+      expect(button(group, 'When disabled').getAttribute('aria-pressed')).toBe('true')
+      button(group, 'Never').click()
+      await fixture.whenStable()
+      expect(button(group, 'Never').getAttribute('aria-pressed')).toBe('true')
+      expect(localStorage.getItem('yeelight-cards-v1')).toBe('Never')
+      const reads = () => ipc.mock.calls.filter(([cmd]) => cmd === 'read_lan_control').length
+      const before = reads()
+      trigger.click()
+      await expect.poll(() => !!button(page, 'Turn on for 2 lights')).toBe(true)
+      expect(reads()).toBe(before + 2)
+      expect(ipc.mock.calls.some(([cmd]) => cmd === 'set_light')).toBe(false)
+    } finally {
+      localStorage.removeItem('yeelight-cards-v1')
+    }
+  })
+
+  it('returns from LAN setup to the Settings trigger without applying a selection', async () => {
+    const { page, fixture } = await renderLampList()
+    const trigger = await openSettings(page, fixture)
+    const sheet = settings(page).querySelector<HTMLElement>('.modal-box')!
+    sheet.scrollTop = 42
+    trigger.click()
+    await expect.poll(() => !!button(page, 'Turn on for 2 lights')).toBe(true)
+    const lan = page.querySelector<HTMLDialogElement>('app-lan-setup dialog[open]')!
+    expect(page.querySelectorAll('dialog[open]')).toHaveLength(1)
+    expect(lan.querySelectorAll('[title=Back]')).toHaveLength(1)
+    button(lan, 'Back').click()
+    await fixture.whenStable()
+    expect(page.querySelectorAll('dialog[open]')).toHaveLength(1)
+    expect(settings(page).open).toBe(true)
+    expect(document.activeElement === trigger).toBe(true)
+    expect(sheet.scrollTop).toBe(42)
+    expect(ipc.mock.calls.some(([cmd]) => cmd === 'set_light')).toBe(false)
+    trigger.click()
+    await expect.poll(() => !!button(page, 'Turn on for 2 lights')).toBe(true)
+    const nested = page.querySelector<HTMLDialogElement>('app-lan-setup dialog[open]')!
+    expect(nested.textContent).not.toContain('Not now')
+    nested.dispatchEvent(new Event('cancel', { cancelable: true }))
+    await fixture.whenStable()
+    expect(page.querySelector('dialog[open]')).toBeNull()
+    expect(document.activeElement === gear(page)).toBe(true)
+  })
+
+  it('keeps startup setup standalone and returns from its server picker without switching', async () => {
+    ipc.mockReturnValueOnce(first).mockReturnValueOnce([])
+    await auth.login(credentials, () => true)
+    const fixture = TestBed.createComponent(DevicesPageComponent)
+    const page: HTMLElement = fixture.nativeElement
+    await expect.poll(() => page.textContent).toContain('No supported lights')
+    const lan = page.querySelector<HTMLDialogElement>('app-lan-setup dialog[open]')!
+    expect(lan.querySelector('[title=Back]')).toBeNull()
+    const trigger = button(lan, 'Change server')
+    trigger.click()
+    await fixture.whenStable()
+    const country = page.querySelector<HTMLDialogElement>('app-set-country-dialog dialog[open]')!
+    expect(page.querySelectorAll('dialog[open]')).toHaveLength(1)
+    const select = country.querySelector('select')!
+    select.value = 'us'
+    button(country, 'Back').click()
+    await fixture.whenStable()
+    expect(select.value).toBe('cn')
+    expect(lan.open).toBe(true)
+    expect(document.activeElement === trigger).toBe(true)
+    expect(country.open).toBe(false)
+    trigger.click()
+    await fixture.whenStable()
+    expect(country.textContent).not.toContain('Cancel')
+    country.dispatchEvent(new Event('cancel', { cancelable: true }))
+    await fixture.whenStable()
+    expect(page.querySelector('dialog[open]')).toBeNull()
+    button(page, 'Server').click()
+    await fixture.whenStable()
+    expect(country.open).toBe(true)
+    expect(country.querySelector('[title=Back]')).toBeNull()
+    button(country, 'Cancel').click()
+    await fixture.whenStable()
+    expect(country.open).toBe(false)
+    expect(ipc.mock.calls.map(([cmd]) => cmd)).toEqual(['login', 'get_devices'])
+  })
+
+  it('blocks Back during a server change and restores it after failure', async () => {
+    const change = pending<Session>()
+    ipc.mockReturnValueOnce(first).mockReturnValueOnce([]).mockReturnValueOnce(change.promise)
+    await auth.login(credentials, () => true)
+    const fixture = TestBed.createComponent(DevicesPageComponent)
+    const page: HTMLElement = fixture.nativeElement
+    await expect.poll(() => page.textContent).toContain('No supported lights')
+    const lan = page.querySelector<HTMLDialogElement>('app-lan-setup dialog[open]')!
+    button(lan, 'Change server').click()
+    await fixture.whenStable()
+    const picker = page.querySelector<HTMLDialogElement>('app-set-country-dialog dialog[open]')!
+    const select = picker.querySelector('select')!
+    select.value = 'us'
+    const back = button(picker, 'Back')
+    select.form!.requestSubmit()
+    back.click()
+    await fixture.whenStable()
+    expect(back.disabled).toBe(true)
+    expect(picker.open).toBe(true)
+    change.reject({ kind: 'InvalidCountry' })
+    await expect.poll(() => back.disabled).toBe(false)
+    back.click()
+    await fixture.whenStable()
+    expect(lan.open).toBe(true)
+    expect(ipc.mock.calls.filter(([cmd]) => cmd === 'set_country')).toHaveLength(1)
+  })
 
   it('counts a verified local reading even when cloud inventory says offline', async () => {
     vi.stubGlobal('IntersectionObserver', undefined)
@@ -1796,7 +1908,7 @@ describe('desktop sign-in and devices', () => {
     await auth.login(credentials)
     const fixture = TestBed.createComponent(DevicesPageComponent)
     const page: HTMLElement = fixture.nativeElement
-    const open = () => button(page, 'Set up LAN control')
+    const open = () => button(page, 'Set up Yeelight LAN control')
     await expect.poll(() => !!open()).toBe(true)
     page.querySelector<HTMLButtonElement>('article [aria-haspopup]')!.click()
     await fixture.whenStable()
@@ -1898,7 +2010,7 @@ describe('desktop sign-in and devices', () => {
     const login = TestBed.createComponent(LoginPageComponent)
     await login.whenStable()
     expect(login.nativeElement.textContent).toContain('Remember me')
-    expect(login.nativeElement.textContent).not.toContain('Set up LAN control')
+    expect(login.nativeElement.querySelector('[aria-describedby=setup-tip]')).toBeNull()
   })
 
   it('keeps one sign-in tip open across hover, pointer and keyboard input', async () => {
@@ -1949,7 +2061,7 @@ describe('desktop sign-in and devices', () => {
     await auth.login(credentials)
     const fixture = TestBed.createComponent(DevicesPageComponent)
     const page: HTMLElement = fixture.nativeElement
-    await expect.poll(() => !!button(page, 'Set up LAN control')).toBe(true)
+    await expect.poll(() => !!button(page, 'Set up Yeelight LAN control')).toBe(true)
     expect(page.querySelector('app-lan-setup')).toBeNull()
     ;(await openSettings(page, fixture)).click()
     await expect.poll(() => !!button(page, 'Turn on for 3 lights')).toBe(true)
@@ -2049,6 +2161,9 @@ describe('desktop sign-in and devices', () => {
     await fixture.whenStable()
     const status = dialog.querySelector('[role=status]')
     const stop = button(dialog, 'Stop')
+    expect(button(dialog, 'Back').disabled).toBe(true)
+    button(dialog, 'Back').click()
+    expect(dialog.open).toBe(true)
     stop.focus()
     stop.click()
     stop.click()
@@ -2109,6 +2224,25 @@ describe('desktop sign-in and devices', () => {
     await fixture.whenStable()
     expect(fixture.componentInstance.setupLan()).toBe(false)
     expect(checkbox.checked).toBe(false)
+  })
+
+  it('explains optional Yeelight setup for password and QR sign-in', async () => {
+    const fixture = TestBed.createComponent(LoginPageComponent)
+    const page: HTMLElement = fixture.nativeElement
+    await fixture.whenStable()
+    const checkSetup = () => {
+      const setup = page.querySelector<HTMLInputElement>('input[aria-describedby=setup-tip]')!
+      expect(setup.closest('label')?.textContent?.trim()).toBe('Set up Yeelight LAN control')
+      expect(setup.checked).toBe(false)
+      expect(page.querySelector('#setup-tip')?.textContent).toMatch(
+        /confirm to enable LAN control via Xiaomi Cloud/
+      )
+    }
+    checkSetup()
+    button(page, 'Sign in with QR code').click()
+    await fixture.whenStable()
+    checkSetup()
+    expect(ipc).not.toHaveBeenCalled()
   })
 
   async function showCode(page: HTMLElement, fixture: { whenStable(): Promise<unknown> }) {
@@ -2271,6 +2405,93 @@ describe('desktop sign-in and devices', () => {
       }
     }
 
+    it.each([
+      ['v' + version, 'Latest'],
+      ['v0.0.0', 'Ahead of stable'],
+    ])('shows %s inline and allows another check on reopen', async (tag, label) => {
+      const { fixture, dialog } = await setup()
+      const check = button(dialog, 'Check for updates')
+      const row = check.parentElement!
+      const reply = (tag_name: string) =>
+        Response.json({
+          tag_name,
+          draft: false,
+          prerelease: false,
+          published_at: '2026-12-01T12:00:00Z',
+        })
+      vi.mocked(fetch).mockResolvedValueOnce(reply('invalid')).mockResolvedValueOnce(reply(tag))
+      check.focus()
+      check.click()
+      await expect.poll(() => dialog.textContent).toContain('Couldn’t check GitHub')
+      expect(document.activeElement).toBe(check)
+      check.click()
+      await expect.poll(() => row.textContent).toContain(label)
+      expect(row.textContent).toContain('Mi Home Toolkit v' + version)
+      expect(button(dialog, 'Check for updates')).toBeUndefined()
+      expect(dialog.textContent).not.toMatch(/No newer stable release|Couldn’t check GitHub/)
+      expect(document.activeElement).toBe(row.closest('[role=status]'))
+      button(dialog, '✕').click()
+      await fixture.whenStable()
+      gear(fixture.nativeElement).click()
+      await fixture.whenStable()
+      expect(button(dialog, 'Check for updates')).toBeDefined()
+      expect(dialog.textContent).not.toContain(label)
+    })
+
+    it.each(['desktop', 'browser'])(
+      'checks once on request and links to GitHub on %s',
+      async (kind) => {
+        const original = platform.openRelease
+        const open = vi.fn().mockRejectedValue(new Error('offline'))
+        platform.openRelease = kind === 'desktop' ? open : undefined
+        try {
+          const { fixture, dialog } = await setup()
+          const endpoint = 'https://api.github.com/repos/ApplY3D/mi-home-toolkit/releases/latest'
+          const requests = () => vi.mocked(fetch).mock.calls.filter(([url]) => url === endpoint)
+          expect(requests()).toHaveLength(0)
+          const response = pending<Response>()
+          vi.mocked(fetch).mockReturnValueOnce(response.promise)
+          const check = button(dialog, 'Check for updates')
+          check.click()
+          check.click()
+          await fixture.whenStable()
+          expect(requests()).toHaveLength(1)
+          expect(dialog.textContent).toContain('Checking GitHub')
+          response.resolve(
+            Response.json({
+              tag_name: 'v99.0.0',
+              prerelease: false,
+              draft: false,
+              published_at: '2026-12-01T12:00:00Z',
+              html_url: 'https://example.invalid',
+            })
+          )
+          await expect.poll(() => dialog.textContent).toContain('v99.0.0 is available')
+          expect(open).not.toHaveBeenCalled()
+          button(dialog, '✕').click()
+          await fixture.whenStable()
+          gear(fixture.nativeElement).click()
+          await fixture.whenStable()
+          expect(requests()).toHaveLength(1)
+          expect(button(dialog, 'Check for updates')).toBeUndefined()
+          if (kind === 'desktop') {
+            button(dialog, 'View on GitHub').click()
+            expect(open).toHaveBeenCalledExactlyOnceWith('v99.0.0')
+            await expect.poll(() => dialog.textContent).toContain('Couldn’t open GitHub')
+          } else {
+            const link = dialog.querySelector('a')!
+            expect(link.href).toBe(
+              'https://github.com/ApplY3D/mi-home-toolkit/releases/tag/v99.0.0'
+            )
+            expect(link.target).toBe('_blank')
+            expect(link.rel).toBe('noopener noreferrer')
+          }
+        } finally {
+          platform.openRelease = original
+        }
+      }
+    )
+
     it('shows the measured size and clears only after a click, then reads visible cards again', async () => {
       const { fixture, session, dialog, calls, clear, reply } = await setup()
       await expect.poll(() => dialog.textContent).toContain('2.3 MB')
@@ -2426,7 +2647,7 @@ describe('desktop sign-in and devices', () => {
         const { dialog } = await setup()
         expect(button(dialog, 'LAN only')).toBeUndefined()
         expect(dialog.textContent).not.toContain('Device control')
-        expect(button(dialog, 'Set up LAN control')).toBeUndefined()
+        expect(button(dialog, 'Set up Yeelight LAN control')).toBeUndefined()
         expect(dialog.textContent).toContain('Cache')
         expect(dialog.textContent).toContain(`Mi Home Toolkit v${version}`)
       } finally {

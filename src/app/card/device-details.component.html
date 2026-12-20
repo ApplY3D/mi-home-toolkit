@@ -154,7 +154,7 @@
   }
 </dl>
 @if (card().hasLan) {
-  <app-lan-control class="pt-2" [controls]="card()" [info]="true" />
+  <app-lan-control class="pt-2" [controls]="card()" />
 }
 @if (card().message()) {
   <p role="status">{{ card().message() }}</p>
