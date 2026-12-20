@@ -532,7 +532,17 @@ async fn setting_uses_the_same_local_field_once_after_checking_even_unhinted_pee
         "../../../../miio/src/tests/e2e_miot/readings/vendor-settings.json"
     ))
     .unwrap();
+    let localized: Value = serde_json::from_str(include_str!(
+        "../../../../miio/src/tests/e2e_miot/readings/localized-fan.json"
+    ))
+    .unwrap();
     for (siid, piid, value, drift) in [
+        (2, 7, json!(2), None),
+        (2, 9, json!(0), None),
+        (2, 9, json!(0), Some((2, 1, json!(false)))),
+        (11, 10, json!(3), None),
+        (11, 14, json!(1025), None),
+        (11, 15, json!(9), None),
         (83, 17, json!(true), None),
         (83, 23, json!(2), None),
         (83, 27, json!(35), None),
@@ -548,10 +558,10 @@ async fn setting_uses_the_same_local_field_once_after_checking_even_unhinted_pee
         (71, 29, json!(2), Some((71, 29, json!(2)))),
         (71, 37, json!(13), Some((71, 4, json!(0)))),
     ] {
-        let mut spec = if siid == 83 {
-            vendor.clone()
-        } else {
-            spec.clone()
+        let mut spec = match siid {
+            2 | 11 => localized.clone(),
+            83 => vendor.clone(),
+            _ => spec.clone(),
         };
         let mut companion = json!(true);
         if matches!(drift, Some((71, 4, _))) {
@@ -579,17 +589,24 @@ async fn setting_uses_the_same_local_field_once_after_checking_even_unhinted_pee
         rig.list().await;
         assert!(rig.state.set_lan_only(true));
         let replies = |update: Option<(u32, u32, Value)>| {
-            let mut rows = if siid == 83 {
-                json!([[83, 27, 12], [83, 23, 9], [83, 17, false]])
-            } else {
-                json!([
+            let mut rows = match siid {
+                2 | 11 => json!([
+                    [2, 1, true],
+                    [2, 9, 17],
+                    [2, 7, 1],
+                    [11, 10, 9],
+                    [11, 14, 25],
+                    [11, 15, 1]
+                ]),
+                83 => json!([[83, 27, 12], [83, 23, 9], [83, 17, false]]),
+                _ => json!([
                     [71, 29, 9],
                     [71, 37, 10],
                     [71, 6, true],
                     [71, 4, companion],
                     [19, 17, false],
                     [19, 4, 25]
-                ])
+                ]),
             };
             for r in rows.as_array_mut().unwrap() {
                 if let Some((s, p, v)) = &update {

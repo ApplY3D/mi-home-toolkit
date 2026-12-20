@@ -26,7 +26,8 @@ export function choiceButtons(field: Field, shortcut: boolean) {
       ...option,
       selected,
       classes:
-        'btn btn-sm h-auto min-h-10 min-w-10 flex-1 rounded-full px-2 py-1 whitespace-normal ' +
+        'btn btn-sm h-auto min-h-10 min-w-10 rounded-full px-2 py-1 whitespace-normal ' +
+        (speed && shortcut ? 'flex-auto ' : 'flex-1 ') +
         style,
     }
   })
@@ -134,7 +135,7 @@ export function choiceButtons(field: Field, shortcut: boolean) {
         @case ('Choice') {
           @if (buttons(); as options) {
             <span class="choice-row">
-              @if (item.channel) {
+              @if (item.hint === 'Speed' || item.channel) {
                 <span>{{ label(item) }}</span>
               }
               @for (option of options; track option.value) {

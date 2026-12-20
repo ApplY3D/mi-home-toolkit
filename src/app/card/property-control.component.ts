@@ -154,7 +154,7 @@ import {
           @if (buttons(); as options) {
             <div role="group" [attr.aria-label]="label()" class="choice-row">
               @if (property.hint === 'Speed' || property.channel) {
-                <span [class.sr-only]="shortcut() && !property.channel">{{ title }}</span>
+                <span>{{ title }}</span>
               }
               @for (option of options; track option.value) {
                 <button

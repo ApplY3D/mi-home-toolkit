@@ -4,9 +4,10 @@
 //! https://github.com/merdok/homebridge-miot/blob/db5161206ed2e537369e8a75c68b5b765248ba66/lib/modules/fan/devices/zhimi.fan.za5.js#L20-L57
 //! https://github.com/merdok/homebridge-miot/blob/db5161206ed2e537369e8a75c68b5b765248ba66/lib/modules/fan/devices/dmaker.fan.p5.js
 use crate::miot::{Choice, Property, Service, Specification};
+use regex::Regex;
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::HashSet;
+use std::{collections::HashSet, sync::LazyLock};
 
 #[derive(Serialize)]
 #[serde(tag = "kind")]
@@ -87,19 +88,40 @@ fn collides_in(urn: &str, namespace: &str, (name, code): (&str, &str)) -> bool {
         || (same_namespace && parts.next().is_some_and(|c| c.eq_ignore_ascii_case(code)))
 }
 
+// The generic editor always shows the exact #SIID.PIID alongside both
+// captions. Specialized controls, peers and actions also need distinct text.
+fn property_identity(service: &Service, p: &Property, key: (&str, &str)) -> Option<()> {
+    let namespace = p.urn.split(':').nth(1)?;
+    (!service
+        .properties
+        .iter()
+        .any(|other| other.iid != p.iid && collides_in(&other.urn, namespace, key)))
+    .then_some(())
+}
+
 pub(super) fn distinct_property(
     service: &Service,
     p: &Property,
     key: (&str, &str),
 ) -> Option<String> {
-    let namespace = p.urn.split(':').nth(1)?;
+    property_identity(service, p, key)?;
     let name = label(&p.label)?;
-    (!service.properties.iter().any(|other| {
-        other.iid != p.iid
-            && (collides_in(&other.urn, namespace, key)
-                || label(&other.label).as_ref() == Some(&name))
-    }))
+    (!service
+        .properties
+        .iter()
+        .any(|other| other.iid != p.iid && label(&other.label).as_ref() == Some(&name)))
     .then_some(name)
+}
+
+fn service_identity(spec: &Specification, service: &Service, key: (&str, &str)) -> Option<()> {
+    let namespace = service.urn.split(':').nth(1)?;
+    (!spec.services.iter().any(|s| {
+        // Multiple standard instances (e.g. left/right lights) are
+        // legitimate. A different namespace or conflicting pair isn't.
+        let same = namespace == STANDARD && standard(&s.urn, spec) == Some(key);
+        s.iid != service.iid && !same && collides_in(&s.urn, namespace, key)
+    }))
+    .then_some(())
 }
 
 pub(super) fn distinct_service(
@@ -107,32 +129,25 @@ pub(super) fn distinct_service(
     service: &Service,
     key: (&str, &str),
 ) -> Option<String> {
-    let namespace = service.urn.split(':').nth(1)?;
+    service_identity(spec, service, key)?;
     let name = label(&service.label)?;
-    (!spec.services.iter().any(|s| {
-        // Multiple standard instances (e.g. left/right lights) are
-        // legitimate. A different namespace or conflicting pair isn't.
-        let same = namespace == STANDARD && standard(&s.urn, spec) == Some(key);
-        s.iid != service.iid
-            && (label(&s.label).as_ref() == Some(&name)
-                || (!same && collides_in(&s.urn, namespace, key)))
-    }))
+    (!spec
+        .services
+        .iter()
+        .any(|s| s.iid != service.iid && label(&s.label).as_ref() == Some(&name)))
     .then_some(name)
 }
 
 // Avoid blank, visually duplicated or invisible labels. Unrecognized
 // descriptions are still available in the read-only snapshot.
 pub(super) fn label(text: &str) -> Option<String> {
-    // Keep direction controls, zero-width characters and combining marks
-    // out of identity comparisons. Public descriptions also use Chinese.
-    if text.len() > 80
-        || !text.chars().all(|c| {
-            c == ' '
-                || c.is_ascii_graphic()
-                || matches!(c, '一'..='鿿' | 'ぁ'..='ゖ' | 'ァ'..='ヺ' | '가'..='힣')
-                || (matches!(c, 'À'..='ʯ' | 'Α'..='ӿ') && c.is_alphabetic())
-        })
-    {
+    // Bound the displayed length in characters, independent of UTF-8 width.
+    // Exclude marks, controls, nonstandard spaces and invisible letters/symbols
+    // (including Hangul fillers and the blank Braille pattern).
+    static VISIBLE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\A[[\pL\pN\pP\pS ]--[\p{Default_Ignorable_Code_Point}\u2800]]+\z").unwrap()
+    });
+    if text.chars().nth(80).is_some() || !VISIBLE.is_match(text) {
         return None;
     }
     let key = text
@@ -216,14 +231,19 @@ impl Capability<'_> {
                     continue;
                 }
                 if let Some(p) = service.properties.iter().find(|p| collides(&p.urn, key)) {
-                    if standard(&p.urn, spec)? != key || !p.access.iter().any(|a| a == "read") {
+                    if standard(&p.urn, spec)? != key {
                         return None;
                     }
-                    distinct_property(service, p, key)?;
                     let domain = if owns(spec, service, p) {
+                        // Specialized capabilities already require a unique, readable property.
                         capability(spec, service, p)?.domain
                     } else {
-                        panel_domain(spec, service, p, Panel::Peer)?
+                        if !p.access.iter().any(|a| a == "read") {
+                            return None;
+                        }
+                        distinct_property(service, p, key)?;
+                        let (name, _) = standard(&service.urn, spec)?;
+                        typed_domain(service, p, name, key, Panel::Peer)?
                     };
                     if !matches!(
                         (key == mode, &domain),
@@ -370,6 +390,16 @@ fn distinct_channels(spec: &Specification) -> bool {
     }
     let mut names = HashSet::new();
     for service in switches {
+        // Load identity needs more than printable text. Keep the established
+        // channel alphabet so lookalikes cannot distinguish relay targets.
+        if !service.label.chars().all(|c| {
+            c == ' '
+                || c.is_ascii_graphic()
+                || matches!(c, '一'..='鿿' | 'ぁ'..='ゖ' | 'ァ'..='ヺ' | '가'..='힣')
+                || (matches!(c, 'À'..='ʯ' | 'Α'..='ӿ') && c.is_alphabetic())
+        }) {
+            return false;
+        }
         let Some(name) = label(&service.label) else {
             return false;
         };
@@ -485,8 +515,8 @@ fn setting<'a>(spec: &Specification, service: &Service, p: &'a Property) -> Opti
             return None;
         }
     }
-    distinct_service(spec, service, key)?;
-    distinct_property(service, p, prop)?;
+    service_identity(spec, service, key)?;
+    property_identity(service, p, prop)?;
     let domain = typed_domain(service, p, key.0, prop, Panel::Setting)?;
     // Unitless uint32 words can include zero (722231.switch.sw3b01 11.3)
     // or reserve it (giot.switch.v64ksm 19.1).
@@ -595,7 +625,9 @@ pub(super) fn capability<'a>(
             ("TargetHumidity", scalar(p, 0, 100, |_| true)?)
         }
         (Fan | Purifier | Humidifier, ("fan-level", "00000016"), "uint8", "none") => {
-            ("Speed", scalar(p, 0, 255, level)?)
+            // The standard fan-level property identifies speed. The option
+            // text is for display only, and its code need not be an ordinal.
+            ("Speed", scalar(p, 0, 255, caption)?)
         }
         // A humidifier preset can affect the target. Observe it but do not
         // infer permission to switch modes.
@@ -603,26 +635,9 @@ pub(super) fn capability<'a>(
             ("Mode", scalar(p, 0, 255, |_| true)?)
         }
         (Fan | Purifier, ("mode", "00000008"), "uint8", "none") if p.range.is_none() => {
-            // Unlike fan-level, a mode may invoke unrelated operations.
-            (
-                "Mode",
-                scalar(p, 0, 255, |name| match role {
-                    Purifier => matches!(name, "auto" | "sleep" | "favorite" | "manual" | "silent"),
-                    _ => matches!(
-                        name,
-                        "natural wind"
-                            | "straight wind"
-                            | "natural"
-                            | "normal"
-                            | "standard"
-                            | "direct"
-                            | "sleep"
-                            | "silent"
-                            | "breeze"
-                            | "auto"
-                    ),
-                })?,
-            )
+            // As for speed, the standard role identifies the selector.
+            // Preserve the published labels, order and codes in any language.
+            ("Mode", choices(p, 0, 255, 2, caption)?)
         }
         _ => return None,
     };
@@ -654,7 +669,9 @@ pub(super) fn detail(
     {
         return number_detail(spec, s, p, value);
     }
-    let domain = panel_domain(spec, s, p, Panel::Detail { pinned })?;
+    let (service, _) = standard(&s.urn, spec)?;
+    let property = standard(&p.urn, spec)?;
+    let domain = typed_domain(s, p, service, property, Panel::Detail { pinned })?;
     if !domain.contains(value) {
         return None;
     }
@@ -674,12 +691,6 @@ enum Panel {
     Detail { pinned: bool },
     Peer,
     Setting,
-}
-
-fn panel_domain(spec: &Specification, s: &Service, p: &Property, purpose: Panel) -> Option<Domain> {
-    let (service, _) = standard(&s.urn, spec)?;
-    let property_key = standard(&p.urn, spec)?;
-    typed_domain(s, p, service, property_key, purpose)
 }
 
 fn panel_identity(
@@ -707,9 +718,20 @@ fn panel_identity(
     {
         return None;
     }
-    if ![service, property_key.0, &s.label, &p.label]
-        .into_iter()
-        .all(caption)
+    // A key-mode enum represents button behavior. Never exempt the
+    // service, option labels, arbitrary key fields or continuous values.
+    let button_mode = property_key.0 == "key-mode"
+        && p.unit.as_deref().unwrap_or("none") == "none"
+        && p.values.len() >= 2
+        && p.range.is_none()
+        && matches!(p.format.as_str(), "uint8" | "uint16" | "uint32");
+    if !caption(service)
+        || !caption(&s.label)
+        || !(button_mode || caption(property_key.0))
+        || !(caption(&p.label)
+            || button_mode
+                && label(&p.label)
+                    .is_some_and(|name| matches!(name.as_str(), "key mode" | "key-mode")))
     {
         return None;
     }
@@ -839,6 +861,7 @@ fn known_unit(unit: &str) -> bool {
     [
         "percentage",
         "%",
+        "ms",
         "minutes",
         "minute",
         "seconds",
@@ -846,6 +869,7 @@ fn known_unit(unit: &str) -> bool {
         "hours",
         "hour",
         "days",
+        "weeks",
         "celsius",
         "fahrenheit",
         "kelvin",
@@ -925,15 +949,6 @@ fn caption(text: &str) -> bool {
                 .split(|c: char| !c.is_alphanumeric())
                 .any(|word| PRIVATE.contains(&word))
     })
-}
-
-fn level(name: &str) -> bool {
-    let number = name.strip_prefix("level").unwrap_or(name).trim();
-    number.parse::<u8>().is_ok_and(|n| n.to_string() == number)
-        || matches!(
-            name,
-            "low" | "medium" | "high" | "auto" | "silent" | "turbo"
-        )
 }
 
 // A value list remains discrete even with a percentage unit. Preserve its

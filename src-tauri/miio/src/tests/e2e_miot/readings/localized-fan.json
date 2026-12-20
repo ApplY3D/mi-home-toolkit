@@ -1,0 +1,50 @@
+{
+  "type": "urn:miot-spec-v2:device:fan:0000A005:example-fan:1",
+  "services": [
+    {
+      "iid": 2, "type": "urn:miot-spec-v2:service:fan:00007808:example-fan:1",
+      "properties": [
+        {
+          "iid": 1, "type": "urn:miot-spec-v2:property:on:00000006:example-fan:1",
+          "format": "bool", "access": ["read"]
+        },
+        {
+          "iid": 9, "type": "urn:miot-spec-v2:property:fan-level:00000016:example-fan:1",
+          "format": "uint8", "access": ["read", "write"],
+          "value-list": [{"value": 17, "description": "静音"}, {"value": 0, "description": "強風"}]
+        },
+        {
+          "iid": 7, "type": "urn:miot-spec-v2:property:mode:00000008:example-fan:1",
+          "format": "uint8", "access": ["read", "write"],
+          "value-list": [{"value": 1, "description": "恒温模式"}, {"value": 2, "description": "睡眠"}]
+        }
+      ]
+    },
+    {
+      "iid": 11, "type": "urn:miot-spec-v2:service:settings:00007F91:example-fan:1",
+      "description": "预约、勿扰相关",
+      "properties": [
+        {
+          "iid": 10, "type": "urn:miot-spec-v2:property:angle:00000A10:example-fan:1",
+          "format": "uint8", "access": ["read", "write"],
+          "value-list": [
+            {"value": 9, "description": "30°"},
+            {"value": 3, "description": "60°"},
+            {"value": 5, "description": "90°"}
+          ]
+        },
+        {
+          "iid": 14, "type": "urn:miot-spec-v2:property:delay:00000A14:example-fan:1",
+          "description": "自动调整风速时，两次连续调整之间需要等待的最短时间（毫秒）",
+          "format": "uint16", "access": ["read", "write"],
+          "unit": "ms", "value-range": [25, 2025, 50]
+        },
+        {
+          "iid": 15, "type": "urn:miot-spec-v2:property:interval:00000A15:example-fan:1",
+          "format": "uint8", "access": ["read", "write"],
+          "unit": "weeks", "value-range": [1, 13, 2]
+        }
+      ]
+    }
+  ]
+}

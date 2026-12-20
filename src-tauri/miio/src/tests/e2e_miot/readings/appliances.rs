@@ -664,6 +664,8 @@ async fn every_relay_in_a_bank_needs_a_distinct_channel_name() {
         ("Switch", "Right", false),
         ("Left", "Left Switch Service", false),
         ("Switch 1", "Relay 1", false),
+        ("Switch 1", "Switch １", false),
+        ("Left", "Left、", false),
         ("Left Switch Service", "Right Switch Service", true),
         ("Channel 1", "Channel 2", true),
     ] {
@@ -867,7 +869,9 @@ async fn panel_values_follow_the_reported_keys_on_an_unfamiliar_device() {
     assert_eq!(p[1]["state"]["choice"], "静音");
     assert_eq!(p[2]["detail"], "Range");
     assert_eq!(services[1]["properties"][0]["detail"], "Toggle");
-    assert!(!services.to_string().contains("ticket"));
+    assert_eq!(services[1]["properties"][0]["control"]["setting"], true);
+    assert_eq!(p[1]["control"]["setting"], true);
+    assert_eq!(p[2]["control"]["setting"], true);
     let plan = catalog
         .local_plan(&mi.transport, &t, false, true)
         .await
@@ -877,8 +881,15 @@ async fn panel_values_follow_the_reported_keys_on_an_unfamiliar_device() {
         .unwrap();
     let (local, _) = plan.issue(&catalog, &t, fresh).unwrap();
     let local = serde_json::to_value(local).unwrap();
-    assert_eq!(local["services"][0], services[1]);
-    assert_eq!(local["services"][1]["properties"][0], p[1]);
+    for (i, field) in [&services[1]["properties"][0], &p[1]]
+        .into_iter()
+        .enumerate()
+    {
+        let lan = &local["services"][i]["properties"][0];
+        assert_eq!(lan["control"]["domain"], field["control"]["domain"]);
+        assert_eq!(lan["state"], field["state"]);
+        assert_ne!(lan["control"]["ticket"], field["control"]["ticket"]);
+    }
     rows[2]["value"] = json!(0);
     rows[3]["value"] = json!(12);
     let bad = report(&mi, &catalog, &t, &rows[1..]).await;
@@ -1126,6 +1137,77 @@ fn station() -> Vec<Value> {
 }
 
 #[tokio::test]
+async fn localized_controls_still_require_safe_distinct_labels_and_exact_domains() {
+    let original: Value = serde_json::from_str(include_str!("localized-fan.json")).unwrap();
+    let rows = [
+        row(2, 1, json!(true)),
+        row(2, 9, json!(17)),
+        row(2, 7, json!(1)),
+        row(11, 10, json!(9)),
+        row(11, 14, json!(25)),
+        row(11, 15, json!(1)),
+    ];
+    let (mi, catalog, t) = fixture(&original).await;
+    let services = report(&mi, &catalog, &t, &rows).await;
+    let fan = &services[0]["properties"];
+    let panel = &services[1]["properties"];
+    assert_eq!(fan[1]["hint"], "Speed");
+    assert_eq!(fan[2]["hint"], "Mode");
+    assert_eq!(
+        panel[0]["control"]["domain"]["options"],
+        json!([
+            {"value":9, "label":"30°"}, {"value":3, "label":"60°"}, {"value":5, "label":"90°"}
+        ])
+    );
+    assert_eq!(
+        panel[1]["control"]["domain"],
+        json!({"kind":"Range","min":25,"max":2025,"step":50})
+    );
+    assert_eq!(
+        panel[2]["control"]["domain"],
+        json!({"kind":"Range","min":1,"max":13,"step":2})
+    );
+    mi.transport.finish();
+
+    for (service, field, path, bad) in [
+        (0, 1, "/value-list/1/description", json!(" 静音 ")),
+        (0, 1, "/value-list/1/description", json!("Token")),
+        (0, 1, "/value-list/1/description", json!("強\u{200b}風")),
+        (0, 1, "/value-list/1/value", json!(17)),
+        (
+            0,
+            1,
+            "/type",
+            json!("urn:miot-spec-v2:property:fan-level:00000016:other:1"),
+        ),
+        (0, 2, "/value-list/1/description", json!("Token")),
+        (1, 0, "/value-list/1/description", json!("30° ")),
+        (1, 0, "/value-list/1/description", json!("30°\u{202e}")),
+        (1, 0, "/value-list/1/description", json!("30°\u{0301}")),
+        (1, 0, "/value-list/1/description", json!("\u{3164}")),
+        (1, 0, "/value-list/1/description", json!("\u{2800}")),
+        (1, 1, "/description", json!("等待、密码")),
+        (1, 1, "/unit", json!("ms\u{200b}")),
+        (1, 1, "/unit", json!("rgb")),
+        (1, 2, "/value-range/2", json!(5)),
+    ] {
+        let mut spec = original.clone();
+        *spec["services"][service]["properties"][field]
+            .pointer_mut(path)
+            .unwrap() = bad.clone();
+        let (mi, catalog, t) = fixture(&spec).await;
+        let services = report(&mi, &catalog, &t, &rows).await;
+        assert!(
+            services[service]["properties"][field]
+                .get("control")
+                .is_none(),
+            "{path} {bad}"
+        );
+        mi.transport.finish();
+    }
+}
+
+#[tokio::test]
 async fn settings_preflight_only_the_exact_target_and_peers_then_consume_the_view() {
     for (siid, piid, value, peer) in [
         (71, 4, json!(false), Some(6)),
@@ -1303,6 +1385,63 @@ async fn sensitive_joined_and_localized_captions_are_neither_presented_nor_grant
 }
 
 #[tokio::test]
+async fn same_setting_in_two_named_panels_uses_only_its_own_power() {
+    let mut spec = settings();
+    let mut left = spec["services"][1].clone();
+    left["properties"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|p| p["iid"] == 4 || p["iid"] == 6);
+    left["description"] = json!("Left panel");
+    let mut right = left.clone();
+    right["iid"] = json!(52);
+    right["description"] = json!("Right panel");
+    spec["services"] = json!([left, right]);
+    let rows = [
+        row(52, 6, json!(true)),
+        row(71, 4, json!(false)),
+        row(71, 6, json!(false)),
+        row(52, 4, json!(false)),
+    ];
+    let (mi, catalog, t) = fixture(&spec).await;
+    let services = report(&mi, &catalog, &t, &rows).await;
+    assert!(services[0]["properties"][0].get("control").is_none());
+    let field = &services[1]["properties"][0];
+    assert_eq!(field["control"]["setting"], true);
+    let write = |c| mi.set_property(&catalog, "ru", c, || true);
+    let wrong = request(&t, 71, field, json!(true));
+    assert!(matches!(write(&wrong).await, Ok(WriteResult::Stale)));
+    let change = request(&t, 52, field, json!(true));
+    for result in [
+        json!([rows[3], rows[0]]),
+        json!([{"did":"d1","siid":52,"piid":4,"code":0}]),
+        json!([row(52, 4, json!(true))]),
+    ] {
+        mi.transport.append_response(response(
+            200,
+            &json!({"code":0,"result":result}).to_string(),
+        ));
+    }
+    let result = serde_json::to_value(write(&change).await.unwrap()).unwrap();
+    assert_eq!(result["check"]["kind"], "Matched");
+    assert!(matches!(write(&change).await, Ok(WriteResult::Stale)));
+    let sent = mi.transport.finish();
+    assert_eq!(sent.len(), 7);
+    assert_request(
+        &mi,
+        &sent[5],
+        "/miotspec/prop/set",
+        json!({"params":[{"did":"d1","siid":52,"piid":4,"value":true}]}),
+    );
+    spec["services"][1]["description"] = json!(" LEFT  PANEL ");
+    let (mi, catalog, t) = fixture(&spec).await;
+    let services = report(&mi, &catalog, &t, &rows).await;
+    assert!(services[0]["properties"][0].get("control").is_none());
+    assert_eq!(services[1]["properties"][0]["control"]["setting"], true);
+    mi.transport.finish();
+}
+
+#[tokio::test]
 async fn specialized_service_does_not_claim_unrelated_settings() {
     let mut spec = humidifier();
     spec["services"][0]["properties"]
@@ -1326,6 +1465,33 @@ async fn specialized_service_does_not_claim_unrelated_settings() {
         Ok(WriteResult::Stale)
     ));
     assert_eq!(mi.transport.finish().len(), 5);
+
+    // The power declaration still matters even when omitted from the report.
+    for duplicate in [false, true] {
+        let mut spec = spec.clone();
+        let fields = spec["services"][0]["properties"].as_array_mut().unwrap();
+        let mut power = fields[0].clone();
+        power["access"] = json!(["notify"]);
+        if duplicate {
+            power["iid"] = json!(25);
+            power["description"] = json!("Other");
+            fields.push(power);
+        } else {
+            fields[0] = power;
+        }
+        let (mi, catalog, t) = fixture(&spec).await;
+        let mut rows = rows.clone();
+        rows.retain(|r| duplicate || r["siid"] != 6 || r["piid"] != 9);
+        let services = report(&mi, &catalog, &t, &rows).await;
+        let chime = services[0]["properties"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap();
+        assert_eq!(chime["piid"], 4);
+        assert!(chime.get("control").is_none());
+        mi.transport.finish();
+    }
 }
 
 #[tokio::test]
@@ -1791,7 +1957,11 @@ async fn vendor_setting_requires_valid_captions_identity_and_state() {
         }
         let (mi, catalog, t) = fixture(&spec).await;
         let services = report(&mi, &catalog, &t, &[row(83, 17, current)]).await;
-        assert!(!services.to_string().contains("ticket"), "{case}");
+        assert_eq!(
+            services.to_string().contains("ticket"),
+            matches!(case, "label" | "fallback"),
+            "{case}"
+        );
         mi.transport.finish();
     }
 }
@@ -1948,4 +2118,87 @@ async fn vendor_settings_share_a_service_without_adopting_roles_or_actions() {
         .get("actions")
         .is_none_or(|v| v.as_array().unwrap().is_empty()));
     mi.transport.finish();
+}
+
+#[tokio::test]
+async fn key_mode_exempts_only_the_exact_button_enum_from_key_privacy() {
+    // 090615.switch.akps2 16.1
+    let original = json!({"type":"urn:miot-spec-v2:device:switch:0000A003:090615-akps2:1:0000C809",
+        "services":[{"iid":16,"type":"urn:090615-spec:service:other:00007803:090615-akps2:1",
+        "description":"other","properties":[{"iid":1,"type":"urn:090615-spec:property:key-mode:00000001:090615-akps2:1",
+        "description":"key-mode","format":"uint8","unit":"none","access":["read","write","notify"],
+        "value-list":[{"value":0,"description":"Standard Mode"},{"value":1,"description":"High Speed Mode"}]}]}]});
+    for (path, replacement) in [
+        ("/description", json!("other")),
+        ("/description", json!("Access key")),
+        ("/properties/0/description", json!("Secret key mode")),
+        (
+            "/properties/0/type",
+            json!("urn:090615-spec:property:api-key-mode:00000001:090615-akps2:1"),
+        ),
+        ("/properties/0/value-list/1/description", json!("Key")),
+        ("/properties/0/unit", json!("seconds")),
+        ("/properties/0/value-list", json!([])),
+    ] {
+        let mut spec = original.clone();
+        *spec["services"][0].pointer_mut(path).unwrap() = replacement.clone();
+        if replacement == json!([]) {
+            spec["services"][0]["properties"][0]["value-range"] = json!([0, 255, 1]);
+        }
+        let (mi, catalog, t) = fixture(&spec).await;
+        let services = report(&mi, &catalog, &t, &[row(16, 1, json!(0))]).await;
+        let p = &services[0]["properties"][0];
+        if replacement == "other" {
+            assert_eq!(p["control"]["domain"]["options"][1]["value"], 1);
+            assert_eq!(
+                p["control"]["domain"]["options"][1]["label"],
+                "High Speed Mode"
+            );
+        } else {
+            assert!(p.get("control").is_none(), "{path}");
+        }
+        mi.transport.finish();
+    }
+}
+
+#[tokio::test]
+async fn purifier_mode_preserves_declared_labels_and_codes_on_an_unknown_model() {
+    // tyzhjt.airpurifier.001 2.4 with a synthetic inventory and power peer.
+    let doc = json!({"type":"urn:miot-spec-v2:device:air-purifier:0000A007:tyzhjt-001:1",
+        "services":[{"iid":2,"type":"urn:miot-spec-v2:service:air-purifier:00007811:tyzhjt-001:1",
+        "properties":[{"iid":1,"type":"urn:miot-spec-v2:property:on:00000006","format":"bool","access":["read"]},
+        {"iid":4,"type":"urn:miot-spec-v2:property:mode:00000008:tyzhjt-001:1","format":"uint8","access":["read","write","notify"],
+        "value-list":[{"value":0,"description":"自动"},{"value":1,"description":"除尘"},{"value":2,"description":"除味"},
+        {"value":3,"description":"智能"},{"value":4,"description":"静音"},{"value":5,"description":"睡眠"}]}]}]});
+    let (mi, catalog, t) = fixture(&doc).await;
+    let rows = [row(2, 1, json!(true)), row(2, 4, json!(0))];
+    let services = report(&mi, &catalog, &t, &rows).await;
+    let field = &services[0]["properties"][1];
+    assert_eq!(
+        field["control"]["domain"]["options"][2],
+        json!({"value":2,"label":"除味"})
+    );
+    let change = request(&t, 2, field, json!(2));
+    for result in [
+        json!(rows),
+        json!([{"did":"d1","siid":2,"piid":4,"code":0}]),
+        json!([row(2, 4, json!(2))]),
+    ] {
+        mi.transport.append_response(response(
+            200,
+            &json!({"code":0,"result":result}).to_string(),
+        ));
+    }
+    let write = || mi.set_property(&catalog, "ru", &change, || true);
+    assert_eq!(
+        serde_json::to_value(write().await.unwrap()).unwrap()["check"]["kind"],
+        "Matched"
+    );
+    assert!(matches!(write().await, Ok(WriteResult::Stale)));
+    assert_request(
+        &mi,
+        &mi.transport.finish()[5],
+        "/miotspec/prop/set",
+        json!({"params":[{"did":"d1","siid":2,"piid":4,"value":2}]}),
+    );
 }

@@ -65,8 +65,9 @@ shows the service, property and address. If the maker leaves a description
 blank, the app shows the name from the specification’s identifier. A control
 needs an exact model release and a readable, writable switch, list or numeric
 range with a valid current value. The app checks the value again before
-sending. Only change values you recognize. A number without a unit can
-represent several options at once.
+sending. List options keep the maker’s labels and codes. Enter delays in the
+unit shown, such as milliseconds (ms) or weeks. Only change values you
+recognize. A number without a unit can represent several options at once.
 
 Switches, selections and sliders send when you finish the gesture. For
 an exact number, press **Enter** or **Done** to send. Leaving the field or

@@ -2763,3 +2763,52 @@ test('optional Wi-Fi telemetry does not block QR verification or refresh of a si
   assert.deepEqual(refreshed.map(row => row.did), ['d1'])
   await rejects(invoke('get_devices', { sessionId }), 'RequestFailed')
 })
+
+test('localized fan lists and time settings send exact codes and unscaled numbers', async t => {
+  const spec = JSON.parse(await readFile(new URL(
+    '../../src-tauri/miio/src/tests/e2e_miot/readings/localized-fan.json', import.meta.url)))
+  const model = 'demo.fan.locales'
+  const target = { did: 'd1', model, specType: spec.type }
+  const readings = [
+    [2, 1, true], [2, 9, 17], [2, 7, 1], [11, 10, 9], [11, 14, 25], [11, 15, 1],
+  ].map(([siid, piid, value]) => ({ ...reading, siid, piid, value }))
+  const cases = [
+    [2, 9, 0, 1, '強風'], [2, 7, 2, 0, '睡眠'], [11, 10, 3, 60, '60°'],
+    [11, 14, 1025, 1000, null], [11, 15, 9, 8, null],
+  ]
+  const ok = result => response({ code: 0, result })
+  const { calls, invoke, login } = await fixture(
+    t, sign(), direct(), token(), inventory({ ...lamp, model, spec_type: spec.type }),
+    response({ instances: [{ model, type: spec.type, version: 1 }] }), response(spec),
+    ...cases.flatMap(([siid, piid, value]) => [
+      ok(readings), ok(readings),
+      ...(siid === 11 ? [ok(readings.filter(r => r.siid === siid && r.piid === piid))] : []),
+      ok([{ did: 'd1', siid, piid, code: 0 }]), ok([{ ...reading, siid, piid, value }]),
+    ])
+  )
+  const { id: sessionId } = await login().result
+  await invoke('get_devices', { sessionId })
+  for (const [siid, piid, value, invalid, choice] of cases) {
+    const read = async () => {
+      const view = await invoke('get_readings', { sessionId, target, refreshSpec: false })
+      const service = view.services.find(s => s.siid === siid)
+      const row = service.properties.find(p => p.piid === piid)
+      if (siid === 11) assert.equal(service.label, '预约、勿扰相关')
+      if (!choice) assert.equal(row.unit, piid === 14 ? 'ms' : 'weeks')
+      const ticket = row.control.ticket
+      return value => invoke('set_property', { sessionId, change: { target, siid, piid, ticket, value } })
+    }
+    const reject = await read()
+    assert.deepEqual(await reject(invalid), { kind: 'Invalid' })
+    const send = await read()
+    const { check } = await send(value)
+    assert.equal(check.kind, 'Matched')
+    assert.deepEqual(check.state, { kind: 'Value', value, choice })
+    assert.deepEqual(await send(value), { kind: 'Stale' })
+    assert.ok(calls.at(-2).url.endsWith('/prop/set'))
+    assert.deepEqual(JSON.parse(calls.at(-2).fields.get('data')), {
+      params: [{ did: 'd1', siid, piid, value }],
+    })
+  }
+  assert.equal(calls.filter(c => c.url.endsWith('/prop/set')).length, cases.length)
+})
