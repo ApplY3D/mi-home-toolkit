@@ -2854,3 +2854,39 @@ test('signed and fractional settings use exact numeric grids on the browser brid
   }
   assert.equal(calls.filter(c => c.url.endsWith('/prop/set')).length, cases.length)
 })
+
+test('pinned generic cloud actions retain service-local signatures and never replay', async t => {
+  const spec = JSON.parse(await readFile(new URL(
+    '../../src-tauri/miio/src/tests/e2e_miot/readings/generic-actions.json', import.meta.url)))
+  const model = 'unseen.station.north'
+  const target = { did: lamp.did, model, specType: spec.type }
+  const cases = [[13, 6, [[1, -10]]], [7, 6, [[17, 45], [1, 3]]], [7, 4, []]]
+  const { calls, invoke, login } = await fixture(
+    t, sign(), direct(), token(), inventory({ ...lamp, model, spec_type: spec.type }),
+    response({ instances: [{ model, type: spec.type, version: 2 }] }), response(spec),
+    ...cases.map(([siid, aiid]) => response({ code: 0, result: { did: lamp.did, siid, aiid, code: 0 } }))
+  )
+  const { id: sessionId } = await login().result
+  await invoke('get_devices', { sessionId })
+  for (const [siid, aiid, args] of cases) {
+    const read = async () => {
+      const view = await invoke('get_readings', { sessionId, target, refreshSpec: false })
+      assert.equal(view.unavailableActions, 1)
+      const action = view.services.find(s => s.siid === siid).actions.find(a => a.aiid === aiid)
+      assert.equal(action.kind, 'Generic')
+      const { ticket } = action
+      return input => invoke('invoke_action', { sessionId, invocation: {
+        target, siid, aiid, ticket, inputs: input.map(([piid, value]) => ({ piid, value })),
+      } })
+    }
+    const reject = await read()
+    assert.deepEqual(await reject(args.length === 2 ? args.toReversed() : [[1, -11]]), { kind: 'Invalid' })
+    const send = await read()
+    assert.deepEqual(await send(args), { kind: 'Acknowledged' })
+    assert.deepEqual(await send(args), { kind: 'Stale' })
+    assert.deepEqual(JSON.parse(calls.at(-1).fields.get('data')), {
+      params: { did: lamp.did, siid, aiid, in: args.map(a => a[1]) },
+    })
+  }
+  assert.equal(calls.filter(c => c.url.endsWith('/miotspec/action')).length, cases.length)
+})

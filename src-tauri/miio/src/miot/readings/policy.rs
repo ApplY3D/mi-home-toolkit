@@ -826,14 +826,17 @@ fn thousandths(n: &Number) -> Option<i64> {
     (scaled.unsigned_abs() <= 999_999_999_999_999).then_some(scaled)
 }
 
-fn decimal_range(p: &Property) -> Option<Domain> {
+pub(super) fn decimal_range(p: &Property) -> Option<Domain> {
     let unit = p.unit.as_deref()?;
     if !known_unit(unit) || !p.values.is_empty() {
         return None;
     }
-    // Property validation has already stripped write for out-of-format
-    // endpoints and steps, including fractional steps on integer formats.
-    let [min, max, step] = p.range.as_ref()?;
+    // Action inputs need not have independent property write access.
+    let range = p.range.as_ref()?;
+    if !range.iter().all(|n| super::spec::number_fits(&p.format, n)) {
+        return None;
+    }
+    let [min, max, step] = range;
     let (lo, hi, stride) = (thousandths(min)?, thousandths(max)?, thousandths(step)?);
     if lo >= hi
         || stride <= 0

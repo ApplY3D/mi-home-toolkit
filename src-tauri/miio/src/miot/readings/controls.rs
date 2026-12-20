@@ -220,7 +220,9 @@ impl Snapshot {
         complete: bool,
     ) -> Self {
         let mut view = Self::properties(selection, target, services, wall, false, complete);
-        view.actions = super::actions::issue(selection.spec(), services);
+        let spec = selection.spec();
+        let pinned = complete && target.spec_type.as_ref() == Some(&spec.urn);
+        view.actions = super::actions::issue(spec, pinned, services);
         view
     }
 

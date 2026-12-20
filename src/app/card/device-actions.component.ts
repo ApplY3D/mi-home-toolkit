@@ -60,6 +60,8 @@ type Draft = {
               <circle cx="12" cy="12" r="2" fill="currentColor" />
             </svg>
             Locate (may sound)
+          } @else if (action.kind === 'Generic') {
+            {{ service().label }} · {{ action.label }} #{{ service().siid }}.{{ action.aiid }}
           } @else {
             {{ action.label }}{{ action.kind === 'Transition' ? ' gradually' : '' }}
           }
@@ -70,6 +72,11 @@ type Draft = {
       @let action = draft.action;
       <section #form class="mt-3 space-y-3 rounded-field bg-base-200 p-3">
         <h4 class="font-semibold">{{ action.label }} · {{ service().label }}</h4>
+        @if (action.kind === 'Generic') {
+          <p class="secondary">
+            Sends this action once through Xiaomi Cloud. The device may respond with sound or light.
+          </p>
+        }
         @for (param of draft.fields; track param) {
           @let range = param.domain;
           <label class="field">

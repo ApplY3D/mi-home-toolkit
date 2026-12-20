@@ -1,0 +1,30 @@
+{
+  "type": "urn:miot-spec-v2:device:station:0000ABCD:example-north:2",
+  "services": [
+    {
+      "iid": 13, "type": "urn:miot-spec-v2:service:play-control:0000781D:example-north:1",
+      "properties": [
+        {"iid": 1, "type": "urn:miot-spec-v2:property:seek-time:00000042:example-north:1",
+          "format": "int16", "unit": "seconds", "access": [], "value-range": [-30000, 30000, 10]}
+      ],
+      "actions": [
+        {"iid": 6, "type": "urn:miot-spec-v2:action:seek:0000280A:example-north:1", "in": [1], "out": []},
+        {"iid": 9, "type": "urn:miot-spec-v2:action:stop:0000280D:example-north:1", "in": [], "out": []},
+        {"iid": 5, "type": "urn:miot-spec-v2:action:reset:00002FFF:example-north:1", "in": [], "out": []}
+      ]
+    },
+    {
+      "iid": 7, "type": "urn:miot-spec-v2:service:light:00007802:example-north:1",
+      "properties": [
+        {"iid": 1, "type": "urn:miot-spec-v2:property:gradual-duration:0000010A:example-north:1",
+          "format": "uint8", "unit": "minutes", "access": [], "value-range": [1, 30, 1]},
+        {"iid": 17, "type": "urn:miot-spec-v2:property:brightness:0000000D:example-north:1",
+          "format": "uint8", "unit": "percentage", "access": [], "value-range": [5, 100, 5]}
+      ],
+      "actions": [
+        {"iid": 6, "type": "urn:miot-spec-v2:action:set-brightness:000028F4:example-north:1", "in": [17, 1], "out": []},
+        {"iid": 4, "type": "urn:miot-spec-v2:action:brightness-down:00002829:example-north:1", "in": [], "out": []}
+      ]
+    }
+  ]
+}
