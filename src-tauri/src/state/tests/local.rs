@@ -590,6 +590,56 @@ async fn only_the_owners_own_wifi_bulb_is_ever_local() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn offline_apartments_sharing_an_address_require_a_fresh_local_reply() {
+    for only in [false, true] {
+        let rig = Rig::new(false).await;
+        rig.state.set_lan_only(only);
+        let mut old = device(DID, BULB);
+        old["isOnline"] = json!(false);
+        let mut other = device("100000002", BULB);
+        other["token"] = json!("22".repeat(16));
+        rig.cloud.lock().unwrap().inventory = vec![old, other];
+        rig.list().await;
+        let expected = if only { "LanOnly" } else { "Offline" };
+        *rig.home.reachable.lock().unwrap() = false;
+        assert_eq!(rig.read().await["kind"], expected);
+        *rig.home.reachable.lock().unwrap() = true;
+        assert_eq!(rig.read().await["local"], "Cooldown");
+        assert_eq!(rig.home.connects(), 1);
+
+        // Manual retry bypasses the pause, never the identity check.
+        for behavior in [Behavior::OtherDevice, Behavior::WrongToken] {
+            rig.behave(behavior);
+            let report = rig
+                .state
+                .report(rig.info.id, &target(), true)
+                .await
+                .unwrap();
+            let report = serde_json::to_value(report).unwrap();
+            assert_eq!(report["kind"], expected);
+            assert_eq!(report["local"], "Standby");
+            assert!(report.get("lights").is_none());
+        }
+        rig.behave(Behavior::Normal);
+        let report = rig
+            .state
+            .report(rig.info.id, &target(), true)
+            .await
+            .unwrap();
+        let view = serde_json::to_value(report).unwrap();
+        assert_eq!(view["local"], "Active");
+        assert_eq!(rig.home.connects(), 4);
+        rig.behave(Behavior::OtherDevice);
+        assert_eq!(
+            rig.write(&view, Brightness, json!(51)).await["kind"],
+            "Unsent"
+        );
+        assert!(rig.sent().is_empty());
+        assert_eq!(rig.calls(), 0);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn reused_lease_requires_the_selected_device_to_authenticate() {
     for online in [false, true] {
         let rig = Rig::new(false).await;

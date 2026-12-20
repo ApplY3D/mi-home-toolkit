@@ -114,7 +114,7 @@ import { PropertyControlComponent } from './property-control.component'
     } @else if (
       data?.kind === 'LanOnly' || data?.kind === 'Offline' || data?.kind === 'ReadFailed'
     ) {
-      @if (card.localIssue()) {
+      @if (card.localIssue() && !card.missedOffline()) {
         <p role="status">{{ card.localIssue() }}</p>
       }
     }

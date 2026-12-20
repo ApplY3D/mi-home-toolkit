@@ -63,6 +63,7 @@ export class DeviceDetailsComponent {
     return typeof version === 'string' && /^v?\d[\w.+-]{0,47}$/.test(version) ? version : null
   })
   signalStrength = computed(() => {
+    if (!this.device().isOnline || this.card().cloudOffline()) return null
     const { pid, rssi } = this.device()
     return pid === '0' && Number.isInteger(rssi) && rssi >= -127 && rssi < 0 ? rssi : null
   })
@@ -90,7 +91,26 @@ export class DeviceDetailsComponent {
   copyStatus = signal('')
   localNote = computed(() => {
     const card = this.card()
-    if (!platform.supportsLocalLights || card.group || card.local() === 'Active') return ''
+    if (!platform.supportsLocalLights || card.group) return ''
+    if (card.local() === 'Active')
+      return card.device.isOnline
+        ? ''
+        : 'The device answered directly on this network even though Xiaomi lists it as offline.'
+    if (card.missedOffline()) {
+      const reason =
+        card.local() === 'Cooldown'
+          ? 'The local check was paused after a failed attempt.'
+          : 'The device did not answer at its last known address.'
+      return (
+        reason +
+        (card.lanOnly
+          ? ' LAN only skips cloud checks.'
+          : ' Xiaomi lists it as offline, so the app skipped the cloud check.') +
+        ' Use Refresh on this device’s card to try again. If you no longer own it, remove it in Mi Home.'
+      )
+    }
+    if (card.local() === 'Standby' && card.answered())
+      return 'Local read failed. Xiaomi Cloud supplied the readings.'
     if (card.localIssue()) return card.localIssue()
     if (!answersAtHome(card.device)) return 'Not eligible for local control.'
     if (card.readings()?.kind === 'LanOnly')
