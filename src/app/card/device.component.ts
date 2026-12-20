@@ -17,7 +17,7 @@ import { HelpTipComponent } from '../dialogs/help-tip.component'
 import { ChevronComponent, IconComponent } from '../icon/icon.component'
 import { MiService } from '../mi.service'
 import type { Device } from '../types'
-import { DeviceControls } from './device-controls'
+import { DeviceControls, type OfflineCheck } from './device-controls'
 import { DeviceDetailsComponent } from './device-details.component'
 import { DeviceReadingsComponent } from './device-readings.component'
 import { DeviceThumbnailComponent } from './device-thumbnail.component'
@@ -72,6 +72,18 @@ export class DeviceComponent {
     const device = this.currentDevice()
     const session = this.mi.auth.session()
     return JSON.stringify([session?.id, session?.country, device?.uid, device && identity(device)])
+  })
+  // A new row reference alone is not a reason to probe an offline address again.
+  // Carry only retry timing and eligibility, never a reading or its grants.
+  private offlineEndpoint = computed(() => {
+    const device = this.currentDevice()
+    return device?.localControl
+      ? JSON.stringify([this.presentation(), device.mac, device.localip])
+      : null
+  })
+  private offlineCheck = computed(() => {
+    this.offlineEndpoint()
+    return signal<OfflineCheck | undefined>(undefined)
   })
   private notice = computed(() => {
     this.presentation()
@@ -136,6 +148,7 @@ export class DeviceComponent {
       this.order,
       this.manual,
       notice,
+      this.offlineCheck(),
       () =>
         !this.destroy.destroyed &&
         this.currentDevice() === device &&
@@ -159,6 +172,15 @@ export class DeviceComponent {
       const card = this.controls()
       const revision = this.mi.auth.session()?.revision
       untracked(() => card?.revisionChanged(revision))
+    })
+    // A miss applies to one offline period. Even a hidden card can come
+    // back online in the list. Keep unused retries without granting new ones.
+    afterRenderEffect(() => {
+      if (!this.currentDevice()?.isOnline) return
+      this.offlineCheck().update((check) => {
+        if (!check?.reason) return check
+        return check.retries ? { retries: check.retries } : undefined
+      })
     })
     // One saved layout serves a bulb at home and away. The first cloud report
     // moves an older choice to the shared keys.
@@ -324,8 +346,8 @@ export class DeviceComponent {
   async refreshDevice(afterCommand = false) {
     const card = this.controls()
     if (!card || card.working() || card.pending() || (this.manual() && !afterCommand)) return
-    // A bulb that answers at home needs no cloud to report its status.
-    if (card.lanOnly || (card.local() === 'Active' && !afterCommand)) {
+    // Retry the known local address directly, even without internet access.
+    if (card.lanOnly || (!afterCommand && (card.local() === 'Active' || card.missedOffline()))) {
       this.refreshFailed.set(false)
       return card.refresh('manual')
     }

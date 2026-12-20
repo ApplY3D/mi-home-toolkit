@@ -1205,6 +1205,367 @@ describe('a bulb that answers at home', () => {
     }
   )
 
+  it.each([true, false])(
+    'checks an offline listing once until explicit refresh or a new address, LAN only=%s',
+    async (only) => {
+      house.lanOnly.set(only)
+      const device = { ...bulb, isOnline: false, localip: '192.168.1.20', pid: '0', rssi: -60 }
+      house.getReadings.mockResolvedValue({ kind: only ? 'LanOnly' : 'Offline', local: 'Standby' })
+      const { fixture, advance, host, open, button, show, card } = await render(device)
+      for (let i = 0; i < 20; i++) {
+        await advance(30_000)
+        changed()
+        await advance(300)
+      }
+      expect(house.getReadings).toHaveBeenCalledTimes(1)
+      show(false)
+      await advance(300_000)
+      show(true)
+      await advance()
+      const replace = async (next: Device) => {
+        fixture.componentRef.setInput('device', next)
+        await advance()
+        show(true)
+        await advance()
+      }
+      await replace({ ...device, rowRef: 'new', tokenRef: 'new' })
+      expect(house.getReadings).toHaveBeenCalledTimes(1)
+      expect(card().status()).toBe('Offline')
+      expect(host.textContent).not.toMatch(/network|Retry|Checking|Unavailable/)
+      await open()
+      button('Device info')!.click()
+      await advance()
+      const panel = host.querySelector('dialog')!
+      expect(panel.textContent).toContain('last known address')
+      if (only) expect(panel.textContent).not.toContain('skipped the cloud check')
+      else expect(panel.textContent).toContain('skipped the cloud check')
+      expect(panel.textContent).toContain('Refresh on this device')
+      expect(panel.textContent).not.toMatch(/Wi-Fi signal|dBm|Retry shortly|Check the home network/)
+      expect(button('Send raw command')).toBeUndefined()
+      house.getReadings.mockResolvedValueOnce(house.local())
+      host.querySelector<HTMLElement>('[aria-label="Refresh device"]')!.click()
+      await advance()
+      expect(house.getReadings).toHaveBeenCalledTimes(2)
+      expect(house.getReadings.mock.lastCall).toEqual([card().device, true])
+      expect(card().local()).toBe('Active')
+      expect(panel.textContent).toContain('Local (miIO)')
+      expect(panel.textContent).not.toContain('last known address')
+      expect(house.readLanControl).not.toHaveBeenCalled()
+      changed()
+      await advance(300)
+      expect(house.getReadings).toHaveBeenCalledTimes(3)
+      expect(card().status()).toBe('Offline')
+      changed()
+      await advance(120_000)
+      expect(house.getReadings).toHaveBeenCalledTimes(3)
+      await replace({ ...device, localip: '192.168.1.21' })
+      expect(house.getReadings).toHaveBeenCalledTimes(4)
+      await replace({ ...device, isOnline: true })
+      expect(house.getReadings).toHaveBeenCalledTimes(5)
+      expect(house.sent).toEqual([])
+    }
+  )
+
+  for (const only of [false, true]) {
+    it.each(['hidden', 'silent', 'answered', 'late', 'different mac'])(
+      'checks a new offline period after being listed online (%s), LAN only=' + only,
+      async (online) => {
+        house.lanOnly.set(only)
+        const device = { ...fanDevice, isOnline: false, localip: '192.168.1.20', mac: 'aa' }
+        const active = fanReport('Active', true, 1, 1)
+        const miss: Readings = { kind: only ? 'LanOnly' : 'Offline', local: 'Standby' }
+        house.getReadings.mockResolvedValueOnce(active).mockResolvedValue(miss)
+        const { fixture, advance, show, card } = await render(device)
+        const tick = async (ms: number) => {
+          await advance(ms)
+          changed()
+          await advance(300)
+        }
+        await tick(30_000)
+        await tick(90_000)
+        await tick(300_000)
+        expect(card().status()).toBe('Offline')
+        expect(house.getReadings).toHaveBeenCalledTimes(4)
+        fixture.componentRef.setInput('device', { ...device, rowRef: 'still offline' })
+        await advance()
+        await tick(600_000)
+        expect(house.getReadings).toHaveBeenCalledTimes(4)
+
+        let finish!: (view: Readings) => void
+        if (online === 'hidden') show(false)
+        else if (online === 'late')
+          house.getReadings.mockReturnValueOnce(new Promise<Readings>((r) => (finish = r)))
+        else if (online === 'answered' || online === 'different mac')
+          house.getReadings.mockResolvedValueOnce(active)
+        else if (!only) house.getReadings.mockResolvedValueOnce(fanReport('Standby', true, 1, 1))
+        fixture.componentRef.setInput('device', { ...device, isOnline: true, rowRef: 'online' })
+        await advance()
+        const before = online === 'hidden' ? 4 : 5
+        expect(house.getReadings).toHaveBeenCalledTimes(before)
+        const reachable = online !== 'different mac' && online !== 'late'
+        if (reachable) house.getReadings.mockResolvedValueOnce(active)
+        fixture.componentRef.setInput('device', {
+          ...device,
+          rowRef: 'again',
+          mac: online === 'different mac' ? 'bb' : 'aa',
+        })
+        await advance()
+        if (online === 'hidden') show(true)
+        if (online === 'late') finish(active)
+        await advance()
+        expect(house.getReadings).toHaveBeenCalledTimes(before + 1)
+        if (reachable) expect(card().local()).toBe('Active')
+        else {
+          expect(card().status()).toBe('Offline')
+          await tick(600_000)
+          expect(house.getReadings).toHaveBeenCalledTimes(before + 1)
+        }
+        expect(house.sent).toEqual([])
+      }
+    )
+
+    it.each(['refresh', 'renewal', 'wall switch', 'address', 'owner', 'region', 'model', 'mac'])(
+      'scopes offline recovery after %s, LAN only=' + only,
+      async (change) => {
+        house.lanOnly.set(only)
+        house.wan = false
+        const device = {
+          ...bulb,
+          isOnline: false,
+          rowRef: 'old',
+          localip: '192.168.1.20',
+          mac: 'aa',
+        }
+        const { fixture, advance, card, show } = await render(device)
+        const tick = async (ms: number) => {
+          await advance(ms)
+          changed()
+          await advance(300)
+        }
+        const miss: Readings = { kind: only ? 'LanOnly' : 'Offline', local: 'Standby' }
+        house.getReadings.mockResolvedValueOnce(miss)
+        if (change === 'renewal') session.set({ ...session()!, revision: 1 })
+        if (change === 'region') session.set({ ...session()!, country: 'cn' })
+        const next = {
+          ...device,
+          rowRef: 'new',
+          tokenRef: 'rotated',
+          localip: change === 'address' ? '192.168.1.21' : device.localip,
+          mac: change === 'mac' ? 'bb' : device.mac,
+          model: change === 'model' ? 'yeelink.light.color4' : device.model,
+          uid: change === 'owner' ? 9 : undefined,
+        }
+        fixture.componentRef.setInput('device', next)
+        await advance()
+        expect(card().status()).toBe('Offline')
+        expect(card().view()).toBeNull()
+        await tick(60_000)
+        expect(house.getReadings).toHaveBeenCalledTimes(2)
+        if (!['refresh', 'renewal', 'wall switch'].includes(change)) {
+          await tick(600_000)
+          expect(house.getReadings).toHaveBeenCalledTimes(2)
+          return
+        }
+        if (change === 'wall switch') house.getReadings.mockResolvedValueOnce(miss)
+        await tick(30_000)
+        expect(house.getReadings).toHaveBeenCalledTimes(3)
+        if (change === 'wall switch') {
+          fixture.componentRef.setInput('device', { ...next, rowRef: 'again' })
+          await advance()
+          await tick(270_000)
+          expect(house.getReadings).toHaveBeenCalledTimes(3)
+          show(false)
+          await tick(30_000)
+          expect(house.getReadings).toHaveBeenCalledTimes(3)
+          show(true)
+          await advance()
+          expect(house.getReadings).toHaveBeenCalledTimes(4)
+        }
+        expect(card().local()).toBe('Active')
+        expect(house.sent).toEqual([])
+      }
+    )
+  }
+
+  for (const only of [false, true]) {
+    it.each(['online', 'partial', 'first partial', 'no answer', 'new endpoint'])(
+      'limits recovery after %s on the same endpoint, LAN only=' + only,
+      async (change) => {
+        house.lanOnly.set(only)
+        const device = {
+          ...fanDevice,
+          isOnline: !change.includes('partial'),
+          localip: '192.168.1.20',
+        }
+        const active = fanReport('Active', true, 1, 1)
+        const partial = { ...active, batchFailed: true }
+        const missed: Readings = { kind: only ? 'LanOnly' : 'Offline', local: 'Standby' }
+        house.getReadings
+          .mockResolvedValueOnce(
+            change === 'first partial' ? partial : change === 'no answer' ? missed : active
+          )
+          .mockResolvedValue(missed)
+        const { advance, card, fixture } = await render(device)
+        const tick = async (ms: number) => {
+          await advance(ms)
+          changed()
+          await advance(300)
+        }
+        if (change.includes('partial')) {
+          if (change === 'partial') {
+            house.getReadings.mockResolvedValueOnce(partial)
+            await tick(30_000)
+          }
+          expect(card().incomplete()).toContain('incomplete')
+          expect(card().view()?.shortcuts).toEqual([])
+          await tick(90_000)
+        } else {
+          fixture.componentRef.setInput('device', {
+            ...device,
+            isOnline: false,
+            rowRef: 'offline',
+            localip: change === 'new endpoint' ? '192.168.1.21' : device.localip,
+          })
+          await advance()
+        }
+        expect(card().status()).toBe('Offline')
+        const before = house.getReadings.mock.calls.length
+        await tick(60_000)
+        expect(house.getReadings).toHaveBeenCalledTimes(before)
+        for (let i = 0; i < 60; i++) await tick(30_000)
+        const retries = ['no answer', 'new endpoint'].includes(change) ? 0 : 2
+        expect(house.getReadings).toHaveBeenCalledTimes(before + retries)
+        expect(house.sent).toEqual([])
+      }
+    )
+  }
+
+  for (const only of [false, true]) {
+    it.each(['miss', 'Unsent', 'gone', 'MIoT', 'cache clear'])(
+      'allows bounded delayed recovery after %s on a proven offline listing, LAN only=' + only,
+      async (reason) => {
+        house.lanOnly.set(only)
+        house.wan = false
+        const device = { ...bulb, isOnline: false }
+        if (reason === 'MIoT') {
+          device.model = 'example.fan.wifi'
+          device.lanControl = false
+          house.getReadings.mockResolvedValue(fanReport('Active', true, 1, 2))
+        }
+        const { card, write, advance, show, fixture } = await render(device)
+        const missed: Readings = {
+          kind: only ? 'LanOnly' : 'Offline',
+          local: reason === 'Unsent' ? 'Cooldown' : 'Standby',
+        }
+        if (reason === 'gone') house.getReadings.mockResolvedValue(missed)
+        else house.getReadings.mockResolvedValueOnce(missed)
+        if (reason === 'Unsent') {
+          house.fail = 'Unsent'
+          write('Brightness', 20)
+          await advance(1000)
+          house.fail = undefined
+          expect(card().message()).toContain('not sent')
+        } else {
+          changed()
+          await advance(300)
+        }
+        expect(card().status()).toBe('Offline')
+        if (reason === 'cache clear') card().reload()
+        show(false)
+        await advance(60_000)
+        if (reason === 'miss') {
+          fixture.componentRef.setInput('device', { ...device, rowRef: 'new' })
+          await advance()
+        }
+        show(true)
+        changed()
+        await advance(300)
+        expect(house.getReadings).toHaveBeenCalledTimes(2)
+        await advance(30_000)
+        changed()
+        await advance(300)
+        expect(house.getReadings).toHaveBeenCalledTimes(3)
+        if (reason === 'gone') {
+          for (let tick = 0; tick < 60; tick++) {
+            await advance(30_000)
+            changed()
+            await advance(300)
+          }
+          fixture.componentRef.setInput('device', { ...device, rowRef: 'expired' })
+          await advance()
+          changed()
+          await advance(300)
+          expect(house.getReadings).toHaveBeenCalledTimes(4)
+          card().refresh('manual')
+          await advance()
+          expect(house.getReadings).toHaveBeenCalledTimes(5)
+          expect(house.getReadings.mock.lastCall).toEqual([card().device, true])
+        } else {
+          expect(card().local()).toBe('Active')
+          expect(card().answered()).toBe(true)
+          if (reason !== 'MIoT') expect(card().view()?.power?.reported.control).toBeTruthy()
+        }
+        expect(house.setLight).toHaveBeenCalledTimes(reason === 'Unsent' ? 1 : 0)
+        expect(house.sent).toEqual([])
+      }
+    )
+  }
+
+  it.each(['Standby', 'Cooldown'] as const)(
+    'shows plain Offline for %s and retries only on request',
+    async (local) => {
+      const device = { ...bulb, isOnline: false }
+      house.getReadings.mockResolvedValue({ kind: 'Offline', local })
+      const { host, card, advance } = await render(device)
+      expect(card().status()).toBe('Offline')
+      expect(host.textContent).not.toMatch(/Check the home network|Retry shortly/)
+      host.querySelector<HTMLElement>('[aria-label="Refresh device"]')!.click()
+      await advance()
+      expect(house.getReadings.mock.calls).toEqual([
+        [device, false],
+        [device, true],
+      ])
+    }
+  )
+
+  it.each([false, true])(
+    'retries one incomplete report on a proven local device, recovers=%s',
+    async (recovers) => {
+      house.lanOnly.set(true)
+      const device = { ...bulb, model: 'example.fan.wifi', lanControl: false, isOnline: false }
+      const active: Readings = {
+        kind: 'Available',
+        local: 'Active',
+        truncated: false,
+        verifySpec: false,
+        services: [],
+      }
+      const partial = { ...active, batchFailed: true }
+      house.getReadings
+        .mockResolvedValueOnce(active)
+        .mockResolvedValueOnce(partial)
+        .mockResolvedValue(recovers ? active : partial)
+      const { advance, card, show } = await render(device)
+      changed()
+      await advance(300)
+      expect(card().incomplete()).toContain('Local read incomplete')
+      await advance(60_000)
+      changed()
+      await advance(300)
+      expect(house.getReadings).toHaveBeenCalledTimes(2)
+      await advance(30_000)
+      changed()
+      await advance(300)
+      expect(house.getReadings).toHaveBeenCalledTimes(3)
+      expect(!!card().incomplete()).toBe(!recovers)
+      if (recovers) show(false)
+      await advance(90_000)
+      changed()
+      await advance(300)
+      expect(house.getReadings).toHaveBeenCalledTimes(3)
+    }
+  )
+
   describe('with LAN only', () => {
     const start = async (device: Partial<Device> = {}) => {
       house.lanOnly.set(true)

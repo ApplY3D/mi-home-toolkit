@@ -3856,7 +3856,7 @@ describe('device cards', () => {
     const panel = await open()
     button('Device info').click()
     await settle()
-    expect(panel.textContent).toContain('Local read failed')
+    expect(panel.textContent).toContain('last known address')
     expect(button('Send raw command')).toBeUndefined()
   })
 

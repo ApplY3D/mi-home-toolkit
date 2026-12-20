@@ -274,6 +274,9 @@ function offlineRow(data: Snapshot) {
   return data.services.some((s) => s.properties.some((p) => p.state.kind === 'Offline'))
 }
 
+export type OfflineCheck = { reason?: 'Standby' | 'Cooldown'; retries: number; retryAt?: number }
+const localRetryDelay = 90_000
+
 export class DeviceControls {
   readings = signal<Readings | null | undefined>(undefined)
   lan = signal<LanControl | null>(null)
@@ -319,9 +322,12 @@ export class DeviceControls {
     const data = this.readings()
     return data?.kind === 'Available' ? present(this.device, data) : null
   })
-  local = computed(() => this.readings()?.local)
+  missedOffline = computed(() => (this.device.isOnline ? undefined : this.offlineCheck()?.reason))
+  local = computed(() => this.readings()?.local ?? this.missedOffline())
   localIssue = computed(() => {
     const local = this.local()
+    if (this.missedOffline())
+      return local === 'Standby' ? 'Local read failed.' : 'Local read paused.'
     if (local === 'Standby') return 'Local read failed. Check the home network.'
     if (local === 'Cooldown') return 'Local read paused after a failure. Retry shortly.'
     if (
@@ -362,6 +368,7 @@ export class DeviceControls {
     return data?.kind === 'Available' && hasValue(data)
   })
   status = computed(() => {
+    if (this.missedOffline()) return 'Offline'
     if (!this.canRead) return this.lanOnly ? 'Unavailable with LAN only' : 'Offline in list'
     const data = this.readings()
     if (data === undefined) return 'Checking…'
@@ -405,6 +412,7 @@ export class DeviceControls {
     const data = this.readings()
     return (
       !this.canRead ||
+      !!this.missedOffline() ||
       data?.kind === 'Offline' ||
       (this.lanOnly && data !== undefined && data?.kind !== 'Available')
     )
@@ -441,6 +449,7 @@ export class DeviceControls {
     return view ? resolveLayout(this.order() ?? view.defaults, view.shortcuts) : []
   })
   retry = computed(() => {
+    if (this.missedOffline()) return false
     const data = this.readings()
     const lan = this.lan()
     return (
@@ -489,6 +498,7 @@ export class DeviceControls {
     readonly order: () => Layout | null,
     private manual: () => boolean,
     readonly message: WritableSignal<string>,
+    private offlineCheck: WritableSignal<OfflineCheck | undefined>,
     private current: () => boolean
   ) {}
 
@@ -637,13 +647,19 @@ export class DeviceControls {
     return choices.map((c) => c.label).join(', ') + ' · Last change not sent. Choose again.'
   }
 
+  private retryDue() {
+    const retryAt = this.offlineCheck()?.retryAt
+    return retryAt !== undefined && Date.now() >= retryAt
+  }
+
   // Only poll MIoT devices after they prove local support. Otherwise each
   // timer tick could also cause a cloud read for an unsupported device.
   // After a failure, allow a slower retry while the card stays visible.
   bulbChanged() {
-    if (this.local() === 'Active' && this.incomplete()) return
-    if (!localBulb(this.device) && this.local() !== 'Active') {
-      if (!this.localVerified || (this.stamp?.age() ?? 0) < 90_000) return
+    if (!this.device.isOnline && this.local() !== 'Active') {
+      if (!this.retryDue()) return
+    } else if (this.local() === 'Active' ? this.incomplete() : !localBulb(this.device)) {
+      if (!this.localVerified || (this.stamp?.age() ?? 0) < localRetryDelay) return
     }
     this.changed = true
     this.gathering ??= setTimeout(() => {
@@ -705,6 +721,7 @@ export class DeviceControls {
     const manual = mode === 'manual'
     const background = mode === 'renew'
     const confirm = mode === 'confirm'
+    if (!manual && !confirm && this.missedOffline() && !this.retryDue()) return
     if (confirm !== this.pending() || this.working() || this.manual()) return
     if (!this.canRead || !this.inView()) return
     this.cancel?.()
@@ -714,7 +731,8 @@ export class DeviceControls {
     const previous = this.readings()
     const force =
       manual &&
-      (previous?.kind === 'NoSpec' ||
+      (!!this.missedOffline() ||
+        previous?.kind === 'NoSpec' ||
         previous?.kind === 'Stale' ||
         previous?.kind === 'SpecUnavailable' ||
         previous?.kind === 'LanOnly' ||
@@ -741,6 +759,18 @@ export class DeviceControls {
         this.operating.set(true)
         this.stale.set(false)
         this.changed = false
+        // Spend a retry only on dispatch. Allow one later check for restored power.
+        const missed = this.device.isOnline ? undefined : this.offlineCheck()
+        if (missed?.reason && missed.retries) {
+          const retries = missed.retries - 1
+          this.offlineCheck.set({
+            reason: missed.reason,
+            retries,
+            retryAt: retries ? Date.now() + 5 * 60_000 : undefined,
+          })
+        }
+        if (missed?.reason || (this.local() === 'Active' && this.incomplete()))
+          this.localVerified = false
         // Only a read started after invalidation can satisfy the reload.
         this.unread = false
         this.retire()
@@ -829,9 +859,24 @@ export class DeviceControls {
           this.grants.set(key, { ticket: control.ticket, value: state.value, stored })
       }
     if (offline || this.lanStamp?.revision !== stamp.revision) this.forgetLan()
-    if (data?.kind === 'Available' && data.local === 'Active' && !data.batchFailed)
-      this.localVerified = true
     const previous = this.readings()
+    if (data?.kind === 'Available' && data.local === 'Active') {
+      const complete = !data.batchFailed && !offline
+      // An authenticated partial reply proves reachability, even though it
+      // grants no controls. Repeated partial reads cannot renew their own retry.
+      if (complete || (!previous && answered)) this.localVerified = true
+      if (answersAtHome(this.device)) {
+        const retries = answered ? 2 : this.offlineCheck()?.retries
+        this.offlineCheck.set(retries ? { retries } : undefined)
+      }
+    } else if (!this.device.isOnline && (data?.local === 'Standby' || data?.local === 'Cooldown')) {
+      const check = this.offlineCheck()
+      this.offlineCheck.set({
+        reason: data.local,
+        retries: check?.retries ?? 0,
+        retryAt: check?.retries && !check.reason ? Date.now() + localRetryDelay : check?.retryAt,
+      })
+    }
     this.readings.set(data)
     this.queue.remember(this.device, this.scope(), data)
     this.reconcile(previous)
