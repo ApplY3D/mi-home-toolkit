@@ -1,4 +1,4 @@
-import { DestroyRef, Injectable, inject } from '@angular/core'
+import { DestroyRef, Injectable, inject, signal } from '@angular/core'
 import type { Device, Readings } from '../types'
 import { answersAtHome, localBulb } from './device-view'
 
@@ -30,6 +30,9 @@ export function identity({ did, model, spec_type, pid, parent_id }: Device) {
 // wait for the old card's in-flight request to release the device.
 @Injectable()
 export class ReadQueue {
+  // A batch of card reads can download several specifications. Notify once
+  // after the last read, including when a device failed after the download.
+  readonly settledReads = signal(0)
   private pending = new Map<string, Task>()
   private active = new Map<string, boolean>()
   private overtaken = 0
@@ -119,6 +122,7 @@ export class ReadQueue {
       if (this.destroy.destroyed) return
       after?.()
       this.drain()
+      if (read && ![...this.active.values()].some(Boolean)) this.settledReads.update((n) => n + 1)
     })
     return true
   }

@@ -3,12 +3,16 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Deserialize, Serialize)]
 pub(super) struct Index {
+    // Only published control snapshots share this identity. Pending reads
+    // and unmapped devices stay bound to the exact registry response.
+    #[serde(skip)]
+    pub(super) generation: std::sync::Arc<()>,
     instances: Vec<Row>,
 }
 
 // Keep a malformed row's model so it cannot silently select an older
 // release. An unrelated bad row should not break every model in the index.
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, PartialEq)]
 #[serde(untagged)]
 enum Row {
     Release(Release),
@@ -37,6 +41,12 @@ fn released() -> String {
 }
 
 impl Index {
+    pub(super) fn inherit(&mut self, old: &Self) {
+        if self.instances == old.instances {
+            self.generation = old.generation.clone();
+        }
+    }
+
     pub fn validate(mut self) -> Result<Self, Failure> {
         if self.instances.len() > 50_000
             || self

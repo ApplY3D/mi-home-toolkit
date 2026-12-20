@@ -139,6 +139,9 @@ impl<T: Serialize> Record<T> {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Published {
+    // Only freshly validated public responses can earn retention space.
+    #[serde(skip)]
+    source_bytes: usize,
     release: Release,
     #[serde(serialize_with = "Specification::serialize_document")]
     spec: Specification,
@@ -157,6 +160,9 @@ enum Lookup {
 }
 
 struct Selection {
+    // Rebinding to an identical registry must keep the older deadline,
+    // including while waiting for a preflight or acknowledgement.
+    index_at: u64,
     index: Arc<Record<Index>>,
     entry: Arc<SpecEntry>,
     record: Arc<Record<Published>>,
@@ -383,7 +389,7 @@ impl<S: Store> Catalog<S> {
         self.initialize_index().await;
         let now = self.now();
         let (index, registry_stale) = registry
-            .get(
+            .get_with(
                 mode,
                 || self.now(),
                 |record, retry| {
@@ -401,6 +407,15 @@ impl<S: Store> Catalog<S> {
                             && (record.fresh(now, HOUR) || !self.check_miss(now)))
                 },
                 self.load_index(transport),
+                |old, new| {
+                    if old.verified
+                        && !old.retry
+                        && old.fresh(self.now(), INDEX_TTL)
+                        && new.verified
+                    {
+                        new.data.inherit(&old.data);
+                    }
+                },
             )
             .await?;
         let Some(release) = index.data.resolve(model, hint)? else {
@@ -412,7 +427,7 @@ impl<S: Store> Catalog<S> {
         };
 
         let slot = Slot::spec(release);
-        let shared = self.specs.entry(release)?;
+        let shared = self.specs.entry(release, self.now())?;
         let _pin = hint.map(|_| shared.pins.clone());
         let entry = &shared.record;
         let matches = |pin: Option<&str>| {
@@ -441,6 +456,9 @@ impl<S: Store> Catalog<S> {
         let (record, stale) = if registry_stale {
             (entry.current().ok_or(Unavailable)?, true)
         } else {
+            if matches!(mode, Lookup::Refresh | Lookup::RetryControls) {
+                entry.require_check();
+            }
             let load = self.refresh(slot, entry, async {
                 if !eligible() {
                     return Err(Failure::Superseded);
@@ -452,8 +470,10 @@ impl<S: Store> Catalog<S> {
                 if !eligible() {
                     return Err(Failure::Superseded);
                 }
-                let spec = parse_spec(&response?, &release.urn)?;
+                let body = response?;
+                let spec = parse_spec(&body, &release.urn)?;
                 Ok(Published {
+                    source_bytes: body.len(),
                     release: release.clone(),
                     spec,
                 })
@@ -476,6 +496,7 @@ impl<S: Store> Catalog<S> {
             return Err(Unavailable);
         }
         Ok(Some(Selection {
+            index_at: index.fetched_at,
             index,
             entry: shared,
             record,

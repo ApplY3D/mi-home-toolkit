@@ -1,16 +1,17 @@
 import {
   ChangeDetectionStrategy,
   Component,
+  DestroyRef,
   effect,
   inject,
   input,
   model,
   output,
   signal,
-  untracked,
 } from '@angular/core'
 import { version } from '../../../../package.json'
 import { AuthService } from '../../auth.service'
+import { ReadQueue } from '../../card/read-queue'
 import { command } from '../../command'
 import { ChevronComponent, IconComponent } from '../../icon/icon.component'
 import { platform } from '../../platform/platform'
@@ -110,7 +111,7 @@ export function formatBytes(bytes: number) {
             <button
               type="button"
               class="btn"
-              [attr.aria-disabled]="busy() || size() === 0"
+              [attr.aria-disabled]="cannotClear()"
               [attr.aria-busy]="busy()"
               (click)="clear()"
             >
@@ -151,14 +152,31 @@ export class SettingsDialogComponent {
   size = signal<number | null | undefined>(undefined)
   busy = signal(false)
   failed = signal(false)
+  private queue = inject(ReadQueue)
+  private destroy = inject(DestroyRef)
   private measurement = 0
   choosing = signal(false)
   problem = signal('')
 
   constructor() {
     effect(() => {
-      if (this.visible()) untracked(() => this.measure())
+      if (!this.visible()) {
+        this.measurement++
+        this.failed.set(false)
+        this.size.set(undefined)
+        return
+      }
+      if (this.busy()) return
+      // Clearing can leave an empty store until visible cards finish reloading.
+      // Keep the last measurement on screen while checking for a refill.
+      void this.measure(this.queue.settledReads())
     })
+  }
+
+  private async measure(reads: number) {
+    const measurement = ++this.measurement
+    const size = await command<number>('cache_size').catch(() => null)
+    if (measurement === this.measurement && reads === this.queue.settledReads()) this.size.set(size)
   }
 
   label() {
@@ -168,14 +186,6 @@ export class SettingsDialogComponent {
       : size === null
         ? 'Size unavailable'
         : formatBytes(size)
-  }
-
-  private async measure() {
-    const measurement = ++this.measurement
-    this.failed.set(false)
-    this.size.set(undefined)
-    const size = await command<number>('cache_size').catch(() => null)
-    if (measurement === this.measurement) this.size.set(size)
   }
 
   cannotSetUp() {
@@ -203,17 +213,23 @@ export class SettingsDialogComponent {
     this.choosing.set(false)
   }
 
+  cannotClear() {
+    return this.busy() || this.size() === undefined || this.size() === 0
+  }
+
   async clear() {
-    if (this.busy() || this.size() === 0) return
+    if (this.cannotClear()) return
+    this.measurement++
     this.busy.set(true)
     const cleared = await command('clear_cache').then(
       () => true,
       () => false
     )
+    if (this.destroy.destroyed) return
     // A failure can still have removed a part.
     this.cleared.emit()
-    await this.measure()
-    this.failed.set(!cleared)
+    this.size.set(undefined)
+    this.failed.set(!cleared && this.visible())
     this.busy.set(false)
   }
 }

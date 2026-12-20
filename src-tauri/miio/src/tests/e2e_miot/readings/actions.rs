@@ -639,3 +639,123 @@ async fn rotating_a_property_ticket_retires_the_previous_transition() {
     assert_eq!(run(&mi, &catalog, &transition).await["kind"], "Stale");
     assert_eq!(mi.transport.finish().len(), 8);
 }
+
+#[tokio::test]
+async fn identical_registry_refresh_keeps_only_unaffected_tickets() {
+    for case in ["peer", "target", "revision", "outage", "recovery"] {
+        let spec = fixture().to_string();
+        let (mi, catalog) = lamp(&spec).await;
+        let action = request(&view(&mi, &catalog).await);
+        let missing = "dummy.light.missing";
+        if matches!(case, "outage" | "recovery") {
+            mi.transport.append_response(response(503, ""));
+            assert!(catalog
+                .inspect(&mi.transport, missing, None, true)
+                .await
+                .is_err());
+        }
+        if case != "outage" {
+            let index = if case == "revision" {
+                INDEX.replace("1720000000", "1720000001")
+            } else {
+                INDEX.to_owned()
+            };
+            mi.transport.append_response(response(200, &index));
+            let model = if case == "target" {
+                mi.transport.append_response(response(200, &spec));
+                MODEL
+            } else {
+                missing
+            };
+            catalog
+                .inspect(&mi.transport, model, None, true)
+                .await
+                .unwrap();
+        }
+        let before = mi.transport.count();
+        if case == "peer" {
+            mi.transport.append_response(response(200, ACK));
+            assert_eq!(run(&mi, &catalog, &action).await["kind"], "Acknowledged");
+        }
+        assert_eq!(run(&mi, &catalog, &action).await["kind"], "Stale", "{case}");
+        assert_eq!(
+            mi.transport.finish().len(),
+            before + usize::from(case == "peer")
+        );
+    }
+}
+
+#[tokio::test]
+async fn identical_refresh_never_extends_an_existing_registry_deadline() {
+    let (mi, mut catalog) = lamp(&fixture().to_string()).await;
+    let start = 1_800_000_000;
+    let expiry = start + 7 * 24 * 3600;
+    catalog.clock = Some(start);
+    catalog.lookup(&mi.transport, MODEL, None).await.unwrap();
+    catalog.clock = Some(expiry - 1);
+    let action = request(&view(&mi, &catalog).await);
+    mi.transport.append_response(response(200, INDEX));
+    catalog
+        .inspect(&mi.transport, "dummy.light.missing", None, true)
+        .await
+        .unwrap();
+    catalog.clock = Some(expiry);
+    assert_eq!(run(&mi, &catalog, &action).await["kind"], "Stale");
+    mi.transport.finish();
+}
+
+#[tokio::test]
+async fn thirty_third_model_preserves_an_active_action_and_reuses_verified_specs() {
+    let mut index: Value = serde_json::from_str(INDEX).unwrap();
+    let mut devices = vec![device("d1", "Lamp", MODEL, true)];
+    let mut peers = Vec::new();
+    for i in 0..32 {
+        let model = format!("dummy.light.peer{i}");
+        let urn = URN.replace("dummy-demo", &format!("dummy-peer{i}"));
+        let did = format!("peer{i}");
+        index["instances"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"model":model,"version":10,"type":urn}));
+        devices.push(device(&did, "Peer", &model, true));
+        peers.push((
+            ReadTarget {
+                did,
+                model,
+                spec_type: None,
+            },
+            urn,
+        ));
+    }
+    let mi = authenticated(vec![
+        inventory(devices),
+        response(200, &index.to_string()),
+        response(200, &fixture().to_string()),
+    ]);
+    mi.get_devices(None, Some("ru")).await.unwrap();
+    let catalog = Catalog::default();
+    let action = request(&view(&mi, &catalog).await);
+    for (i, (peer, urn)) in peers.iter().enumerate() {
+        let spec = fixture()
+            .to_string()
+            .replace("dummy-demo", &format!("dummy-peer{i}"));
+        assert!(spec.contains(urn));
+        mi.transport.append_response(response(200, &spec));
+        mi.transport
+            .append_response(response(200, &RESULT.replace("d1", &peer.did)));
+        let report = mi
+            .read_properties(&catalog, "ru", peer, false, || true)
+            .await
+            .unwrap();
+        assert!(request(&serde_json::to_value(report).unwrap())["ticket"].is_string());
+    }
+    let before = mi.transport.count();
+    mi.transport.append_response(response(200, ACK));
+    assert_eq!(run(&mi, &catalog, &action).await["kind"], "Acknowledged");
+    assert_eq!(run(&mi, &catalog, &action).await["kind"], "Stale");
+    let fresh = request(&view(&mi, &catalog).await);
+    assert_eq!(mi.transport.count(), before + 2);
+    catalog.clear().await;
+    assert_eq!(run(&mi, &catalog, &fresh).await["kind"], "Stale");
+    mi.transport.finish();
+}

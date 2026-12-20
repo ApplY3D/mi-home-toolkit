@@ -1854,3 +1854,27 @@ async fn registry_outage_does_not_extend_the_local_spec_lifetime() {
         .is_none());
     transport.finish();
 }
+
+#[tokio::test]
+async fn cancelled_spec_refresh_retires_the_target_even_with_an_identical_index() {
+    let transport = Staggered(ScriptedTransport::new(vec![
+        response(200, INDEX),
+        response(200, SPEC),
+        response(200, INDEX),
+        response(200, SPEC),
+    ]));
+    let catalog = FakeStore::default().open(0);
+    let target = local_lamp();
+    let plan = catalog
+        .local_plan(&transport, &target, false, true)
+        .await
+        .unwrap();
+    assert!(plan.current(&catalog, &target));
+    tokio::select! {
+        biased;
+        _ = catalog.inspect(&transport, MODEL, None, true) => panic!("spec already returned"),
+        _ = std::future::ready(()) => assert!(!plan.current(&catalog, &target)),
+    }
+    assert!(!plan.current(&catalog, &target));
+    assert_eq!(transport.0.finish().len(), 4);
+}
