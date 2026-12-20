@@ -10,12 +10,10 @@ import type { DeviceControls } from './device-controls'
     @let card = controls();
     @let lan = card.lan();
     <div class="lan-row relative">
-      <span>Yeelight LAN control<small class="block">via Xiaomi Cloud</small></span>
-      @if (info()) {
-        <app-help-tip class="z-10 -mx-2" label="About LAN control" tipId="device-lan-tip">
-          {{ explanation }}
-        </app-help-tip>
-      }
+      <span>Yeelight LAN control</span>
+      <app-help-tip class="z-10 -mx-2" label="About Yeelight LAN control" [tipId]="tipId">
+        {{ explanation }}
+      </app-help-tip>
       @if (
         lan &&
         lan.kind === 'Available' &&
@@ -26,7 +24,7 @@ import type { DeviceControls } from './device-controls'
           type="button"
           class="flex min-h-[44px] grow items-center justify-end gap-2 before:absolute before:inset-0"
           role="switch"
-          [attr.aria-label]="'LAN control · ' + card.device.name"
+          [attr.aria-label]="'Yeelight LAN control · ' + card.device.name"
           [attr.aria-description]="explanation"
           [attr.aria-checked]="lan.enabled"
           [attr.aria-disabled]="card.busy() || card.checkingLan()"
@@ -60,7 +58,8 @@ import type { DeviceControls } from './device-controls'
 })
 export class LanControlComponent {
   controls = input.required<DeviceControls>()
-  info = input(false)
+  private static nextTip = 0
+  readonly tipId = `device-lan-tip-${LanControlComponent.nextTip++}`
   readonly explanation =
-    'Lets Yeelight apps on your local network control this light without a password. This switch doesn’t affect miIO.'
+    'This Yeelight setting uses Xiaomi Cloud. Turning it on lets apps on your local network control this light without a password. The toolkit uses Xiaomi miIO for local commands.'
 }

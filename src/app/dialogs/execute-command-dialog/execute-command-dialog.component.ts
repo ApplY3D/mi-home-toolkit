@@ -211,7 +211,7 @@ export class ExecuteCommandDialogComponent {
     const device = this.device()
     if (!device || isGroup(device)) return null
     if (device.lanControl)
-      return { method: 'get_prop', params: '["lan_ctrl"]', label: 'Read LAN control' }
+      return { method: 'get_prop', params: '["lan_ctrl"]', label: 'Read Yeelight LAN control' }
     const service = this.services()?.find((s) => s.properties.length)
     if (!service) return null
     const row = service.properties[0]

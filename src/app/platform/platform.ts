@@ -2,12 +2,19 @@
 import { Channel, invoke } from '@tauri-apps/api/core'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { open } from '@tauri-apps/plugin-shell'
+import { releaseUrl } from './release'
 import { specUrl } from './spec-url'
 import type { Platform } from './types'
 
 export const platform: Platform = {
   supportsSavedAccounts: true,
   supportsLocalLights: true,
+
+  async openRelease(tag) {
+    const url = releaseUrl(tag)
+    if (!url) throw new Error('Invalid release')
+    await open(url)
+  },
 
   async openSpec(model) {
     const url = specUrl(model)

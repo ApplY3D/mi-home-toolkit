@@ -90,10 +90,10 @@
         </button>
       }
     </div>
-    @if (showLan) {
+    @if (lanEnabled !== undefined) {
       <div class="lan-row -mt-1 -mb-1.5 border-t border-base-content/10" aria-hidden="true">
-        <span class="grow">LAN control</span>
-        <span class="device-switch"></span>
+        <span class="grow">Yeelight LAN control</span>
+        <span class="device-switch" [class.enabled]="lanEnabled"></span>
       </div>
     }
   </div>

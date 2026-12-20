@@ -3,14 +3,26 @@
   class="modal not-open:hidden"
   aria-labelledby="lan-title"
   app-dialog
-  [visible]="true"
+  [visible]="!pickingServer()"
   (onEscapeClick)="close()"
-  (close)="!dialog.open && close(false, true)"
+  (close)="!dialog.open && !pickingServer() && close(false, true)"
   (keydown)="(!$event.repeat || $event.key !== 'Enter')"
 >
   <div class="modal-box">
     <div class="sheet-head">
-      <app-icon class="sheet-icon" icon="lan" />
+      @if (fromSettings()) {
+        <button
+          type="button"
+          class="icon-button"
+          title="Back"
+          [disabled]="setup()?.working()"
+          (click)="close(true)"
+        >
+          <app-chevron class="rotate-90" /><span class="sr-only">Back</span>
+        </button>
+      } @else {
+        <app-icon class="sheet-icon" icon="lan" />
+      }
       <h2 id="lan-title" tabindex="-1" autofocus>
         Yeelight LAN control
         <small>via Xiaomi Cloud ·
@@ -22,7 +34,7 @@
           }
         </small>
       </h2>
-      <app-help-tip label="What LAN control does" tipId="lan-tip">
+      <app-help-tip label="What Yeelight LAN control does" tipId="lan-tip">
         Lets apps on the same network control these lights directly, without a password.
       </app-help-tip>
     </div>
@@ -200,8 +212,18 @@
 
       <footer class="sheet-actions">
         @if (!s.supported) {
-          <button type="button" class="btn" (click)="close()">Close</button>
-          <button type="button" class="btn btn-primary" (click)="close(true)">Change server</button>
+          @if (!fromSettings()) {
+            <button type="button" class="btn" (click)="close()">Close</button>
+          }
+          <button
+            #serverButton
+            type="button"
+            class="btn btn-primary"
+            aria-haspopup="dialog"
+            (click)="server.emit()"
+          >
+            Change server
+          </button>
         } @else if (s.working()) {
           <button
             type="button"
@@ -219,7 +241,9 @@
           }
           <button type="button" class="btn btn-primary" (click)="close()">Done</button>
         } @else if (off.length) {
-          <button type="button" class="btn" (click)="close()">Not now</button>
+          @if (!fromSettings()) {
+            <button type="button" class="btn" (click)="close()">Not now</button>
+          }
           <button
             type="button"
             class="btn btn-primary"

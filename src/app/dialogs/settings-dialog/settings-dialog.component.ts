@@ -1,20 +1,25 @@
 import {
+  afterRenderEffect,
   ChangeDetectionStrategy,
   Component,
   DestroyRef,
   effect,
+  ElementRef,
   inject,
   input,
   model,
   output,
   signal,
+  viewChild,
 } from '@angular/core'
 import { version } from '../../../../package.json'
 import { AuthService } from '../../auth.service'
 import { ReadQueue } from '../../card/read-queue'
+import { YeelightCards } from '../../card/yeelight-cards'
 import { command } from '../../command'
 import { ChevronComponent, IconComponent } from '../../icon/icon.component'
 import { platform } from '../../platform/platform'
+import { checkRelease, type ReleaseResult } from '../../platform/release'
 import { DialogDirective } from '../dialog.directive'
 
 export function formatBytes(bytes: number) {
@@ -80,9 +85,47 @@ export function formatBytes(bytes: number) {
           </div>
         }
         @if (offersSetup()) {
+          <div>
+            <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
+              <span id="yeelight-title">Show Yeelight LAN control on cards</span>
+              <div
+                role="group"
+                class="choice-row"
+                aria-labelledby="yeelight-title"
+                aria-describedby="yeelight-note"
+              >
+                @for (choice of yeelight.choices; track choice) {
+                  <button
+                    type="button"
+                    class="btn btn-sm rounded-full px-2"
+                    [class]="yeelight.value() === choice ? 'btn-primary' : 'btn-ghost'"
+                    [attr.aria-pressed]="yeelight.value() === choice"
+                    (click)="yeelight.choose(choice)"
+                  >
+                    {{ choice }}
+                  </button>
+                }
+              </div>
+            </div>
+            <p id="yeelight-note" class="secondary mt-1.5">
+              @if (auth.lanOnly()) {
+                Choose Auto to use Yeelight LAN control.
+              } @else if (yeelight.value() === 'When disabled') {
+                Show the switch only when Yeelight LAN control is off.
+              } @else {
+                The switch stays available in Device info.
+              }
+            </p>
+            @if (yeelight.unsaved()) {
+              <p role="alert" class="mt-1.5">
+                Couldn’t save. This choice lasts until you close the app.
+              </p>
+            }
+          </div>
           <div class="device-links">
             <button
               type="button"
+              #setupButton
               aria-haspopup="dialog"
               [attr.aria-disabled]="cannotSetUp()"
               [class.opacity-70]="cannotSetUp()"
@@ -90,12 +133,12 @@ export function formatBytes(bytes: number) {
             >
               <app-icon class="size-[20px]" icon="lan" />
               <span
-                >Set up LAN control<small>{{
+                >Set up Yeelight LAN control<small>{{
                   auth.lanOnly()
                     ? 'Uses Xiaomi Cloud. Choose Auto first.'
                     : setupBlocked()()
                       ? 'Available once devices finish updating.'
-                      : 'Yeelight LAN control via Xiaomi Cloud.'
+                      : 'Uses Xiaomi Cloud.'
                 }}</small></span
               >
               <app-chevron class="-rotate-90" />
@@ -103,7 +146,7 @@ export function formatBytes(bytes: number) {
           </div>
         }
         <div>
-          <div class="flex items-center justify-between gap-3">
+          <div class="flex flex-wrap items-center justify-between gap-3">
             <span role="status">
               Cache
               <span class="ml-1 tabular-nums text-base-content/75">{{ label() }}</span>
@@ -128,7 +171,56 @@ export function formatBytes(bytes: number) {
             <p role="alert" class="mt-1.5">Could not clear the cache. Try again.</p>
           }
         </div>
-        <p class="secondary">Mi Home Toolkit v{{ version }}</p>
+        @let result = release();
+        <div #status role="status" tabindex="-1" class="secondary">
+          <div class="flex items-center justify-between gap-x-2">
+            <span>Mi Home Toolkit v{{ version }}</span>
+            @if (result === 'current' || result === 'ahead') {
+              <span class="flex min-h-11 w-28 items-center justify-end text-end">
+                {{ result === 'current' ? 'Latest' : 'Ahead of stable' }}
+              </span>
+            } @else if (!result || result === 'checking' || result === 'unavailable') {
+              <button
+                #checkButton
+                type="button"
+                class="link min-h-11 w-28 text-end text-primary"
+                title="Check GitHub for a new stable release"
+                [attr.aria-disabled]="result === 'checking'"
+                (click)="check(checkButton, status)"
+              >
+                {{ result === 'checking' ? 'Checking GitHub…' : 'Check for updates' }}
+              </button>
+            }
+          </div>
+          <div>
+            @if (result === 'unavailable') {
+              Couldn’t check GitHub. Try again later.
+            } @else if (result && typeof result === 'object') {
+              {{ result.tag }} is available.
+              @if (openRelease) {
+                <button
+                  type="button"
+                  class="link min-h-11 text-primary"
+                  (click)="showRelease(result.tag)"
+                >
+                  View on GitHub ↗
+                </button>
+                @if (openFailed()) {
+                  Couldn’t open GitHub.
+                }
+              } @else {
+                <a
+                  class="link text-primary"
+                  [href]="result.url"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  View on GitHub ↗
+                </a>
+              }
+            }
+          </div>
+        </div>
       </div>
     </dialog>
   `,
@@ -137,7 +229,12 @@ export function formatBytes(bytes: number) {
 })
 export class SettingsDialogComponent {
   readonly version = version
+  release = signal<ReleaseResult | 'checking' | null>(null)
+  openRelease = platform.openRelease
+  openFailed = signal(false)
+
   auth = inject(AuthService)
+  yeelight = inject(YeelightCards)
   desktop = platform.supportsLocalLights
   visible = model(false)
   // Some listed light has the setting that the batch setup turns on.
@@ -145,6 +242,9 @@ export class SettingsDialogComponent {
   // Read again at the click, which can come before the next render.
   setupBlocked = input<() => boolean>(() => false)
   setup = output()
+  setupOpen = input(false)
+  private setupButton = viewChild<ElementRef<HTMLButtonElement>>('setupButton')
+  private setupScroll?: number
   // Controls based on the removed data no longer work.
   cleared = output()
 
@@ -159,8 +259,20 @@ export class SettingsDialogComponent {
   problem = signal('')
 
   constructor() {
+    afterRenderEffect(() => {
+      if (this.setupOpen() || this.setupScroll === undefined) return
+      if (this.visible()) {
+        const button = this.setupButton()?.nativeElement
+        const sheet = button?.closest('.modal-box')
+        if (sheet) sheet.scrollTop = this.setupScroll
+        button?.focus()
+      }
+      this.setupScroll = undefined
+    })
     effect(() => {
+      if (this.setupOpen()) return
       if (!this.visible()) {
+        if (this.release() === 'current' || this.release() === 'ahead') this.release.set(null)
         this.measurement++
         this.failed.set(false)
         this.size.set(undefined)
@@ -171,6 +283,19 @@ export class SettingsDialogComponent {
       // Keep the last measurement on screen while checking for a refill.
       void this.measure(this.queue.settledReads())
     })
+  }
+
+  async check(button: HTMLButtonElement, status: HTMLElement) {
+    if (this.release() && this.release() !== 'unavailable') return
+    this.release.set('checking')
+    const result = await checkRelease(this.version)
+    if (result !== 'unavailable' && document.activeElement === button) status.focus()
+    this.release.set(result)
+  }
+
+  async showRelease(tag: string) {
+    this.openFailed.set(false)
+    await this.openRelease?.(tag).catch(() => this.openFailed.set(true))
   }
 
   private async measure(reads: number) {
@@ -194,7 +319,8 @@ export class SettingsDialogComponent {
 
   // Close first, so focus is back on the page before setup takes it.
   openSetup(dialog: HTMLDialogElement) {
-    if (this.cannotSetUp()) return
+    if (!dialog.open || this.cannotSetUp()) return
+    this.setupScroll = dialog.querySelector('.modal-box')?.scrollTop ?? 0
     dialog.close()
     this.visible.set(false)
     this.setup.emit()

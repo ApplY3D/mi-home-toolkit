@@ -26,6 +26,7 @@ import { Layouts, type Scope } from './layouts'
 import { PropertyControlComponent } from './property-control.component'
 import { ShortcutOrderComponent } from './shortcut-order.component'
 import { identity, ReadQueue } from './read-queue'
+import { YeelightCards } from './yeelight-cards'
 
 @Component({
   selector: 'app-device',
@@ -51,6 +52,7 @@ import { identity, ReadQueue } from './read-queue'
 export class DeviceComponent {
   private mi = inject(MiService)
   private layouts = inject(Layouts)
+  private yeelight = inject(YeelightCards)
   private queue = inject(ReadQueue)
   private destroy = inject(DestroyRef)
   private host = inject<ElementRef<HTMLElement>>(ElementRef)
@@ -156,6 +158,7 @@ export class DeviceComponent {
       this.reviewing,
       notice,
       this.offlineCheck(),
+      this.yeelight,
       () =>
         !this.destroy.destroyed &&
         this.currentDevice() === device &&
@@ -180,6 +183,12 @@ export class DeviceComponent {
       const card = this.controls()
       const revision = this.mi.auth.session()?.revision
       untracked(() => card?.revisionChanged(revision))
+    })
+    afterRenderEffect(() => {
+      const card = this.controls()
+      if (!card?.hasLan) return
+      this.yeelight.value()
+      untracked(() => card.updateLanVisibility())
     })
     // A miss applies to one offline period. Even a hidden card can come
     // back online in the list. Keep unused retries without granting new ones.

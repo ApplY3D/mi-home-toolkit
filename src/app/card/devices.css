@@ -201,6 +201,10 @@ button.device-opener:hover .device-name {
 .device-card .lan-row {
   color: var(--muted);
 }
+.device-card .lan-row [role='tooltip'] {
+  top: auto;
+  bottom: 100%;
+}
 .device-card .lan-row::before {
   content: '';
   flex: none;

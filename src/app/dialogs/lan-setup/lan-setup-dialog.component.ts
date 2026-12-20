@@ -89,7 +89,11 @@ export class LanSetupDialogComponent {
   auth = inject(AuthService)
   country = computed(() => this.auth.countryName(this.auth.session()?.country ?? ''))
   inventory = input.required<() => Entry[]>()
+  fromSettings = input(false)
+  pickingServer = input(false)
+  server = output()
   closed = output<boolean>()
+  private serverButton = viewChild<ElementRef<HTMLButtonElement>>('serverButton')
   setup = signal<LanSetup | null>(null)
 
   // Renewal rotates references even when setup still shows the same lights.
@@ -117,6 +121,14 @@ export class LanSetupDialogComponent {
   })
 
   constructor() {
+    let returning = false
+    afterRenderEffect(() => {
+      if (this.pickingServer()) returning = true
+      else if (returning) {
+        returning = false
+        this.serverButton()?.nativeElement.focus()
+      }
+    })
     inject(DestroyRef).onDestroy(() => this.setup()?.dispose())
     afterRenderEffect(() => {
       // Wait until new cards have received their inputs. Keep the rendered
@@ -146,12 +158,12 @@ export class LanSetupDialogComponent {
     })
   }
 
-  close(changeServer = false, forced = false) {
+  close(back = false, forced = false) {
     const setup = this.setup()
     if (this.closing || (setup?.working() && !forced)) return
     this.closing = true
     setup?.dispose()
     this.dialog().nativeElement.close()
-    this.closed.emit(changeServer)
+    this.closed.emit(back && this.fromSettings())
   }
 }
