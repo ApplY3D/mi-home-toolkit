@@ -1,5 +1,8 @@
 import type { MiService } from '../mi.service'
 
+// Start renewal while a visible card can still respond. Keep lifetime
+// aligned with CONTROL_TTL and the classic LAN LIFETIME.
+// See [limits](../../../docs/limits.md#freshness-and-gestures).
 export const renewBefore = 30_000
 const lifetime = 5 * 60_000
 

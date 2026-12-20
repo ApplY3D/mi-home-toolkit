@@ -86,7 +86,34 @@ node scripts/miot-specs.mjs update --skip chuangmi.gateway.ipc011
 
 The updater sorts substituted JSON bytes, breaking ties by model, then packs
 512 definitions per full shard. To rebuild offline in a disposable copy, use
-[the saved index and cached originals](../../README.md#refresh-public-miot-specifications)
+[the saved index and cached originals](#refresh-public-miot-specifications)
 with `update --index FILE --cache DIR` and the same skip flag. Compare the
 payloads and manifest using the same Node and Brotli versions. This guide
 stays outside the manifest and the app.
+
+## Refresh public MIoT specifications
+
+Use the [project's Node.js version](../../package.json). Run one updater
+at a time. The update command above fetches the released index once.
+It reuses verified shard entries or plain JSON with SHA-256 sidecars in
+`../mi-home-spec-cache` (override with `--cache DIR`). Use `--index FILE`
+with a saved plain registry to stay offline. A cache miss then fails.
+
+The registry identifies a release by model, version, full type and
+timestamp. It supplies no body checksum. Use `--refresh MODEL` to check a
+body again when the metadata is unchanged. Omit `--skip` to retry the
+malformed response on update or require full coverage on verification.
+The updater refuses to skip a changed or previously available release.
+
+Requests run serially at least three seconds apart with a 30-second
+timeout and up to two retries for transient failures. A long Retry-After
+stops the update. The updater checks sizes, hashes, single-line UTF-8 JSON,
+device identity and service structure before swapping directories.
+The app's parser still decides which definitions are usable.
+
+After an interruption between renames, the next update restores
+`specs/miot.previous`. Restore damaged manifest, index or routing files
+from Git before retrying. Review the diff and commit only the compressed
+files and metadata here. Keep the plain cache outside the repository.
+The updater preserves this guide and can reuse format 1 catalog bodies.
+See [catalog limits](../../docs/limits.md#catalog) for runtime checks.

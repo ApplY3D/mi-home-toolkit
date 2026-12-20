@@ -31,6 +31,9 @@ use tokio::{
 use uuid::Uuid;
 use wire::{Mode, State, PROPS};
 const LIFETIME: Duration = Duration::from_secs(5 * 60);
+// The receive timeout bounds one reply. All calls after hello share a
+// five-second window, including preflight and readback.
+// See [limits](../../../docs/limits.md#lan-reads).
 const WAIT: Duration = Duration::from_millis(850);
 const RETRY: Duration = Duration::from_secs(10);
 

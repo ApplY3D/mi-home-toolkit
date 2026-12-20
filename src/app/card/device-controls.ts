@@ -85,6 +85,8 @@ type Choice = {
   stamp: GrantStamp
 }
 
+// Expiring a pending display cannot cancel a command already sent.
+// See [limits](../../../docs/limits.md#freshness-and-gestures).
 // Cloud reads can trail an acknowledged write by seconds. Confirm with at
 // most this many reads, waiting before each one. Never resend.
 export const confirmations = [1500, 3000]

@@ -82,6 +82,8 @@ impl Default for Inventory {
     fn default() -> Self {
         Self {
             list: Mutex::default(),
+            // Bound whole cloud reads even when callers bypass the card queue.
+            // See [limits](../../../../docs/limits.md#cloud-reads-and-concurrency).
             permits: Semaphore::new(4),
             active: Mutex::default(),
         }
