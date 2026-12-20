@@ -254,16 +254,17 @@ async fn local_preflight_matches_keys_target_and_peers_even_without_control_meta
     ));
     let mut fresh = decode(reports()).unwrap();
     fresh.reverse();
-    assert!(view.unchanged(&fresh));
+    change.value = json!(46);
+    assert!(view.unchanged(&fresh, &change));
     fresh[0].siid = 99;
-    assert!(!view.unchanged(&fresh));
+    assert!(!view.unchanged(&fresh, &change));
     for (i, value) in [json!(7), json!(0), json!(46), json!(false), json!(false)]
         .into_iter()
         .enumerate()
     {
         let mut rows = reports();
         rows[i]["value"] = value;
-        assert!(!view.unchanged(&decode(rows.clone()).unwrap()));
+        assert!(!view.unchanged(&decode(rows.clone()).unwrap(), &change));
         rows.remove(i);
         assert!(decode(rows).is_none());
     }
@@ -408,10 +409,9 @@ async fn display_units_require_a_discrete_list_and_measurements_do_not_gate_them
     assert_eq!(rows["services"][0]["properties"][0]["hint"], "Measurement");
     let unit = &rows["services"][1]["properties"][0];
     assert_eq!(unit["hint"], "TemperatureUnit");
-    assert!(view
-        .validate(&catalog, &request(&t, 10, unit, json!(9)))
-        .is_ok());
-    assert!(view.unchanged(&decode(540)));
+    let change = request(&t, 10, unit, json!(9));
+    assert!(view.validate(&catalog, &change).is_ok());
+    assert!(view.unchanged(&decode(540), &change));
     mi.transport.finish();
 
     for bad in ["celsius", "Fahre\u{200b}nheit", " "] {
@@ -768,11 +768,10 @@ async fn local_mode_is_required_even_when_read_only_and_late_in_the_spec() {
     let report = serde_json::to_value(read).unwrap();
     let target = &report["services"][0]["properties"][0];
     assert_eq!(target["piid"], 3);
-    assert!(view
-        .validate(&catalog, &request(&t, 6, target, json!(46)))
-        .is_ok());
-    assert!(!view.unchanged(&decode(Some(1))));
-    assert!(!view.unchanged(&decode(None)));
+    let change = request(&t, 6, target, json!(46));
+    assert!(view.validate(&catalog, &change).is_ok());
+    assert!(!view.unchanged(&decode(Some(1)), &change));
+    assert!(!view.unchanged(&decode(None), &change));
     let (partial, _) = plan.issue(&catalog, &t, decode(None)).unwrap();
     assert!(!serde_json::to_value(partial)
         .unwrap()
@@ -897,7 +896,6 @@ async fn panel_keeps_private_opaque_and_ambiguous_values_in_diagnostics() {
         json!({"type":"urn:miot-spec-v2:property:on:00000A02"}),
         json!({"type":"urn:miot-spec-v2:property:rfid-tag:00000A02"}),
         json!({"description":"Serial number"}),
-        json!({"type":"urn:miot-spec-v2:property:state:00000A02:other:1"}),
         json!({"description":"Temp\u{202e}erature"}),
         json!({"description":"<script>"}),
         json!({"unit":"\u{200b}hours"}),
@@ -932,4 +930,344 @@ async fn panel_keeps_private_opaque_and_ambiguous_values_in_diagnostics() {
     assert_eq!(p.last().unwrap()["detail"], "ReadOnly");
     assert!(p[..p.len() - 1].iter().all(|r| r.get("detail").is_none()));
     mi.transport.finish();
+}
+
+fn settings() -> Value {
+    serde_json::from_str(include_str!("settings.json")).unwrap()
+}
+
+fn station() -> Vec<Value> {
+    vec![
+        row(71, 29, json!(9)),
+        row(71, 37, json!(10)),
+        row(71, 6, json!(true)),
+        row(19, 17, json!(false)),
+        row(71, 4, json!(true)),
+        row(19, 4, json!(25)),
+    ]
+}
+
+#[tokio::test]
+async fn settings_preflight_only_the_exact_target_and_peers_then_consume_the_view() {
+    for (siid, piid, value, peer) in [
+        (71, 4, json!(false), Some(6)),
+        (71, 29, json!(2), Some(6)),
+        (71, 37, json!(13), Some(6)),
+        (19, 4, json!(30), Some(17)),
+    ] {
+        let (mi, catalog, t) = fixture(&settings()).await;
+        let rows = station();
+        let services = report(&mi, &catalog, &t, &rows).await;
+        let target = &services
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["siid"] == siid)
+            .unwrap()["properties"];
+        let p = target
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["piid"] == piid)
+            .unwrap();
+        assert_eq!(p["control"]["setting"], true);
+        let change = request(&t, siid, p, value.clone());
+        let write = |c| mi.set_property(&catalog, "ru", c, || true);
+        let other = request(&t, if siid == 71 { 19 } else { 71 }, p, value.clone());
+        assert!(matches!(write(&other).await, Ok(WriteResult::Stale)));
+        let fresh = rows
+            .iter()
+            .filter(|r| {
+                r["siid"] == siid && (r["piid"] == piid || peer.is_some_and(|id| r["piid"] == id))
+            })
+            .collect::<Vec<_>>();
+        for result in [
+            json!(fresh),
+            json!([{"did":"d1","siid":siid,"piid":piid,"code":0}]),
+            json!([row(siid, piid, value.clone())]),
+        ] {
+            mi.transport.append_response(response(
+                200,
+                &json!({"code":0,"result":result}).to_string(),
+            ));
+        }
+        let result = serde_json::to_value(write(&change).await.unwrap()).unwrap();
+        assert_eq!(result["check"]["kind"], "Matched");
+        assert!(result["check"].get("ticket").is_none());
+        assert!(matches!(write(&change).await, Ok(WriteResult::Stale)));
+        let requests = mi.transport.finish();
+        assert_eq!(requests.len(), 7);
+        let keys = peer
+            .into_iter()
+            .chain([piid])
+            .map(|id| json!({"did":"d1","siid":siid,"piid":id}))
+            .collect::<Vec<_>>();
+        assert_request(
+            &mi,
+            &requests[4],
+            "/miotspec/prop/get",
+            json!({"datasource":1,"params":keys}),
+        );
+        assert_request(
+            &mi,
+            &requests[5],
+            "/miotspec/prop/set",
+            json!({"params":[{"did":"d1","siid":siid,"piid":piid,"value":value}]}),
+        );
+    }
+}
+
+#[tokio::test]
+async fn setting_requires_a_complete_stable_report() {
+    for fresh in [
+        vec![row(19, 4, json!(25))],
+        vec![row(19, 4, json!(25)), row(19, 17, json!(true))],
+        vec![row(19, 4, json!(35)), row(19, 17, json!(false))],
+        vec![row(19, 4, json!(25)), row(19, 4, json!(25))],
+        vec![row(19, 4, json!(25)), row(71, 17, json!(false))],
+    ] {
+        let (mi, catalog, t) = fixture(&settings()).await;
+        let services = report(&mi, &catalog, &t, &station()).await;
+        let change = request(&t, 19, &services[0]["properties"][0], json!(30));
+        mi.transport
+            .append_response(response(200, &json!({"code":0,"result":fresh}).to_string()));
+        assert!(matches!(
+            mi.set_property(&catalog, "ru", &change, || true).await,
+            Ok(WriteResult::Stale)
+        ));
+        assert_eq!(mi.transport.finish().len(), 5);
+    }
+    let (mi, catalog, t) = fixture(&settings()).await;
+    for mut rows in [station()[1..].to_vec(), station()] {
+        if rows.len() == station().len() {
+            rows.push(rows[0].clone());
+        }
+        let services = report(&mi, &catalog, &t, &rows).await;
+        assert!(!services.to_string().contains("ticket"));
+    }
+    for value in [json!(25), json!(26), json!(100), json!("30"), json!(false)] {
+        let services = report(&mi, &catalog, &t, &station()).await;
+        let change = request(&t, 19, &services[0]["properties"][0], value);
+        assert!(matches!(
+            mi.set_property(&catalog, "ru", &change, || true).await,
+            Ok(WriteResult::Invalid)
+        ));
+    }
+    mi.transport.finish();
+}
+
+#[tokio::test]
+async fn settings_require_unambiguous_metadata_and_valid_peers() {
+    let spec = settings().to_string();
+    for (from, to) in [
+        ("miot-spec-v2:service", "vendor-spec:service"),
+        ("miot-spec-v2:property", "vendor-spec:property"),
+    ] {
+        let doc: Value = serde_json::from_str(&spec.replace(from, to)).unwrap();
+        let (mi, catalog, t) = fixture(&doc).await;
+        assert!(!report(&mi, &catalog, &t, &station())
+            .await
+            .to_string()
+            .contains("ticket"));
+        mi.transport.finish();
+    }
+    for (from, to) in [
+        ("on:00000006", "unlock:00000006"),
+        ("on:00000006", "on:00000077"),
+        ("theme:00000A20", "theme:00000A20:other:1"),
+        ("theme:00000A20", "theme:00000008"),
+        ("theme:00000A20", "chime:00000A20"),
+        ("theme:00000A20", "theme:00000A19"),
+        ("亮", "暗"),
+    ] {
+        let (mi, catalog, t) =
+            fixture(&serde_json::from_str(&spec.replace(from, to)).unwrap()).await;
+        let services = report(&mi, &catalog, &t, &station()).await;
+        assert!(services[1]["properties"][1].get("control").is_none());
+        mi.transport.finish();
+    }
+}
+
+#[tokio::test]
+async fn sensitive_joined_and_localized_captions_are_neither_presented_nor_granted() {
+    for label in [
+        "UserID",
+        "DeviceID",
+        "Passwd",
+        "用户ID",
+        "用户密码",
+        "MAC地址",
+        "设备ID",
+        "SSID名称",
+        "序列号",
+        "手机号",
+        "账号",
+        "PinCode",
+    ] {
+        let mut spec = settings();
+        spec["services"][1]["properties"][1]["description"] = json!(label);
+        let (mi, catalog, t) = fixture(&spec).await;
+        let services = report(&mi, &catalog, &t, &station()).await;
+        let p = &services[1]["properties"][1];
+        assert!(p.get("detail").is_none() && p.get("control").is_none());
+        assert!(services[1]["properties"][0].get("control").is_some());
+        mi.transport.finish();
+    }
+}
+
+#[tokio::test]
+async fn specialized_service_does_not_claim_unrelated_settings() {
+    let mut spec = humidifier();
+    spec["services"][0]["properties"]
+        .as_array_mut()
+        .unwrap()
+        .push(settings()["services"][1]["properties"][0].clone());
+    let mut rows = reports();
+    rows.push(row(6, 4, json!(false)));
+    let (mi, catalog, t) = fixture(&spec).await;
+    let services = report(&mi, &catalog, &t, &rows).await;
+    let main = &services[0]["properties"];
+    assert_eq!(main[3]["control"]["setting"], true);
+    assert!(main[1]["control"]["setting"].is_null());
+    let change = request(&t, 6, &main[3], json!(true));
+    mi.transport.append_response(response(
+        200,
+        &json!({"code":0,"result":[row(6,9,json!(false)),row(6,4,json!(false))]}).to_string(),
+    ));
+    assert!(matches!(
+        mi.set_property(&catalog, "ru", &change, || true).await,
+        Ok(WriteResult::Stale)
+    ));
+    assert_eq!(mi.transport.finish().len(), 5);
+}
+
+#[tokio::test]
+async fn only_a_keyed_property_error_can_leave_unrelated_settings_writable() {
+    let (mi, catalog, t) = fixture(&settings()).await;
+    let mut rows = station();
+    let failed = json!({"did":"d1","siid":71,"piid":29,"code":-704220043});
+    for bad in [
+        Value::Null,
+        rows[1].clone(),
+        row(71, 29, json!("9")),
+        json!({"did":"d1","siid":71,"piid":29,"code":-704042011}),
+        json!({"did":"other","siid":71,"piid":29,"code":-704220043}),
+        json!({"did":"d1","siid":71,"piid":99,"code":-704220043}),
+        json!({"did":"d1","siid":71,"piid":29,"code":"-704220043"}),
+        json!({"did":"d1","siid":71,"piid":29,"code":-704220043,"error":true}),
+        json!({"did":"d1","siid":71,"piid":29,"code":-704220043,"value":9}),
+        json!({"did":"d1","siid":71,"piid":29,"code":-9999}),
+    ] {
+        rows[0] = bad;
+        let view = report(&mi, &catalog, &t, &rows).await;
+        assert!(!view.to_string().contains("ticket"), "{view}");
+    }
+    for i in [2, 4] {
+        let mut rows = station();
+        rows[i] = json!({"did":"d1","siid":71,"piid":rows[i]["piid"],"code":-4003});
+        let view = report(&mi, &catalog, &t, &rows).await;
+        assert!(view[1]["properties"][0].get("control").is_none());
+        assert_eq!(view[0]["properties"][0]["control"]["setting"], true);
+    }
+    rows[0] = failed;
+    let view = report(&mi, &catalog, &t, &rows).await;
+    let props = &view[1]["properties"];
+    assert!(props[1].get("control").is_none());
+    let change = request(&t, 71, &props[0], json!(false));
+    for result in [
+        json!([rows[4], rows[2]]),
+        json!([{"did":"d1","siid":71,"piid":4,"code":0}]),
+        json!([row(71, 4, json!(false))]),
+    ] {
+        mi.transport.append_response(response(
+            200,
+            &json!({"code":0,"result":result}).to_string(),
+        ));
+    }
+    let write = || mi.set_property(&catalog, "ru", &change, || true);
+    let result = serde_json::to_value(write().await.unwrap()).unwrap();
+    assert_eq!(result["check"]["kind"], "Matched");
+    assert!(result["check"].get("ticket").is_none());
+    assert!(matches!(write().await, Ok(WriteResult::Stale)));
+    let requests = mi.transport.finish();
+    assert_request(
+        &mi,
+        &requests[requests.len() - 2],
+        "/miotspec/prop/set",
+        json!({"params":[{"did":"d1","siid":71,"piid":4,"value":false}]}),
+    );
+}
+
+#[tokio::test]
+async fn full_width_unitless_codes_remain_readable_without_a_slider() {
+    for (unit, max, step, allowed) in [
+        (None, u32::MAX, 1, false),
+        (Some("none"), u32::MAX, 1, false),
+        (Some("none"), u32::MAX - 1, 1, true),
+        (None, u32::MAX, 5, true),
+        (Some("seconds"), u32::MAX, 1, true),
+    ] {
+        let mut spec = settings();
+        let p = &mut spec["services"][1]["properties"][2];
+        p["format"] = json!("uint32");
+        p["unit"] = json!(unit);
+        p["value-range"] = json!([0, max, step]);
+        let (mi, catalog, t) = fixture(&spec).await;
+        let services = report(&mi, &catalog, &t, &station()).await;
+        let row = &services[1]["properties"][2];
+        assert_eq!(row["state"]["value"], 10);
+        assert_eq!(row.get("control").is_some(), allowed);
+        mi.transport.finish();
+    }
+}
+
+#[tokio::test]
+async fn matched_dimming_retires_generic_and_action_tickets_but_allows_another_dim() {
+    use crate::miot::Invocation;
+    let mut spec = super::actions::fixture();
+    spec["services"].as_array_mut().unwrap().push(json!({
+        "iid":71,"type":"urn:miot-spec-v2:service:palette:00007F91",
+        "properties":[settings()["services"][1]["properties"][0]]
+    }));
+    let (mi, catalog, t) = fixture(&spec).await;
+    let mut rows: Value = serde_json::from_str(RESULT).unwrap();
+    let rows = rows["result"].as_array_mut().unwrap();
+    rows.push(row(71, 4, json!(false)));
+    let view = report(&mi, &catalog, &t, rows).await;
+    let setting = request(&t, 71, &view[2]["properties"][0], json!(true));
+    let light = &view[0];
+    assert_eq!(light["actions"][0]["aiid"], 6);
+    let action = Invocation {
+        target: t.clone(),
+        siid: 2,
+        aiid: 6,
+        ticket: light["actions"][0]["ticket"].as_str().unwrap().into(),
+        inputs: serde_json::from_value(json!([{"piid":3,"value":45},{"piid":2,"value":3}]))
+            .unwrap(),
+    };
+    let mut dim = request(&t, 2, &light["properties"][1], json!(40));
+    for value in [40, 60] {
+        let write = |c| mi.set_property(&catalog, "ru", c, || true);
+        dim.value = json!(value);
+        for result in [
+            json!([{"did":"d1","siid":2,"piid":3,"code":0}]),
+            json!([row(2, 3, json!(value))]),
+        ] {
+            mi.transport.append_response(response(
+                200,
+                &json!({"code":0,"result":result}).to_string(),
+            ));
+        }
+        let result = serde_json::to_value(write(&dim).await.unwrap()).unwrap();
+        assert_eq!(result["check"]["kind"], "Matched");
+        assert!(matches!(write(&dim).await, Ok(WriteResult::Stale)));
+        assert!(matches!(write(&setting).await, Ok(WriteResult::Stale)));
+        let outcome = mi
+            .invoke_action(&catalog, "ru", &action, || true)
+            .await
+            .unwrap();
+        assert_eq!(serde_json::to_value(outcome).unwrap()["kind"], "Stale");
+        dim.ticket = result["check"]["ticket"].as_str().unwrap().into();
+    }
+    assert_eq!(mi.transport.finish().len(), 8);
 }

@@ -23,7 +23,7 @@ import {
 @Component({
   selector: 'app-property-control',
   imports: [TileFaceComponent],
-  host: { class: 'block min-w-0' },
+  host: { class: 'block min-w-0', '[class.opacity-60]': 'settingBlocked()' },
   template: `
     @let property = field();
     @let title = shortcutLabel(property);
@@ -46,7 +46,10 @@ import {
             [attr.aria-label]="label()"
             [attr.aria-checked]="state.value"
             [attr.aria-disabled]="blocked()"
-            (click)="commit(!state.value)"
+            (pointerdown)="pressToggle()"
+            (pointercancel)="pressed = undefined"
+            (keydown)="toggleKey($event)"
+            (click)="toggle(!state.value)"
           >
             @if (powerStyle() || shortcut()) {
               <app-tile-face [field]="property" [disc]="!!powerStyle()" />
@@ -129,7 +132,8 @@ import {
                 #choice
                 class="select w-auto min-w-0 max-w-full"
                 [attr.aria-label]="label()"
-                [disabled]="blocked()"
+                [disabled]="blocked() && !control.setting"
+                [attr.aria-disabled]="blocked()"
                 (pointerdown)="choicePress($event)"
                 (keydown)="choiceKey($event)"
                 (keyup)="releaseChoice($event)"
@@ -200,6 +204,15 @@ import {
         <span class="font-medium">{{ property.text ?? format(property.row) }}</span>
       </div>
     }
+    @if (explainBlock()) {
+      <p role="status" class="secondary">
+        {{
+          card().busy()
+            ? 'Device busy. Try again shortly.'
+            : 'Refresh status to update this setting.'
+        }}
+      </p>
+    }
   `,
 })
 export class PropertyControlComponent {
@@ -211,7 +224,33 @@ export class PropertyControlComponent {
   shortcutLabel = shortcutLabel
   private title = computed(() => shortcutLabel(this.field()))
   card = input.required<DeviceControls>()
-  blocked = computed(() => !!this.field().passive || this.card().locked())
+  settingBlocked = computed(() => this.card().settingBlocked(this.field()))
+  blocked = computed(() => !!this.field().passive || this.card().locked() || this.settingBlocked())
+  explainBlock = linkedSignal({ source: this.settingBlocked, computation: () => false })
+  private unavailable() {
+    if (this.settingBlocked()) this.explainBlock.set(true)
+    return this.blocked()
+  }
+
+  // Keep focus across polls, but bind a press to the report that started it.
+  protected pressed?: Field['reported'] | null
+  pressToggle() {
+    this.pressed = this.field().reported.control?.setting
+      ? this.unavailable()
+        ? null
+        : this.field().reported
+      : undefined
+  }
+  toggleKey(event: KeyboardEvent) {
+    if (event.key !== ' ' && event.key !== 'Enter') return
+    if (event.repeat && this.field().reported.control?.setting) event.preventDefault()
+    else this.pressToggle()
+  }
+  toggle(value: boolean) {
+    const pressed = this.pressed
+    this.pressed = undefined
+    if (pressed === undefined || pressed === this.field().reported) this.commit(value)
+  }
   apply = output<number | boolean>()
   format = format
   rgbHex = rgbHex
@@ -262,7 +301,7 @@ export class PropertyControlComponent {
 
   private begin(key?: string) {
     if (this.gesture?.wheel) this.cancel()
-    if (!this.card().beginEdit(this.cancel)) return
+    if (this.unavailable() || !this.card().beginEdit(this.cancel)) return
     this.gesture?.listeners.abort()
     this.gesture = { field: this.field(), key, listeners: new AbortController() }
     return this.gesture
@@ -308,6 +347,7 @@ export class PropertyControlComponent {
   wheel(event: WheelEvent, slider: HTMLInputElement) {
     const { deltaMode, deltaX, deltaY } = event
     if (
+      this.field().reported.control?.setting ||
       document.activeElement !== slider ||
       !document.hasFocus() ||
       !event.cancelable ||
@@ -398,6 +438,7 @@ export class PropertyControlComponent {
   // Selects open on press. An option belongs to the gesture which opened
   // that menu, even if the field was replaced while the menu was open.
   choicePress(event: PointerEvent) {
+    if (this.unavailable()) return event.preventDefault()
     if (event.target === event.currentTarget && event.isPrimary && event.button === 0) this.begin()
   }
 
@@ -445,6 +486,8 @@ export class PropertyControlComponent {
   }
 
   choiceKey(event: KeyboardEvent) {
+    if (event.key !== 'Tab' && event.key !== 'Escape' && this.unavailable())
+      return event.preventDefault()
     if (event.key === 'Escape') this.cancel()
     else if (
       event.target === event.currentTarget &&
@@ -466,7 +509,7 @@ export class PropertyControlComponent {
       this.cancel()
     }
     if (this.adjustment(event.key)) {
-      if (this.blocked()) return false
+      if (this.unavailable()) return false
       if (!event.repeat) this.begin(event.key)
     }
     return true
@@ -554,7 +597,7 @@ export class PropertyControlComponent {
   // True when the card accepted the value as its pending choice.
   commit(value: number | boolean | string) {
     const { control, state } = this.field().row
-    if (this.blocked() || !control || state.kind !== 'Value') return false
+    if (this.unavailable() || !control || state.kind !== 'Value') return false
     const domain = control.domain
     if (domain.kind === 'Rgb') this.draft.set(value)
     // Two choices can arrive before the next paint.

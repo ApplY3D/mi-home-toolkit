@@ -26,6 +26,8 @@ export type Field = {
   sleepRange?: { min: number; max: number }
   text?: string
   panelOnly?: boolean
+  // Preserve a display hint's card caption beside a panel-only editor.
+  factLabel?: string
 }
 
 const names = {
@@ -328,14 +330,22 @@ function sectionsFor(device: Device, snapshot: Snapshot, painted: Painted) {
         hint !== 'Relay' &&
         ((hint && named.has(hint) && (snapshot.truncated || (multiple && hint !== 'Power'))) ||
           active.some((s) => s !== service && s.properties.some(sameRole)))
+      const setting = row.control?.setting
+      const channel = qualified ? label : ambient && channels.includes(service) ? 'Main' : undefined
       fields.push({
         key,
         ...(key !== published && { published }),
-        label: caption,
+        label: setting ? label + ' · ' + row.label + ' #' + service.siid + '.' + row.piid : caption,
+        ...(setting && { panelOnly: true }),
+        ...(setting &&
+          hint &&
+          hint !== 'Measurement' && {
+            factLabel: channel ? channel + ' ' + caption.toLowerCase() : caption,
+          }),
         service: service.siid,
-        channel: qualified ? label : ambient && channels.includes(service) ? 'Main' : undefined,
+        channel: setting ? undefined : channel,
         unit: suffix(row.unit),
-        hint,
+        hint: setting ? undefined : hint,
         row: painted.get(row) ?? row,
         reported: row,
       })
@@ -457,7 +467,9 @@ export function present(device: Device, data: Snapshot, painted: Painted = new M
     primary[0].row.control?.domain.kind === 'Toggle'
       ? primary[0]
       : undefined
-  const shortcuts = fields.filter((f) => f !== power && (granted(f) || (!group && sleeping(f))))
+  const shortcuts = fields.filter(
+    (f) => f !== power && !f.reported.control?.setting && (granted(f) || (!group && sleeping(f)))
+  )
   const paired = shortcuts.filter((f) => f.hint === 'Brightness' || f.hint === 'Power')
   // Loads are operated in the panel unless the user adds a named shortcut.
   const defaults: Layout = (
@@ -467,10 +479,12 @@ export function present(device: Device, data: Snapshot, painted: Painted = new M
         ? paired
         : [...shortcuts].sort((a, b) => Number(b.hint === 'Rgb') - Number(a.hint === 'Rgb'))
   ).map(({ key }) => ({ key }))
-  const facts = fields.filter(
-    (f) =>
-      !shortcuts.includes(f) && !switches.includes(f) && !f.panelOnly && f.hint !== 'Measurement'
-  )
+  const facts = fields.flatMap((f) => {
+    if (f.factLabel) return [{ ...f, label: f.factLabel, row: f.reported }]
+    if (shortcuts.includes(f) || switches.includes(f) || f.panelOnly || f.hint === 'Measurement')
+      return []
+    return [f]
+  })
   const actions = snapshot.services.filter((s) => s.actions?.some((a) => a.ticket))
   const direct = actions.filter((s) => s.actions?.every(immediate))
   if (!facts.length && !switches.length && !shortcuts.length && !actions.length)

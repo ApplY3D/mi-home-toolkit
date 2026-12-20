@@ -336,7 +336,11 @@ impl Hub {
                     let ticket = format!("local-{}", Uuid::new_v4());
                     tickets.insert(field, ticket.clone());
                     let domain = policy::domain(field)?;
-                    control = Some(Control { ticket, domain });
+                    control = Some(Control {
+                        ticket,
+                        domain,
+                        setting: false,
+                    });
                 }
                 Some(LightReading {
                     field,

@@ -82,6 +82,8 @@ impl Fields {
                     break;
                 }
                 let Some(peers) = policy::domain(spec, target, s.iid, p.iid)
+                    // Secondary settings never displace existing read groups.
+                    .filter(|cap| cap.role != policy::Role::Setting)
                     .and_then(|cap| cap.prerequisites(spec, s, true))
                 else {
                     continue;
@@ -268,8 +270,10 @@ impl Plan {
             return None;
         }
         let wall = catalog.wall_time()?;
-        let state = settings(&services);
-        let batch_failed = state.is_none();
+        let batch_failed = services
+            .iter()
+            .flat_map(|s| &s.properties)
+            .any(|r| !matches!(r.state, ReadingState::Value { .. }));
         let snapshot = if batch_failed {
             if !self.allow_partial {
                 return None;
@@ -277,8 +281,9 @@ impl Plan {
             // A partial report carries no grants or catalog binding.
             Snapshot::lan(wall)
         } else {
-            Snapshot::properties(&self.selection, target, &mut services, wall, true)
+            Snapshot::properties(&self.selection, target, &mut services, wall, true, true)
         };
+        let state = settings(&services);
         let view = View {
             snapshot,
             fields: self.fields.clone(),
@@ -311,18 +316,20 @@ fn settings(services: &[ReadingService]) -> Option<Settings> {
             let ReadingState::Value { value, .. } = &row.state else {
                 return None;
             };
-            if matches!(
-                row.hint,
-                None | Some(
-                    "AirTemperature"
-                        | "Humidity"
-                        | "Battery"
-                        | "Status"
-                        | "Volume"
-                        | "Light"
-                        | "Measurement"
+            if row.control.as_ref().is_some_and(|c| c.setting)
+                || matches!(
+                    row.hint,
+                    None | Some(
+                        "AirTemperature"
+                            | "Humidity"
+                            | "Battery"
+                            | "Status"
+                            | "Volume"
+                            | "Light"
+                            | "Measurement"
+                    )
                 )
-            ) {
+            {
                 continue;
             }
             if state
@@ -352,8 +359,34 @@ impl View {
                 .is_some_and(|s| s.local_eligible(catalog, target))
     }
 
-    pub fn unchanged(&self, services: &[ReadingService]) -> bool {
-        self.fields.matches(services) && settings(services).as_ref() == Some(&self.state)
+    pub fn unchanged(&self, services: &[ReadingService], change: &Change) -> bool {
+        let Some(grant) = self.snapshot.grants.get(&(change.siid, change.piid)) else {
+            return false;
+        };
+        if grant.ticket != change.ticket
+            || self.fields.target != change.target
+            || !self.fields.matches(services)
+        {
+            return false;
+        }
+        // Keep the original appliance checks, but only compare the requested
+        // setting and its own peers. A sibling timer can tick (ZA5 2.10).
+        let mut fresh = HashMap::new();
+        for service in services {
+            for row in &service.properties {
+                let ReadingState::Value { value, .. } = &row.state else {
+                    return false;
+                };
+                fresh.insert((service.siid, row.piid), value);
+            }
+        }
+        self.state
+            .iter()
+            .all(|(key, value)| fresh.get(key) == Some(&value))
+            && grant
+                .preflight
+                .iter()
+                .all(|(piid, value)| fresh.get(&(change.siid, *piid)) == Some(&value))
     }
 
     pub fn validate(
@@ -379,7 +412,8 @@ impl View {
         )
         .ok_or(Stale)?
         .domain;
-        if self.state.get(&(change.siid, change.piid)) != Some(&grant.reported) {
+        if !matches!(grant.preflight.last(), Some((piid, value)) if *piid == change.piid && *value == grant.reported)
+        {
             return Err(Stale);
         }
         if !domain.contains(&change.value) || grant.reported == change.value {

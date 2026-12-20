@@ -113,7 +113,7 @@ impl Hub {
             // automatically repeat the intent against a cached cloud value.
             return (Stale, None);
         };
-        if !previous.unchanged(&fresh) {
+        if !previous.unchanged(&fresh, change) {
             return (Stale, None);
         }
         let params =

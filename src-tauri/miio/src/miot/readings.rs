@@ -26,6 +26,8 @@ pub use yeelight::{LanControl, LightChange, LightField, LightReading};
 
 // Local budgets, not claims about a server limit. Send at most five
 // sequential batches per card, never queue an unbounded set of refreshes.
+// Compare sequential reads in Homebridge. Completeness is local policy.
+// https://github.com/merdok/homebridge-miot/blob/e2be59240bb510b2a5341190a31f6781c2744a5e/lib/protocol/MiotDevice.js#L574-L588
 const BATCH: usize = 14;
 const MAX_PROPERTIES: usize = 5 * BATCH;
 const RESPONSE_LIMIT: usize = 256 * 1024;
@@ -580,6 +582,7 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
         plan.truncate(MAX_PROPERTIES);
         let mut services: Vec<ReadingService> = Vec::new();
         let mut batch_failed = false;
+        let mut complete = true;
         for (i, batch) in plan.chunks(BATCH).enumerate() {
             let Some(spec) = spec else {
                 return Ok(Readings::Stale);
@@ -613,7 +616,7 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
                 }
                 Ok(rows) => rows,
             };
-            append_batch(spec, &mut services, &target.did, batch, rows);
+            complete &= append_batch(spec, &mut services, &target.did, batch, rows);
         }
         let verify_spec = selection.as_ref().is_some_and(|s| !s.verified());
         if !valid() {
@@ -637,7 +640,7 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
                 return Ok(Readings::Stale);
             };
             let mut snapshot = if let Some(selection) = &selection {
-                Snapshot::issue(selection, target, &mut services, now)
+                Snapshot::issue(selection, target, &mut services, now, complete)
             } else {
                 let Some(view) = Snapshot::unmapped(catalog, now) else {
                     return Ok(Readings::Stale);
@@ -787,7 +790,10 @@ fn append_batch(
     did: &str,
     batch: &[(&super::Service, &Property)],
     rows: Vec<Item>,
-) {
+) -> bool {
+    // A complete cloud batch can contain explicit property errors. Every
+    // planned key still needs exactly one well-formed, matching reply.
+    let mut complete = rows.len() == batch.len();
     let mut matches = HashMap::new();
     for item in rows {
         let Item::Property(row) = item else { continue };
@@ -809,7 +815,9 @@ fn append_batch(
             });
         }
         let row = matches.remove(&(s.iid, p.iid)).flatten();
+        let isolated_error = row.as_ref().is_some_and(Row::property_error);
         let state = row.map_or(ReadingState::Unavailable, |v| decode(p, v));
+        complete &= isolated_error || matches!(state, ReadingState::Value { .. });
         let hint = display_hint(spec, s, p);
         services.last_mut().unwrap().properties.push(Reading {
             detail: if hint.is_none() {
@@ -825,6 +833,22 @@ fn append_batch(
             control: None,
             state,
         });
+    }
+    complete
+}
+
+impl Row {
+    fn property_error(&self) -> bool {
+        // Only explicit property failures, never an offline indication,
+        // malformed success, contradictory value or unknown status.
+        self.error.is_null()
+            && self.value.is_null()
+            && (self.message.is_null() || self.message.is_string())
+            && match self.code.as_i64() {
+                Some(-4001 | -4003) => true,
+                Some(code @ -709_999_999..=-700_000_000) => matches!(-code % 1000, 2 | 3 | 13 | 43),
+                _ => false,
+            }
     }
 }
 

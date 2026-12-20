@@ -17,6 +17,7 @@ struct Cloud {
     props: Value,
     // Extended signed property fixtures, ordered by request.
     extra_fields: u32,
+    spec: Option<Value>,
     batches: std::collections::VecDeque<Value>,
     inventory: Vec<Value>,
     down: bool,
@@ -66,6 +67,23 @@ impl Cloud {
             self.catalog_calls += 1;
             if self.catalog_down {
                 return None;
+            }
+            if let Some(spec) = &self.spec {
+                let doc = if request.url.ends_with("/instances") {
+                    let version: u32 = spec["type"]
+                        .as_str()
+                        .unwrap()
+                        .split(':')
+                        .nth(6)
+                        .unwrap()
+                        .parse()
+                        .unwrap();
+                    json!({"instances":[{"model":self.inventory[0]["model"],"type":spec["type"],"version":version}]})
+                } else {
+                    assert!(request.url.ends_with("/instance"));
+                    spec.clone()
+                };
+                return Some(response(&doc.to_string()));
             }
             if self
                 .inventory

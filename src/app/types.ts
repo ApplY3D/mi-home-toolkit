@@ -63,6 +63,8 @@ type ReadingState =
   | { kind: 'Unavailable' | 'Unsupported' | 'Offline' }
 
 export type Control = {
+  // Panel-only setting from the specification.
+  setting?: boolean
   ticket: string
   domain:
     | { kind: 'Toggle' }
