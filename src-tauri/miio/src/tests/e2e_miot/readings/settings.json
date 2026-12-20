@@ -1,0 +1,43 @@
+{
+  "type": "urn:miot-spec-v2:device:station:0000ABCD:example-north:3",
+  "services": [
+    {
+      "iid": 19, "type": "urn:miot-spec-v2:service:speaker:0000781C",
+      "properties": [
+        {
+          "iid": 4, "type": "urn:miot-spec-v2:property:volume:00000013",
+          "format": "uint16", "access": ["read", "write"],
+          "unit": "percentage", "value-range": [5, 95, 5]
+        },
+        {
+          "iid": 17, "type": "urn:miot-spec-v2:property:mute:00000040",
+          "format": "bool", "access": ["read", "write"]
+        }
+      ]
+    },
+    {
+      "iid": 71, "type": "urn:miot-spec-v2:service:palette:00007F91",
+      "properties": [
+        {
+          "iid": 4, "type": "urn:miot-spec-v2:property:chime:00000A19",
+          "format": "bool", "access": ["read", "write"]
+        },
+        {
+          "iid": 29, "type": "urn:miot-spec-v2:property:theme:00000A20",
+          "format": "uint8", "access": ["read", "write"],
+          "value-list": [{"value": 9, "description": "暗"}, {"value": 2, "description": "亮"}]
+        },
+        {
+          "iid": 37, "type": "urn:miot-spec-v2:property:contrast:00000A22",
+          "format": "uint16", "access": ["read", "write"],
+          "unit": "percentage", "value-range": [1, 97, 3]
+        },
+        {
+          "iid": 6, "type": "urn:miot-spec-v2:property:on:00000006",
+          "format": "bool", "access": ["read"]
+        }
+      ]
+    },
+    {"iid": 77, "type": "urn:miot-spec-v2:service:play-control:0000781D"}
+  ]
+}

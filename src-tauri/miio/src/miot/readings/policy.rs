@@ -1,4 +1,4 @@
-//! Standard device + service + property triples only. Compare the published
+//! Specialized roles and generic panel settings. Compare the published
 //! mappings preserved in these device definitions (including private siblings):
 //! https://github.com/merdok/homebridge-miot/blob/db5161206ed2e537369e8a75c68b5b765248ba66/lib/modules/light/devices/yeelink.light.color2.js#L20-L44
 //! https://github.com/merdok/homebridge-miot/blob/db5161206ed2e537369e8a75c68b5b765248ba66/lib/modules/fan/devices/zhimi.fan.za5.js#L20-L57
@@ -130,6 +130,7 @@ pub(super) enum Role {
     Screen,
     Indicator,
     DisplayUnit,
+    Setting,
 }
 
 impl Role {
@@ -180,6 +181,43 @@ impl Capability<'_> {
         local: bool,
     ) -> Option<Vec<Capability<'a>>> {
         let mut peers = vec![];
+        if self.role == Role::Setting {
+            // Never infer power or unmute the service. Even an invalid or
+            // unreadable declaration blocks the dependent adjustment.
+            let on = ("on", "00000006");
+            let mode = ("mode", "00000008");
+            for key in [on, ("mute", "00000040"), mode] {
+                if collides(&self.property.urn, key) {
+                    continue;
+                }
+                if let Some(p) = service.properties.iter().find(|p| collides(&p.urn, key)) {
+                    if standard(&p.urn, spec)? != key || !p.access.iter().any(|a| a == "read") {
+                        return None;
+                    }
+                    distinct_property(service, p, key)?;
+                    let domain = if owns(spec, service, p) {
+                        capability(spec, service, p)?.domain
+                    } else {
+                        panel_domain(spec, service, p, false)?
+                    };
+                    if !matches!(
+                        (key == mode, &domain),
+                        (false, Domain::Toggle) | (true, Domain::Choice { .. })
+                    ) {
+                        return None;
+                    }
+                    peers.push(Capability {
+                        property: p,
+                        role: Role::Setting,
+                        hint: "Setting",
+                        domain,
+                    });
+                } else if key == on && collides(&self.property.urn, ("brightness", "0000000D")) {
+                    return None;
+                }
+            }
+            return Some(peers);
+        }
         if !self.needs_power(service, local) {
             return Some(peers);
         }
@@ -214,6 +252,7 @@ impl Capability<'_> {
                 };
                 if !peer.domain.contains(value)
                     || (collides(&p.urn, ("on", "00000006")) && value != true)
+                    || (collides(&p.urn, ("mute", "00000040")) && value != false)
                 {
                     return None;
                 }
@@ -341,13 +380,107 @@ pub(super) fn domain<'a>(
 ) -> Option<Capability<'a>> {
     let service = spec.services.iter().find(|s| s.iid == siid)?;
     let p = service.properties.iter().find(|p| p.iid == piid)?;
+    if !p.access.iter().any(|a| a == "write") {
+        return None;
+    }
+    // A specialization owns its fields even when validation fails.
+    // Never retry a denied channel, invalid mode or missing dependency.
+    if !owns(spec, service, p) {
+        if target.spec_type.as_ref() != Some(&spec.urn)
+            || super::yeelight::color_bulb(&target.model)
+        {
+            return None;
+        }
+        return setting(spec, service, p);
+    }
     // A newer release for the model may assign different loads to channels.
     // Only an inventory pin identifies the relay layout for this device.
     capability(spec, service, p).filter(|c| {
-        p.access.iter().any(|a| a == "write")
-            && !(c.role == Role::Humidifier && collides(&p.urn, ("mode", "00000008")))
+        !(c.role == Role::Humidifier && collides(&p.urn, ("mode", "00000008")))
             && (c.role != Role::Relay
                 || (target.spec_type.as_ref() == Some(&spec.urn) && distinct_channels(spec)))
+    })
+}
+
+// Match the fields the specialized rules actually handle, including
+// malformed lookalikes. Other properties in these services are independent.
+fn owns(spec: &Specification, s: &Service, p: &Property) -> bool {
+    use Role::*;
+    // The established load and light power checks also reject a conflicting
+    // service identity or an unrecognized channel owner.
+    if collides(&p.urn, ("on", "00000006"))
+        && (collides(&s.urn, ("switch", "0000780C")) || collides(&s.urn, ("light", "00007802")))
+    {
+        return true;
+    }
+    let Some(role) = standard(&s.urn, spec).and_then(|k| Role::resolve(spec, k)) else {
+        return false;
+    };
+    let field = |name, code| collides(&p.urn, (name, code));
+    if role != DisplayUnit && field("on", "00000006") {
+        return true;
+    }
+    match role {
+        Light => field("brightness", "0000000D") || field("color-temperature", "0000000F"),
+        Screen | Indicator => {
+            field("brightness", "0000000D")
+                && (role == Indicator || p.unit.as_deref().unwrap_or("none") != "none")
+        }
+        DisplayUnit => field("temperature-display-unit", "00000116"),
+        Fan | Purifier | Humidifier => {
+            field("fan-level", "00000016")
+                || field("mode", "00000008")
+                || (role == Humidifier && field("target-humidity", "00000022"))
+        }
+        _ => false,
+    }
+}
+
+// Unclaimed standard fields share the panel validator. Never infer an
+// operation from a label, host, icon or display hint.
+fn setting<'a>(spec: &Specification, service: &Service, p: &'a Property) -> Option<Capability<'a>> {
+    let key = standard(&service.urn, spec)?;
+    let prop = standard(&p.urn, spec)?;
+    if !p.access.iter().any(|a| a == "read") {
+        return None;
+    }
+    // A malformed declaration of a known peer cannot be reused as a
+    // different field (including as the target of its own preflight).
+    for peer in [
+        ("on", "00000006"),
+        ("mode", "00000008"),
+        ("mute", "00000040"),
+    ] {
+        if collides(&p.urn, peer) && prop != peer {
+            return None;
+        }
+    }
+    distinct_service(spec, service, key)?;
+    distinct_property(service, p, prop)?;
+    let domain = panel_domain(spec, service, p, true)?;
+    // The full uint32 storage width alone gives no scale (722231.switch.sw3b01 11.3).
+    if p.unit.as_deref().unwrap_or("none") == "none"
+        && matches!(
+            domain,
+            Domain::Range {
+                min: 0,
+                max: u32::MAX,
+                step: 1
+            }
+        )
+    {
+        return None;
+    }
+    if matches!(prop, ("on", "00000006") | ("mute", "00000040"))
+        && !matches!(domain, Domain::Toggle)
+    {
+        return None;
+    }
+    Some(Capability {
+        property: p,
+        role: Role::Setting,
+        hint: "Setting",
+        domain,
     })
 }
 
@@ -480,6 +613,23 @@ pub(super) fn detail(
     let super::ReadingState::Value { value, .. } = state else {
         return None;
     };
+    let domain = panel_domain(spec, s, p, false)?;
+    if !domain.contains(value) {
+        return None;
+    }
+    Some(if !p.access.iter().any(|a| a == "write") {
+        "ReadOnly"
+    } else {
+        match domain {
+            Domain::Toggle => "Toggle",
+            Domain::Choice { .. } => "Choice",
+            Domain::Range { .. } => "Range",
+            Domain::Rgb => return None,
+        }
+    })
+}
+
+fn panel_domain(spec: &Specification, s: &Service, p: &Property, setting: bool) -> Option<Domain> {
     let (service, _) = standard(&s.urn, spec)?;
     let property_key = standard(&p.urn, spec)?;
     let on = ("on", "00000006");
@@ -503,6 +653,7 @@ pub(super) fn detail(
         "uint8" | "uint16" | "uint32" => {
             let max = match unit {
                 "none" if !p.values.is_empty() => u32::MAX,
+                "none" if setting => u32::MAX,
                 "percentage" | "%" if p.values.is_empty() => 100,
                 "percentage" | "%" | "minutes" | "minute" | "seconds" | "second" | "hours"
                 | "hour" | "days" | "celsius" | "fahrenheit" | "kelvin" | "watt" | "volt"
@@ -519,19 +670,7 @@ pub(super) fn detail(
         }
         _ => return None,
     };
-    if !domain.contains(value) {
-        return None;
-    }
-    Some(if !p.access.iter().any(|a| a == "write") {
-        "ReadOnly"
-    } else {
-        match domain {
-            Domain::Toggle => "Toggle",
-            Domain::Choice { .. } => "Choice",
-            Domain::Range { .. } => "Range",
-            Domain::Rgb => return None,
-        }
-    })
+    Some(domain)
 }
 
 // Apply to machine names as well as visible captions. Numeric fields
@@ -551,7 +690,11 @@ fn caption(text: &str) -> bool {
         "key",
         "pin",
         "password",
+        "passwd",
+        "userid",
+        "deviceid",
         "passcode",
+        "pincode",
         "token",
         "secret",
         "rfid",
@@ -569,6 +712,18 @@ fn caption(text: &str) -> bool {
     ];
     label(text).is_some_and(|name| {
         !name.contains(['<', '>'])
+            && ![
+                "用户",
+                "密码",
+                "地址",
+                "设备id",
+                "ssid名称",
+                "序列号",
+                "手机号",
+                "账号",
+            ]
+            .iter()
+            .any(|term| name.contains(term))
             && !name
                 .split(|c: char| !c.is_alphanumeric())
                 .any(|word| PRIVATE.contains(&word))

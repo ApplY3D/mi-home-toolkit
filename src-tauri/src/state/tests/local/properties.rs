@@ -521,3 +521,159 @@ async fn bounded_lan_read_preflight_and_readback_use_the_same_three_batches() {
     assert_eq!(calls[..3], calls[7..]);
     assert_eq!(calls[6].0, "set_properties");
 }
+
+#[tokio::test(start_paused = true)]
+async fn setting_uses_the_same_local_field_once_after_checking_even_unhinted_peers() {
+    let spec: Value = serde_json::from_str(include_str!(
+        "../../../../miio/src/tests/e2e_miot/readings/settings.json"
+    ))
+    .unwrap();
+    for (siid, piid, value, drift) in [
+        (71, 4, json!(false), None),
+        (71, 29, json!(2), None),
+        (71, 37, json!(13), None),
+        (19, 4, json!(30), None),
+        (19, 4, json!(30), Some((19, 17, json!(true)))),
+        (19, 4, json!(30), Some((19, 4, json!(35)))),
+        (71, 29, json!(2), Some((71, 37, json!(13)))),
+        (71, 29, json!(2), Some((71, 6, json!(false)))),
+        (71, 29, json!(2), Some((71, 29, json!(2)))),
+    ] {
+        let rig = Rig::new(false).await;
+        rig.home.bulb.lock().unwrap().miot = true;
+        let target = ReadTarget {
+            did: DID.into(),
+            model: "unseen.console.other".into(),
+            spec_type: Some(spec["type"].as_str().unwrap().into()),
+        };
+        let mut item = device(DID, &target.model);
+        item["spec_type"] = spec["type"].clone();
+        {
+            let mut cloud = rig.cloud.lock().unwrap();
+            cloud.spec = Some(spec.clone());
+            cloud.inventory = vec![item];
+        }
+        rig.list().await;
+        assert!(rig.state.set_lan_only(true));
+        let replies = |update: Option<(u32, u32, Value)>| {
+            let mut rows = json!([
+                [71, 29, 9],
+                [71, 37, 10],
+                [71, 6, true],
+                [71, 4, true],
+                [19, 17, false],
+                [19, 4, 25]
+            ]);
+            for r in rows.as_array_mut().unwrap() {
+                if let Some((s, p, v)) = &update {
+                    if r[0] == *s && r[1] == *p {
+                        r[2] = v.clone();
+                    }
+                }
+                *r = json!({"did":DID,"siid":r[0],"piid":r[1],"code":0,"value":r[2]});
+            }
+            rows
+        };
+        rig.script([
+            replies(None),
+            replies(drift.clone()),
+            json!([{"did":DID,"siid":siid,"piid":piid,"code":0}]),
+            replies(Some((siid, piid, value.clone()))),
+        ]);
+        let report =
+            serde_json::to_value(rig.state.report(rig.info.id, &target, false).await.unwrap())
+                .unwrap();
+        assert_eq!(report["local"], "Active", "{report}");
+        let service = report["services"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["siid"] == siid)
+            .unwrap();
+        let row = service["properties"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["piid"] == piid)
+            .unwrap();
+        let change = Change {
+            target,
+            siid,
+            piid,
+            value: value.clone(),
+            ticket: row["control"]["ticket"].as_str().unwrap().into(),
+        };
+        let write = || rig.state.change_property(rig.info.id, &change);
+        let result = serde_json::to_value(write().await.unwrap()).unwrap();
+        assert_eq!(
+            serde_json::to_value(write().await.unwrap()).unwrap()["kind"],
+            "Stale"
+        );
+        let bulb = rig.home.bulb.lock().unwrap();
+        if drift.is_some_and(|(_, id, _)| id != 37) {
+            assert_eq!(result["kind"], "Stale");
+            assert_eq!(bulb.calls.len(), 2);
+        } else {
+            assert_eq!(result["check"]["kind"], "Matched");
+            assert_eq!(bulb.calls.len(), 4);
+            assert_eq!(
+                bulb.calls[2],
+                (
+                    "set_properties".into(),
+                    json!([{"did":DID,"siid":siid,"piid":piid,"value":value}])
+                )
+            );
+        }
+        assert_eq!(rig.cloud.lock().unwrap().calls, 0);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_ticking_timer_does_not_mask_a_changed_fan_target_or_power() {
+    // Same timer domain as dmaker.fan.p10 2.6, with unrelated IIDs.
+    for (speed, power, permitted) in [(1, true, true), (2, true, false), (1, false, false)] {
+        let rig = Rig::fan(false).await;
+        rig.cloud.lock().unwrap().spec = Some(json!({"type":URN,"services":[
+            {"iid":7,"type":"urn:miot-spec-v2:service:fan:00007808","properties":[
+                {"iid":4,"type":"urn:miot-spec-v2:property:on:00000006","format":"bool","access":["read","write"]},
+                {"iid":9,"type":"urn:miot-spec-v2:property:fan-level:00000016","format":"uint8","access":["read","write"],"value-range":[1,4,1]},
+                {"iid":11,"type":"urn:miot-spec-v2:property:off-delay-time:00000054","format":"uint32","unit":"minutes","access":["read","write"],"value-range":[0,480,1]}
+            ]}
+        ]}));
+        let timed = |speed, power: bool, minutes: u32| {
+            let mut reply = rows(speed);
+            reply[1]["value"] = json!(power);
+            reply
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"did":DID,"siid":7,"piid":11,"code":0,"value":minutes}));
+            reply
+        };
+        rig.script([
+            timed(1, true, 60),
+            timed(speed, power, 59),
+            ack(0),
+            timed(3, true, 59),
+        ]);
+        let view = rig.status().await;
+        assert_eq!(
+            view["services"][0]["properties"][2]["control"]["setting"],
+            true
+        );
+        let result = rig.speed(&view, 3).await;
+        assert_eq!(
+            result["kind"],
+            if permitted { "Acknowledged" } else { "Stale" }
+        );
+        assert_eq!(rig.speed(&view, 3).await["kind"], "Stale");
+        let bulb = rig.home.bulb.lock().unwrap();
+        assert_eq!(
+            bulb.calls
+                .iter()
+                .filter(|(m, _)| m == "set_properties")
+                .count(),
+            usize::from(permitted)
+        );
+        assert_eq!(rig.cloud.lock().unwrap().calls, 0);
+    }
+}

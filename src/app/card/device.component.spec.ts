@@ -166,6 +166,210 @@ describe('device cards', () => {
     }
   }
 
+  const station = { ...bulb, model: 'new.station.one', lanControl: false }
+  const options = [
+    { value: 9, label: '暗' },
+    { value: 2, label: '亮' },
+  ]
+  const stationReport = (local: string, ticket: string) => ({
+    ...available,
+    local,
+    services: [
+      {
+        siid: 71,
+        label: 'Station',
+        properties: [
+          {
+            piid: 4,
+            label: 'Chime',
+            state: value(false),
+            control: { ...toggle, setting: true },
+          },
+          {
+            piid: 29,
+            label: 'Stage',
+            state: value(9, '暗'),
+            control: { ticket, setting: true, domain: { kind: 'Choice', options } },
+          },
+          {
+            piid: 37,
+            label: 'Level',
+            state: value(30),
+            unit: 'percentage',
+            control: { ...range, setting: true },
+          },
+        ],
+      },
+    ],
+  })
+  for (const gesture of ['toggle', 'choice', 'range'])
+    it('commits a generic panel ' + gesture + ' exactly once', async () => {
+      mi.getReadings
+        .mockResolvedValueOnce(stationReport('Active', 'local-first'))
+        .mockImplementation(async () => stationReport('Standby', 'cloud'))
+      mi.setProperty.mockResolvedValue({ kind: 'Unsent' })
+      const { host, fixture, open, settle } = await render(station)
+      expect(fixture.componentInstance.controls()!.view()).toMatchObject({
+        power: undefined,
+        defaults: [],
+        shortcuts: [],
+        facts: [],
+        lit: undefined,
+      })
+      expect(host.querySelector('article [role=switch],article select,article input')).toBeNull()
+      const panel = await open()
+      const select = panel.querySelector('select')!
+      const slider = panel.querySelector<HTMLInputElement>('input[type=range]')!
+      expect(panel.textContent).toContain('Station · Chime #71.4')
+      expect(panel.textContent).not.toContain('Apply')
+      select.focus()
+      change(select, '2')
+      slider.focus()
+      move(slider, 40)
+      expect(mi.setProperty).not.toHaveBeenCalled()
+      if (gesture === 'range') {
+        press(slider)
+        move(slider, 35)
+        move(slider, 40)
+        expect(mi.setProperty).not.toHaveBeenCalled()
+        change(slider, '40')
+        change(slider, '45')
+        expect(mi.setProperty).toHaveBeenCalledExactlyOnceWith(station, 71, 37, 'level', 40)
+      } else if (gesture === 'toggle') {
+        const toggle = panel.querySelector<HTMLButtonElement>('[role=switch]')!
+        toggle.click()
+        toggle.click()
+        expect(mi.setProperty).toHaveBeenCalledExactlyOnceWith(station, 71, 4, 'switch', true)
+      } else {
+        press(select)
+        change(select, '2')
+        change(select, '9')
+        expect(mi.setProperty).toHaveBeenCalledExactlyOnceWith(station, 71, 29, 'local-first', 2)
+      }
+      await settle()
+      expect(mi.getReadings).toHaveBeenCalledTimes(2)
+      // A late change without a new press cannot consume the replacement grant.
+      change(select, '2')
+      await settle()
+      expect(mi.setProperty).toHaveBeenCalledTimes(1)
+    })
+
+  it.each(['toggle', 'space', 'range', 'arrow', 'select'])(
+    'keeps focus and drops a generic gesture spanning a new report (%s)',
+    async (gesture) => {
+      mi.getReadings.mockImplementation(async () => stationReport('Active', 'current'))
+      const { open, fixture, settle, host } = await render(station)
+      document.body.append(host)
+      const panel = await open()
+      const selector =
+        gesture === 'select'
+          ? 'select'
+          : gesture === 'toggle' || gesture === 'space'
+            ? '[role=switch]'
+            : 'input[type=range]'
+      const el = panel.querySelector<HTMLInputElement>(selector)!
+      el.focus()
+      const key = gesture === 'space' ? ' ' : 'ArrowRight'
+      if (gesture === 'arrow' || gesture === 'space')
+        el.dispatchEvent(new KeyboardEvent('keydown', { key }))
+      else press(el)
+      if (gesture === 'range' || gesture === 'arrow') move(el, 43)
+      for (let i = 0; i < 3; i++) {
+        fixture.componentInstance.controls()!.refresh('manual')
+        await settle()
+        expect(panel.querySelector(selector)).toBe(el)
+        expect(document.activeElement).toBe(el)
+      }
+      if (gesture === 'arrow' || gesture === 'space')
+        el.dispatchEvent(new KeyboardEvent('keyup', { key }))
+      if (gesture === 'toggle' || gesture === 'space') el.click()
+      else change(el, gesture === 'select' ? '2' : '43')
+      expect(mi.setProperty).not.toHaveBeenCalled()
+      const select = panel.querySelector('select')!
+      press(select)
+      change(select, '2')
+      expect(mi.setProperty).toHaveBeenCalledExactlyOnceWith(station, 71, 29, 'current', 2)
+    }
+  )
+
+  it('lets the panel scroll over a focused generic slider without editing it', async () => {
+    mi.getReadings.mockResolvedValue(stationReport('Active', 't'))
+    const { open, host } = await render(station)
+    document.body.append(host)
+    const slider = (await open()).querySelector<HTMLInputElement>('input[type=range]')!
+    slider.focus()
+    vi.spyOn(document, 'hasFocus').mockReturnValue(true)
+    const event = new WheelEvent('wheel', { deltaY: 100, bubbles: true, cancelable: true })
+    slider.dispatchEvent(event)
+    expect(event.defaultPrevented).toBe(false)
+    expect(slider.value).toBe('30')
+    expect(mi.setProperty).not.toHaveBeenCalled()
+  })
+
+  it.each(['send', 'poll'])('explains a blocked generic activation during a %s', async (task) => {
+    mi.getReadings.mockImplementation(async () => stationReport('Active', 't'))
+    const { open, fixture, settle } = await render(station)
+    const panel = await open()
+    const toggle = panel.querySelector<HTMLButtonElement>('[role=switch]')!
+    const wait = pending()
+    if (task === 'send') {
+      mi.setProperty.mockReturnValueOnce(wait.promise)
+      toggle.click()
+    } else {
+      mi.getReadings.mockReturnValueOnce(wait.promise)
+      fixture.componentInstance.controls()!.refresh('renew')
+    }
+    await settle()
+    for (const control of panel.querySelectorAll('app-property-control :is(input,select,button)'))
+      expect(control.getAttribute('aria-disabled')).toBe('true')
+    expect(panel.textContent).not.toContain('Device busy')
+    toggle.click()
+    await settle()
+    expect(panel.textContent).toContain('Device busy')
+    wait.resolve(task === 'send' ? { kind: 'Unknown' } : stationReport('Active', 'next'))
+    await expect.poll(() => toggle.getAttribute('aria-disabled')).toBe('false')
+    await settle()
+    expect(panel.textContent).not.toContain('Device busy')
+    if (task === 'send') expect(panel.textContent).toContain('Delivery uncertain')
+    expect(mi.setProperty).toHaveBeenCalledTimes(task === 'send' ? 1 : 0)
+  })
+
+  it.each(['Volume', 'Mode', 'Speed'])(
+    'preserves the %s fact when its setting is in the panel',
+    async (hint) => {
+      const report = (editable: boolean) => ({
+        ...available,
+        services: [
+          {
+            siid: 71,
+            label: 'Station',
+            properties: [
+              {
+                piid: 37,
+                hint,
+                label: 'Level',
+                state: value(30),
+                unit: 'percentage',
+                control: editable ? { ...range, setting: true } : undefined,
+              },
+            ],
+          },
+        ],
+      })
+      mi.getReadings.mockResolvedValueOnce(report(false)).mockResolvedValue(report(true))
+      const { host, fixture, settle, open } = await render(station)
+      const fact = () => host.querySelector('article dl')?.textContent
+      const before = fact()
+      expect(before).toContain('30%')
+      fixture.componentInstance.controls()!.refresh('manual')
+      await settle()
+      expect(fact()).toBe(before)
+      expect(host.querySelector('article input')).toBeNull()
+      expect(fixture.componentInstance.controls()!.view()!.shortcuts).toEqual([])
+      expect((await open()).querySelector('input[aria-label*="#71.37"]')).not.toBeNull()
+    }
+  )
+
   it('keeps More readings open across a row refresh with only the new values', async () => {
     const report = (hours: number) => ({
       ...available,

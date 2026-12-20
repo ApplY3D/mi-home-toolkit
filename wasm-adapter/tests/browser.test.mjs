@@ -2651,3 +2651,45 @@ test('a new family exposes only validated panel readings and no writable tickets
   assert.deepEqual(await invoke('set_property', { sessionId, change }), { kind: 'Stale' })
   assert.equal(calls.length, 7)
 })
+
+test('panel settings send one typed cloud property after exact keyed preflight', async t => {
+  const spec = JSON.parse(await readFile(new URL(
+    '../../src-tauri/miio/src/tests/e2e_miot/readings/settings.json', import.meta.url)))
+  const model = 'new.station.other'
+  const target = { did: 'd1', model, specType: spec.type }
+  const result = [[71, 29, 9], [71, 37, 10], [71, 6, true], [19, 4, 25], [71, 4, true], [19, 17, false]]
+    .map(([siid, piid, value]) => ({ ...reading, siid, piid, value }))
+  const cases = [[71, 29, 2, 6], [71, 4, false, 6], [71, 37, 13, 6], [19, 4, 30, 17]]
+  const ok = result => response({ code: 0, result })
+  const { calls, invoke, login } = await fixture(
+    t, sign(), direct(), token(), inventory({ ...lamp, model, spec_type: spec.type }),
+    response({ instances: [{ model, type: spec.type, version: 3 }] }), response(spec),
+    ...cases.flatMap(([siid, piid, value, peer]) => [
+      ok(result), ok(result.filter(r => r.siid === siid && [piid, peer].includes(r.piid))),
+      ok([{ did: 'd1', siid, piid, code: 0 }]), ok([{ ...reading, siid, piid, value }]),
+    ])
+  )
+  const { id: sessionId } = await login().result
+  await invoke('get_devices', { sessionId })
+  for (const [siid, piid, value, peer] of cases) {
+    const view = await invoke('get_readings', { sessionId, target, refreshSpec: false })
+    const row = view.services.find(s => s.siid === siid).properties.find(r => r.piid === piid)
+    assert.ok(row.control.setting)
+    const ticket = row.control.ticket
+    const change = { target, siid, piid, ticket, value }
+    const write = patch => invoke('set_property', { sessionId, change: { ...change, ...patch } })
+    assert.deepEqual(await write({ siid: 33 }), { kind: 'Stale' })
+    const { check } = await write()
+    assert.equal(check.kind, 'Matched')
+    assert.equal(check.ticket, undefined)
+    assert.deepEqual(await write(), { kind: 'Stale' })
+    const item = { did: 'd1', siid, piid }
+    const keys = peer ? [{ ...item, piid: peer }, item] : [item]
+    assert.deepEqual(calls.slice(-3).map(c => [new URL(c.url).pathname, JSON.parse(c.fields.get('data'))]), [
+      ['/app/miotspec/prop/get', { datasource: 1, params: keys }],
+      ['/app/miotspec/prop/set', { params: [{ ...item, value }] }],
+      ['/app/miotspec/prop/get', { datasource: 1, params: [item] }],
+    ])
+  }
+  assert.equal(calls.filter(c => c.url.endsWith('/prop/set')).length, cases.length)
+})

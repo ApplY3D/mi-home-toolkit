@@ -1317,6 +1317,71 @@ describe('a bulb that answers at home', () => {
     }
   )
 
+  it.each(['power', 'timer', 'mode', 'range', 'target', 'unknown'])(
+    'rechecks quick speed choices beside a generic timer (%s)',
+    async (change) => {
+      const powering = change === 'power'
+      const report = (fresh: boolean) => {
+        const on = !powering || fresh
+        const data = fanReport(
+          'Standby',
+          on,
+          fresh && change === 'mode' ? 2 : 1,
+          fresh && !powering ? 2 : 1
+        )
+        const rows = data.services[0].properties
+        rows[0].control = { ticket: 'power', domain: { kind: 'Toggle' } }
+        if (fresh) {
+          rows[1].control!.ticket = 'fresh'
+          if (change === 'range')
+            rows[1].control!.domain = { kind: 'Range', min: 1, max: 5, step: 1 }
+          if (change === 'target') rows[1].piid++
+        }
+        rows.push({
+          piid: 21,
+          label: 'Timer',
+          unit: 'minutes',
+          format: 'uint16',
+          state: { kind: 'Value', value: fresh && change === 'timer' ? 59 : 60, choice: null },
+          control: on
+            ? {
+                setting: true,
+                ticket: 'timer',
+                domain: { kind: 'Range', min: 0, max: 480, step: 1 },
+              }
+            : undefined,
+        })
+        return data
+      }
+      house.getReadings.mockResolvedValueOnce(report(false)).mockResolvedValue(report(true))
+      house.setProperty
+        .mockResolvedValueOnce(
+          change === 'unknown'
+            ? { kind: 'Unknown' }
+            : {
+                kind: 'Acknowledged',
+                pending: false,
+                check: {
+                  kind: 'Matched',
+                  state: { kind: 'Value', value: powering ? true : 2, choice: null },
+                },
+              }
+        )
+        .mockResolvedValue({ kind: 'Unknown' })
+      const { write, advance, card } = await render(fanDevice)
+      if (powering) write('Power', true)
+      else write('Speed', 2)
+      write('Speed', 3)
+      await advance(20_000)
+      const expected = [powering ? [7, 4, 'power', true] : [7, 9, 'Standby', 2]]
+      if (powering || change === 'timer') expected.push([7, 9, 'fresh', 3])
+      expect(house.setProperty.mock.calls.map((call) => call.slice(1))).toEqual(expected)
+      if (expected.length === 2 || change === 'unknown')
+        expect(card().message()).toContain('Delivery uncertain')
+      else expect(card().message()).toContain('not sent')
+    }
+  )
+
   it('keeps the newest speed after the fan confirms our mode change', async () => {
     const home = fanReport('Active', true, 1, 1)
     home.services[0].properties[2].control = {

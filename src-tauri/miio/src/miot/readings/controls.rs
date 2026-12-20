@@ -25,6 +25,8 @@ const CONTROL_TTL: Duration = Duration::from_secs(5 * 60);
 pub struct Control {
     pub ticket: String,
     pub domain: Domain,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub setting: bool,
 }
 
 #[derive(Deserialize)]
@@ -134,8 +136,9 @@ impl Drop for Operation<'_> {
 pub(super) struct Grant {
     pub(super) ticket: String,
     pub(super) reported: Value,
-    // Same SIID as the grant. Empty for independent and legacy settings.
-    preflight: Vec<(u32, Value)>,
+    // Peers followed by the target on the same SIID. Independent cloud
+    // controls and legacy settings have no preflight.
+    pub(super) preflight: Vec<(u32, Value)>,
 }
 
 impl Grant {
@@ -151,7 +154,11 @@ impl Grant {
                 reported: value.clone(),
                 preflight: Vec::new(),
             },
-            Control { ticket, domain },
+            Control {
+                ticket,
+                domain,
+                setting: false,
+            },
         )
     }
 }
@@ -205,8 +212,9 @@ impl Snapshot {
         target: &ReadTarget,
         services: &mut Vec<ReadingService>,
         wall: Duration,
+        complete: bool,
     ) -> Self {
-        let mut view = Self::properties(selection, target, services, wall, false);
+        let mut view = Self::properties(selection, target, services, wall, false, complete);
         view.actions = super::actions::issue(&selection.record.data.spec, services);
         view
     }
@@ -217,6 +225,7 @@ impl Snapshot {
         services: &mut [ReadingService],
         wall: Duration,
         local: bool,
+        complete: bool,
     ) -> Self {
         let mut view = Self::new(
             wall,
@@ -239,18 +248,20 @@ impl Snapshot {
                 let Some(capability) = domain(spec, target, service.siid, row.piid) else {
                     continue;
                 };
-                if !capability.domain.contains(value) {
+                let setting = capability.role == super::policy::Role::Setting;
+                if (setting && !complete) || !capability.domain.contains(value) {
                     continue;
                 }
                 let Some(mut peers) = capability.dependencies(spec, metadata, service, local)
                 else {
                     continue;
                 };
-                view.refresh_required |= !capability.role.specialized();
+                view.refresh_required |= !setting && !capability.role.specialized();
                 let domain = capability.domain;
-                let (mut grant, control) =
+                let (mut grant, mut control) =
                     Grant::named(value, domain, if local { "local-" } else { "" });
-                if !local && !peers.is_empty() {
+                control.setting = setting;
+                if local || setting || !peers.is_empty() {
                     peers.push((row.piid, value.clone()));
                     grant.preflight = peers;
                 }
@@ -415,6 +426,7 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
         let Some(capability) = domain(spec, target, *siid, *piid) else {
             return Ok(Stale);
         };
+        let specialized = capability.role.specialized();
         let domain = capability.domain;
         let property = capability.property;
         if !domain.contains(value) || *value == snapshot.grants[&key].reported {
@@ -498,20 +510,26 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
                     ReadingState::Value { value: actual, .. } if actual == value => {
                         // A one-field readback cannot revalidate related
                         // settings on another service or appliance channel.
-                        let ticket =
-                            if !pending && snapshot.fresh(catalog) && !snapshot.refresh_required {
-                                // Only the property grants keep their original deadline.
-                                // Legacy controls and actions need a new snapshot.
-                                snapshot.lights.clear();
-                                snapshot.actions.clear();
-                                let (grant, control) = Grant::issue(actual, domain);
-                                snapshot.grants.insert(key, grant);
-                                self.inventory
-                                    .publish(target, order, snapshot)
-                                    .then_some(control.ticket)
-                            } else {
-                                None
-                            };
+                        let ticket = if specialized
+                            && !pending
+                            && snapshot.fresh(catalog)
+                            && !snapshot.refresh_required
+                        {
+                            // Only independent light/fan grants keep their original
+                            // deadline. Even a standalone setting tracks its target.
+                            snapshot
+                                .grants
+                                .retain(|_, grant| grant.preflight.is_empty());
+                            snapshot.lights.clear();
+                            snapshot.actions.clear();
+                            let (grant, control) = Grant::issue(actual, domain);
+                            snapshot.grants.insert(key, grant);
+                            self.inventory
+                                .publish(target, order, snapshot)
+                                .then_some(control.ticket)
+                        } else {
+                            None
+                        };
                         Check::Matched { state, ticket }
                     }
                     ReadingState::Value { .. } => Check::Different { state },

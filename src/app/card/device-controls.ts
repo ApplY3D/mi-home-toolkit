@@ -47,6 +47,8 @@ type Choice = {
   value: Value
   // Mode or switch values shown when the user made this adjustment.
   requires: { key: string; value: Value | string }[]
+  // A panel setting is tied to this one report, including its route.
+  setting?: boolean
   // The last value sent for this field that no report has shown yet.
   sent?: Value
   // An accepted but uncertain change permits only bounded readback.
@@ -119,7 +121,9 @@ function sameSettings(
   const controls = (data: Snapshot) =>
     data.services.flatMap(({ siid, label, properties }) =>
       properties
-        .filter((row) => settings.includes(row.hint) || row.control)
+        // A timer may tick or gain a grant when power comes on. Keep real
+        // dependencies (including a read-only mode) in the comparison.
+        .filter((row) => settings.includes(row.hint) || (row.control && !row.control.setting))
         .map((row) => [siid + '-' + row.piid, { siid, label, row }] as const)
     )
   const route = (data: Snapshot) => (data.local && data.local !== 'Active' ? 'Standby' : data.local)
@@ -702,7 +706,7 @@ export class DeviceControls {
     // Either channel can stay usable while the other is read-only or unavailable.
     // Count real grants only, never a sleeping or decorative row.
     const hasControls =
-      view?.power?.reported.control || view?.shortcuts.some(granted) || view?.actions.length
+      view?.sections.some((section) => section.fields.some(granted)) || view?.actions.length
     const remaining = this.remaining()
     if (hasControls && remaining <= 0) {
       this.dropEdit()
@@ -1025,7 +1029,12 @@ export class DeviceControls {
     if (!view) return this.giveUp()
     const fields = new Map(view.sections.flatMap((s) => s.fields).map((f) => [f.key, f]))
     const stillApplies = (field: Field) => {
-      if (previous?.kind !== 'Available') return false
+      if (
+        previous?.kind !== 'Available' ||
+        field.reported.control?.setting ||
+        this.choices().get(field.key)?.setting
+      )
+        return false
       // Classic bulbs use shared names across their two protocols.
       if ('field' in field.reported || field.published)
         return (
@@ -1280,7 +1289,7 @@ export class DeviceControls {
           return
         }
         if (this.message() === progress) this.message.set('')
-        if (result?.kind === 'Unsent') {
+        if (result?.kind === 'Unsent' && !choice.setting) {
           const now = this.choices().get(key)
           if (now?.superseded) {
             const next = new Map(this.choices())
@@ -1466,6 +1475,13 @@ export class DeviceControls {
     return section?.fields.some((f) => f.key === key) ? other : undefined
   }
 
+  settingBlocked(field: Field) {
+    return (
+      !!field.reported.control?.setting &&
+      (this.busy() || this.stale() || !this.grants.has(field.key))
+    )
+  }
+
   // Show the choice at once and send it when this device is free. A newer
   // value for the same field replaces one that was not sent.
   write(field: Field, value: Value, intent: 'set' | 'recall' = 'set') {
@@ -1477,6 +1493,7 @@ export class DeviceControls {
     const otherMode = this.pendingMode(field)
     if (
       this.locked() ||
+      this.settingBlocked(field) ||
       (recall &&
         (this.busy() || this.stale() || this.local() !== 'Active' || !remembered(field))) ||
       !this.inView() ||
@@ -1516,6 +1533,7 @@ export class DeviceControls {
       next.set(key, {
         key,
         label: shortcutLabel(field),
+        setting: !!reported.control?.setting,
         requires: returning
           ? [returning]
           : (section?.fields ?? []).flatMap((peer) => {
