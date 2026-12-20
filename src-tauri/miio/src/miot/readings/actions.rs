@@ -274,7 +274,7 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
                 && self.inventory.member(country, target) == Some((order, true))
                 && selection.eligible(catalog, target)
         };
-        let spec = &selection.record.data.spec;
+        let spec = selection.spec();
         let Some((_, expected)) = spec.services.iter().find(|s| s.iid == *siid).and_then(|s| {
             let a = s.actions.iter().find(|a| a.iid == *aiid)?;
             signature(spec, s, a)

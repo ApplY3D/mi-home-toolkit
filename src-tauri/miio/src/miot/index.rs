@@ -41,6 +41,16 @@ fn released() -> String {
 }
 
 impl Index {
+    pub(super) fn rows(&self) -> usize {
+        self.instances.len()
+    }
+
+    pub(super) fn ordinal(&self, release: &Release) -> Option<usize> {
+        self.instances
+            .iter()
+            .position(|row| matches!(row, Row::Release(r) if std::ptr::eq(r, release)))
+    }
+
     pub(super) fn inherit(&mut self, old: &Self) {
         if self.instances == old.instances {
             self.generation = old.generation.clone();

@@ -4,6 +4,8 @@ use wasm_bindgen::prelude::*;
 #[wasm_bindgen(module = "/src/catalog.js")]
 extern "C" {
     #[wasm_bindgen(catch)]
+    async fn readShard(number: usize) -> Result<JsValue, JsValue>;
+    #[wasm_bindgen(catch)]
     async fn readRecord(key: u8, limit: usize) -> Result<JsValue, JsValue>;
     #[wasm_bindgen(catch)]
     async fn replaceRecord(
@@ -21,6 +23,10 @@ extern "C" {
 pub struct IndexedDb;
 
 impl Store for IndexedDb {
+    async fn shard(&self, number: usize) -> Option<Vec<u8>> {
+        Some(js_sys::Uint8Array::new(&readShard(number).await.ok()?).to_vec())
+    }
+
     async fn read(&self, slot: Slot) -> Option<String> {
         readRecord(slot.number(), slot.limit())
             .await

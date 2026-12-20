@@ -167,6 +167,7 @@ impl Grant {
 }
 
 enum Binding {
+    Packaged(Weak<SpecEntry>),
     Lan,
     Unmapped(Weak<Record<Index>>),
     // Pointer identity binds *all* displayed metadata, even if a release
@@ -219,7 +220,7 @@ impl Snapshot {
         complete: bool,
     ) -> Self {
         let mut view = Self::properties(selection, target, services, wall, false, complete);
-        view.actions = super::actions::issue(&selection.record.data.spec, services);
+        view.actions = super::actions::issue(selection.spec(), services);
         view
     }
 
@@ -233,14 +234,17 @@ impl Snapshot {
     ) -> Self {
         let mut view = Self::new(
             wall,
-            Binding::Published {
-                generation: Arc::downgrade(&selection.index.data.generation),
-                fetched_at: selection.index_at,
-                entry: Arc::downgrade(&selection.entry),
-                record: Arc::downgrade(&selection.record),
+            match selection {
+                Selection::Packaged(entry) => Binding::Packaged(Arc::downgrade(entry)),
+                Selection::Downloaded(selection) => Binding::Published {
+                    generation: Arc::downgrade(&selection.index.data.generation),
+                    fetched_at: selection.index_at,
+                    entry: Arc::downgrade(&selection.entry),
+                    record: Arc::downgrade(&selection.record),
+                },
             },
         );
-        let spec = &selection.record.data.spec;
+        let spec = selection.spec();
         for service in services {
             let Some(metadata) = spec.services.iter().find(|s| s.iid == service.siid) else {
                 continue;
@@ -293,7 +297,7 @@ impl Snapshot {
     pub(super) fn eligible(&self, catalog: &Catalog<impl Store>, target: &ReadTarget) -> bool {
         match &self.binding {
             Binding::Lan => true,
-            Binding::Published { .. } => self
+            Binding::Packaged(_) | Binding::Published { .. } => self
                 .selection(catalog)
                 .is_some_and(|s| s.eligible(catalog, target)),
             Binding::Unmapped(previous) => catalog.index.ready().is_some_and(|index| {
@@ -307,6 +311,9 @@ impl Snapshot {
     }
 
     pub(super) fn selection(&self, catalog: &Catalog<impl Store>) -> Option<Selection> {
+        if let Binding::Packaged(entry) = &self.binding {
+            return Some(Selection::Packaged(entry.upgrade()?));
+        }
         let Binding::Published {
             generation,
             fetched_at,
@@ -320,14 +327,14 @@ impl Snapshot {
         if !generation.ptr_eq(&Arc::downgrade(&index.data.generation)) {
             return None;
         }
-        Some(Selection {
+        Some(Selection::Downloaded(crate::miot::Downloaded {
             index_at: *fetched_at,
             index,
             entry: entry.upgrade()?,
             record: record.upgrade()?,
             stale: false,
             registry_stale: false,
-        })
+        }))
     }
 }
 
@@ -434,7 +441,7 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
                 && self.inventory.member(country, target) == Some((order, true))
                 && selection.eligible(catalog, target)
         };
-        let spec = &selection.record.data.spec;
+        let spec = selection.spec();
         let Some(capability) = domain(spec, target, *siid, *piid) else {
             return Ok(Stale);
         };

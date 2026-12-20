@@ -1,5 +1,6 @@
 //! Public MIoT v2 metadata and private cloud snapshots. A released spec
 //! describes a model. Only a signed read supplies current device values.
+mod bundle;
 mod cache;
 #[cfg(not(target_arch = "wasm32"))]
 mod files;
@@ -97,8 +98,8 @@ enum Failure {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Record<T> {
-    // Local stores are for inspection and reads. Only this process's
-    // successful public GETs can establish a mapping for a write.
+    // A mutable record must be checked online in this process to authorize
+    // writes. Packaged selections are separate and cannot deserialize here.
     #[serde(skip)]
     verified: bool,
     format: u8,
@@ -159,7 +160,21 @@ enum Lookup {
     Refresh,
 }
 
-struct Selection {
+enum Selection {
+    Packaged(Arc<SpecEntry>),
+    Downloaded(Downloaded),
+}
+
+impl Selection {
+    fn spec(&self) -> &Specification {
+        match self {
+            Self::Packaged(entry) => &entry.packaged.get().expect("loaded package").spec,
+            Self::Downloaded(view) => &view.record.data.spec,
+        }
+    }
+}
+
+struct Downloaded {
     // Rebinding to an identical registry must keep the older deadline,
     // including while waiting for a preflight or acknowledgement.
     index_at: u64,
@@ -173,6 +188,7 @@ struct Selection {
 
 pub struct Catalog<S = ()> {
     store: S,
+    bundle: bundle::Bundle,
     index: Entry<Record<Index>>,
     specs: Specs<32>,
     last_miss: Mutex<Option<u64>>,
@@ -190,6 +206,7 @@ impl<S: Store> Catalog<S> {
     pub fn new(store: S) -> Self {
         Self {
             store,
+            bundle: bundle::Bundle::default(),
             index: Entry::default(),
             specs: Specs::default(),
             last_miss: Mutex::default(),
@@ -240,7 +257,11 @@ impl<S: Store> Catalog<S> {
         if text.len() > slot.limit() {
             return None;
         }
-        let record: Record<T> = serde_json::from_str(&text).ok()?;
+        self.parse_record(&text)
+    }
+
+    fn parse_record<T: DeserializeOwned>(&self, text: &str) -> Option<Record<T>> {
+        let record: Record<T> = serde_json::from_str(text).ok()?;
         (record.format == FORMAT && record.fetched_at > 0 && record.fetched_at <= self.now())
             .then_some(record)
     }
@@ -272,7 +293,7 @@ impl<S: Store> Catalog<S> {
             }
             Err(error) => {
                 let replacement = match (error, previous.as_deref()) {
-                    (Failure::Invalid, Some(_)) => Some(String::new()),
+                    (Failure::Invalid, _) => Some(String::new()),
                     (Failure::Transient | Failure::Outage, Some(text)) => entry
                         .current()
                         .filter(|_| entry.invalidates(error))
@@ -290,9 +311,18 @@ impl<S: Store> Catalog<S> {
     async fn initialize_index(&self) {
         self.index
             .initialize(async {
-                let mut record = self.read::<Index>(Slot::INDEX).await?;
-                record.data = record.data.validate().ok()?;
-                Some(record)
+                let text = self.store.read(Slot::INDEX).await?;
+                let record = (text.len() <= INDEX_LIMIT)
+                    .then(|| self.parse_record::<Index>(&text))
+                    .flatten()
+                    .and_then(|mut record| {
+                        record.data = record.data.validate().ok()?;
+                        Some(record)
+                    });
+                if record.is_none() {
+                    self.bundle.disable();
+                }
+                record
             })
             .await;
     }
@@ -302,13 +332,24 @@ impl<S: Store> Catalog<S> {
             let request = HttpRequest::get(INSTANCES).query("status", "released");
             let body = fetch(transport, request, INDEX_LIMIT).await?;
             let index: Index = serde_json::from_slice(&body).map_err(|_| Failure::Transient)?;
-            index.validate()
+            match index.validate() {
+                Ok(index) => {
+                    self.specs.retire_conflicts(&index);
+                    Ok(index)
+                }
+                Err(error) => {
+                    if matches!(error, Failure::Invalid) {
+                        self.bundle.disable();
+                    }
+                    Err(error)
+                }
+            }
         })
         .await
     }
 
-    /// Make the registry check that the first controls need, before any card
-    /// asks for it. Later lookups join this request instead of repeating it.
+    /// Background check. A fresh restored index can postpone this check,
+    /// but cannot authorize any downloaded metadata for a write.
     pub async fn prepare(&self, transport: &impl HttpTransport) {
         self.initialize_index().await;
         let now = self.now();
@@ -317,9 +358,7 @@ impl<S: Store> Catalog<S> {
             .get(
                 Lookup::Prepare,
                 || self.now(),
-                |record, retry| {
-                    !retry && !record.retry && record.verified && record.fresh(now, INDEX_TTL)
-                },
+                |record, retry| !retry && !record.retry && record.fresh(now, INDEX_TTL),
                 self.load_index(transport),
             )
             .await;
@@ -333,6 +372,7 @@ impl<S: Store> Catalog<S> {
     /// Remove all downloaded catalog data. Controls based on it end here too,
     /// and the next lookup downloads and checks what it needs.
     pub async fn clear(&self) -> bool {
+        self.bundle.disable();
         self.index.clear();
         self.specs.clear();
         *self.last_miss.lock().unwrap() = None;
@@ -366,8 +406,8 @@ impl<S: Store> Catalog<S> {
         let Some(selection) = self.select(transport, model, spec_type, mode).await? else {
             return Ok(None);
         };
-        let mut spec = selection.record.data.spec.clone();
-        if selection.stale {
+        let mut spec = selection.spec().clone();
+        if matches!(selection, Selection::Downloaded(view) if view.stale) {
             spec.mark_stale();
         }
         Ok(Some(spec))
@@ -387,6 +427,19 @@ impl<S: Store> Catalog<S> {
         }
         let registry = &self.index;
         self.initialize_index().await;
+        if matches!(
+            mode,
+            Lookup::Controls | Lookup::Inspect | Lookup::RetryLocal
+        ) {
+            if let Some(pin) = hint {
+                if let Some(entry) = self.packaged(model, pin).await {
+                    return Ok(Some(Selection::Packaged(entry)));
+                }
+            }
+        } else {
+            // An explicit check must retire the old view even if cancelled.
+            self.specs.retire_package(model, hint);
+        }
         let now = self.now();
         let (index, registry_stale) = registry
             .get_with(
@@ -470,8 +523,16 @@ impl<S: Store> Catalog<S> {
                 if !eligible() {
                     return Err(Failure::Superseded);
                 }
+                let parsed = response
+                    .as_ref()
+                    .map_err(|e| *e)
+                    .and_then(|body| parse_spec(body, &release.urn));
+                self.observe_spec(release, &shared, &parsed).await;
+                if !eligible() {
+                    return Err(Failure::Superseded);
+                }
+                let spec = parsed?;
                 let body = response?;
-                let spec = parse_spec(&body, &release.urn)?;
                 Ok(Published {
                     source_bytes: body.len(),
                     release: release.clone(),
@@ -495,14 +556,14 @@ impl<S: Store> Catalog<S> {
         if record.data.release != *release || !matches(hint) || !entry.is_current(&record) {
             return Err(Unavailable);
         }
-        Ok(Some(Selection {
+        Ok(Some(Selection::Downloaded(Downloaded {
             index_at: index.fetched_at,
             index,
             entry: shared,
             record,
             stale,
             registry_stale,
-        }))
+        })))
     }
 }
 

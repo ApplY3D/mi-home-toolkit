@@ -1,4 +1,4 @@
-import { computed, inject, Injectable, signal } from '@angular/core'
+import { computed, DestroyRef, inject, Injectable, signal } from '@angular/core'
 import { Router } from '@angular/router'
 import { QueryClient } from '@tanstack/angular-query-experimental'
 import type { Device } from './types'
@@ -70,6 +70,14 @@ export class AuthService {
   // One choice for every account: devices are never reached by the cloud. The
   // backend enforces it. The app starts with it, before it reads any device.
   lanOnly = signal(false)
+
+  constructor() {
+    // The Rust catalog applies its TTL, shared request and retry backoff.
+    const timer = setInterval(() => {
+      if (this.session() && !document.hidden) this.prepareCatalog()
+    }, 60 * 60_000)
+    inject(DestroyRef).onDestroy(() => clearInterval(timer))
+  }
 
   async init() {
     const sequence = this.sequence

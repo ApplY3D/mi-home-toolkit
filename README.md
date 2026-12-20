@@ -85,8 +85,9 @@ account and survives restarts.
   it uses Xiaomi Cloud. A change can switch routes only if the app knows the
   command was never sent. A missing acknowledgement never triggers a replay.
 - **LAN only** uses local miIO or shows the device as unavailable. Sign-in and
-  the device list still use Xiaomi Cloud. MIoT property reads also need the
-  public model catalog. Classic bulb control works without that catalog.
+  the device list still use Xiaomi Cloud. The app skips scheduled catalog
+  checks. It can request public specifications on demand for missing models.
+  Classic bulb control works without a catalog.
   Use **Refresh** to update the device list after a network change.
 
 Open **Device info → Reveal** to see a device token when Xiaomi supplies
@@ -116,10 +117,14 @@ the device list. Actions still require the cloud. Local MIoT
 control has been tested with simulated devices. Firmware support varies,
 even when the same properties work in Xiaomi Cloud.
 
-If the public registry goes offline, local MIoT control can continue with
-a registry and specification verified since the app started. Their original
-expiry dates still apply. After a restart, a cache clear or a failed check
-of the specification itself, the app needs to verify the mapping again.
+When the signed device list gives an exact model and full MIoT type, including
+version, the app can use the matching built-in specification immediately.
+Controls still require a current device reading. A public registry outage alone
+doesn't disable a matching built-in specification, even after a restart.
+Older, missing, unpinned or conflicting definitions use the online lookup.
+Downloaded definitions need verification in the current session of the app
+before they can authorize changes. Local control can keep using those verified
+definitions during a registry outage until their original deadlines.
 
 The classic color bulb mapping covers `yeelink.light.color3`, `color4` and
 `color5`. Firmware must answer the local status request. Only supported
@@ -157,9 +162,11 @@ If the result is uncertain, check the device or refresh its status.
   read time records when this card received values. If a cloud batch fails
   or a field reports offline, completed values stay read-only. **Retry status**
   checks again. Fields beyond the first 70 are counted separately.
-- **Settings → Clear cache** removes downloaded device specifications and the
-  model catalog. The app fetches them again as needed. Saved accounts, card
-  layouts and the device control preference stay in place.
+- **Device info → Refresh specification** checks the registry and the selected
+  definition online. A changed or withdrawn release invalidates old controls.
+- **Settings → Clear cache** removes downloaded specifications, the registry
+  and recorded conflicts. It forces online lookup until the app restarts.
+  Built-in files, saved accounts, layouts and control preferences stay in place.
 - **Device info → Send raw command** uses Xiaomi Cloud, even when the last
   read was local. Selecting an example fills in the method and parameters.
   Only **Send** runs the command. Check both fields first, as some commands
@@ -205,6 +212,67 @@ pnpm test --watch=false
 pnpm test:browser
 cargo test --locked --workspace --manifest-path src-tauri/Cargo.toml
 ```
+
+### Refresh public MIoT specifications
+
+Search [routes.json](specs/miot/routes.json) by model to find the bundled
+version, file and line. [Read the definition and compare it with the public
+original](specs/miot/README.md) using Node.js built-ins without running project code.
+
+Desktop builds embed the [compressed catalog](specs/miot). Browser builds
+embed the manifest, index and compiled lookup in WASM and fetch individual shards
+from the app origin as needed. Serve `assets/miot/*.br` as opaque binary
+files without `Content-Encoding: br`. Deploy matching assets and WASM
+together. Both builds verify lengths and SHA-256 before decoding a shard
+and run the same Rust parser and release checks.
+
+The app checks the public registry in the background at sign-in and hourly
+while signed in and visible outside **LAN only**. A recent registry skips
+that request for seven days. Requests share work and back off on failure.
+Even an expired record can rule out a built-in match. The app remembers
+conflicting or invalid definitions separately from the rotating download
+cache when storage is available. A registry check cannot detect a changed
+body under unchanged release metadata. Use **Refresh specification** to
+check that document. Online checks never replace the built-in files.
+
+To regenerate those files, run these commands from the repository root with
+the project's Node version. Only the last command contacts miot-spec.org.
+
+```sh
+node --test scripts/miot-specs.test.mjs
+node scripts/miot-specs.mjs verify --skip chuangmi.gateway.ipc011
+node scripts/miot-specs.mjs update --skip chuangmi.gateway.ipc011
+```
+
+The December 20, 2026 snapshot comes from the public MIoT v2
+[`instances?status=released`](https://miot-spec.org/miot-spec-v2/instances?status=released)
+and `instance?type=<exact URN>` endpoints. Of 16,660 releases, 15,312
+latest documents are stored. Older versions have no body. The remaining
+latest response for `chuangmi.gateway.ipc011` v1 was malformed. Omit
+`--skip` to retry it on update or require complete coverage on verification.
+The script refuses to skip a previously available or changed release.
+
+An update fetches the index once and reuses validated shard entries or
+plain JSON with SHA-256 sidecars in `../mi-home-spec-cache` (override with
+`--cache DIR`). Identity includes model, numeric version, full type and
+timestamp. The registry provides no body checksum. Add `--refresh MODEL`
+to refetch an unchanged release. Use `--index FILE` with a saved plain
+registry for an offline update that fails on cache misses.
+
+Requests run serially at least three seconds apart, with a 30-second
+timeout and up to two retries on transient errors. Long Retry-After
+delays stop the run. HTTP supports identity, gzip, zlib deflate and
+Brotli. Local shards always use Brotli. The script checks sizes, hashes,
+single-line UTF-8 JSON, device identity and service structure. The Rust
+parser still decides which definitions the app accepts.
+
+Keep one updater running at a time. It checks the entire staged catalog
+before replacing the previous directory. If interrupted between renames,
+the next update restores `specs/miot.previous`. Restore damaged manifest,
+index or routing files from Git before retrying. Review the catalog diff
+and commit only the compressed files and metadata under `specs/miot`.
+The updater preserves the adjacent README. It can also import the previous
+binary lookup from a format 1 catalog and reuse its checked bodies offline.
 
 ### Generate icons
 
