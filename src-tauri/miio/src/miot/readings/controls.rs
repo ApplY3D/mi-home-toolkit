@@ -462,7 +462,7 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
                 })
                 .collect();
             let mut fresh = vec![];
-            super::append_batch(spec, &mut fresh, &target.did, &batch, rows);
+            super::append_batch(&selection, &mut fresh, target, &batch, rows);
             if batch.len() != expected.len() || !fresh.iter().flat_map(|s| &s.properties).zip(expected)
                 .all(|(r,(_,previous))| matches!(&r.state, ReadingState::Value { value, .. } if value == previous)) {
                 return Ok(Stale);

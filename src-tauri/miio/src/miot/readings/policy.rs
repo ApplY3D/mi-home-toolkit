@@ -198,7 +198,7 @@ impl Capability<'_> {
                     let domain = if owns(spec, service, p) {
                         capability(spec, service, p)?.domain
                     } else {
-                        panel_domain(spec, service, p, false)?
+                        panel_domain(spec, service, p, Panel::Peer)?
                     };
                     if !matches!(
                         (key == mode, &domain),
@@ -457,7 +457,7 @@ fn setting<'a>(spec: &Specification, service: &Service, p: &'a Property) -> Opti
     }
     distinct_service(spec, service, key)?;
     distinct_property(service, p, prop)?;
-    let domain = panel_domain(spec, service, p, true)?;
+    let domain = panel_domain(spec, service, p, Panel::Setting)?;
     // The full uint32 storage width alone gives no scale (722231.switch.sw3b01 11.3).
     if p.unit.as_deref().unwrap_or("none") == "none"
         && matches!(
@@ -609,11 +609,12 @@ pub(super) fn detail(
     s: &Service,
     p: &Property,
     state: &super::ReadingState,
+    pinned: bool,
 ) -> Option<&'static str> {
     let super::ReadingState::Value { value, .. } = state else {
         return None;
     };
-    let domain = panel_domain(spec, s, p, false)?;
+    let domain = panel_domain(spec, s, p, Panel::Detail { pinned })?;
     if !domain.contains(value) {
         return None;
     }
@@ -629,7 +630,13 @@ pub(super) fn detail(
     })
 }
 
-fn panel_domain(spec: &Specification, s: &Service, p: &Property, setting: bool) -> Option<Domain> {
+enum Panel {
+    Detail { pinned: bool },
+    Peer,
+    Setting,
+}
+
+fn panel_domain(spec: &Specification, s: &Service, p: &Property, purpose: Panel) -> Option<Domain> {
     let (service, _) = standard(&s.urn, spec)?;
     let property_key = standard(&p.urn, spec)?;
     let on = ("on", "00000006");
@@ -637,10 +644,22 @@ fn panel_domain(spec: &Specification, s: &Service, p: &Property, setting: bool) 
     if collides(&p.urn, on) && property_key != on {
         return None;
     }
-    if s.urn.split(':').nth(7) != p.urn.split(':').nth(7)
-        || ![service, property_key.0, &s.label, &p.label]
-            .into_iter()
-            .all(caption)
+    // Xiaomi parses components by name and ID:
+    // https://github.com/XiaoMi/ha_xiaomi_home/blob/75b3acb6325a3a8d295688b13904737d6738a6a5/custom_components/xiaomi_home/miot/miot_spec.py#L1441-L1480
+    // In 090615.switch.aikw1 2.3 only the property omits the extension.
+    // standard() checked both owners and any explicit extension above.
+    let extension = p.urn.split(':').nth(7);
+    let omitted = s.urn.split(':').nth(7) != extension;
+    if omitted
+        && (extension.is_some()
+            || p.urn.split(':').nth(5).is_none()
+            || matches!(purpose, Panel::Detail { pinned: false }))
+    {
+        return None;
+    }
+    if ![service, property_key.0, &s.label, &p.label]
+        .into_iter()
+        .all(caption)
     {
         return None;
     }
@@ -653,7 +672,7 @@ fn panel_domain(spec: &Specification, s: &Service, p: &Property, setting: bool) 
         "uint8" | "uint16" | "uint32" => {
             let max = match unit {
                 "none" if !p.values.is_empty() => u32::MAX,
-                "none" if setting => u32::MAX,
+                "none" if matches!(purpose, Panel::Setting) => u32::MAX,
                 "percentage" | "%" if p.values.is_empty() => 100,
                 "percentage" | "%" | "minutes" | "minute" | "seconds" | "second" | "hours"
                 | "hour" | "days" | "celsius" | "fahrenheit" | "kelvin" | "watt" | "volt"
@@ -666,7 +685,19 @@ fn panel_domain(spec: &Specification, s: &Service, p: &Property, setting: bool) 
                 "uint16" => 65535,
                 _ => u32::MAX,
             };
-            scalar(p, 0, max.min(limit), caption)?
+            // Compare HA's membership check:
+            // https://github.com/home-assistant/core/blob/9626cde196b681b4ec4a402eb81037d09a9c675d/homeassistant/components/select/entity.py#L86-L106
+            // 123888.aircondition.z 7.5 declares only Auto. Locally, one
+            // value can prove the observed mode but offers no edit.
+            if matches!(purpose, Panel::Peer)
+                && property_key == ("mode", "00000008")
+                && unit == "none"
+                && p.values.len() == 1
+            {
+                choices(p, 0, limit, 1, caption)?
+            } else {
+                scalar(p, 0, max.min(limit), caption)?
+            }
         }
         _ => return None,
     };
@@ -745,7 +776,17 @@ fn scalar(p: &Property, lower: u32, upper: u32, allowed: impl Fn(&str) -> bool) 
     if p.values.is_empty() {
         return range(p, lower, upper);
     }
-    if !(2..=64).contains(&p.values.len()) || p.range.is_some() {
+    choices(p, lower, upper, 2, allowed)
+}
+
+fn choices(
+    p: &Property,
+    lower: u32,
+    upper: u32,
+    minimum: usize,
+    allowed: impl Fn(&str) -> bool,
+) -> Option<Domain> {
+    if !(minimum..=64).contains(&p.values.len()) || p.range.is_some() {
         return None;
     }
     let mut labels = HashSet::new();

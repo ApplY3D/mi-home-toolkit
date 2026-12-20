@@ -250,7 +250,7 @@ impl Plan {
                 let property = service.properties.iter().find(|p| p.iid == piid)?;
                 batch.push((service, property));
             }
-            append_batch(spec, &mut services, &target.did, &batch, rows);
+            append_batch(&self.selection, &mut services, target, &batch, rows);
         }
         let values = services
             .iter()

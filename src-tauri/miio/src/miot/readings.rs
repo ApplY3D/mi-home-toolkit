@@ -584,7 +584,7 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
         let mut batch_failed = false;
         let mut complete = true;
         for (i, batch) in plan.chunks(BATCH).enumerate() {
-            let Some(spec) = spec else {
+            let Some(selected) = &selection else {
                 return Ok(Readings::Stale);
             };
             if !valid() {
@@ -606,9 +606,9 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
                     // round trip for each remaining group of properties.
                     batch_failed = true;
                     append_batch(
-                        spec,
+                        selected,
                         &mut services,
-                        &target.did,
+                        target,
                         &plan[i * BATCH..],
                         Vec::new(),
                     );
@@ -616,7 +616,7 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
                 }
                 Ok(rows) => rows,
             };
-            complete &= append_batch(spec, &mut services, &target.did, batch, rows);
+            complete &= append_batch(selected, &mut services, target, batch, rows);
         }
         let verify_spec = selection.as_ref().is_some_and(|s| !s.verified());
         if !valid() {
@@ -785,19 +785,21 @@ fn cloud_result<R: serde::de::DeserializeOwned>(
 }
 
 fn append_batch(
-    spec: &super::Specification,
+    selection: &Selection,
     services: &mut Vec<ReadingService>,
-    did: &str,
+    target: &ReadTarget,
     batch: &[(&super::Service, &Property)],
     rows: Vec<Item>,
 ) -> bool {
+    let spec = &selection.record.data.spec;
+    let pinned = selection.verified() && target.spec_type.as_ref() == Some(&spec.urn);
     // A complete cloud batch can contain explicit property errors. Every
     // planned key still needs exactly one well-formed, matching reply.
     let mut complete = rows.len() == batch.len();
     let mut matches = HashMap::new();
     for item in rows {
         let Item::Property(row) = item else { continue };
-        if row.did == did {
+        if row.did == target.did {
             // Every duplicate invalidates the key, even a third copy.
             matches
                 .entry((row.siid, row.piid))
@@ -821,7 +823,7 @@ fn append_batch(
         let hint = display_hint(spec, s, p);
         services.last_mut().unwrap().properties.push(Reading {
             detail: if hint.is_none() {
-                policy::detail(spec, s, p, &state)
+                policy::detail(spec, s, p, &state, pinned)
             } else {
                 None
             },
