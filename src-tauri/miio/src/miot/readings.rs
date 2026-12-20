@@ -482,6 +482,20 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    pub fn listed_local_device(
+        &self,
+        country: &str,
+        listed: &crate::RawTarget,
+    ) -> Option<crate::LocalDevice> {
+        let list = self.inventory.list.lock().unwrap();
+        let member = list.members.get(&listed.target.did)?.1.as_ref()?;
+        if !member.online || member.row_ref != listed.row_ref {
+            return None;
+        }
+        self.local_member(&list, country, &listed.target)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn mark_local(&self, country: &str, devices: &mut [Device]) {
         let list = self.inventory.list.lock().unwrap();
         self.mark_local_rows(&list, country, devices);

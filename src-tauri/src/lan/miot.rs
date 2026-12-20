@@ -6,6 +6,12 @@ use miio::miot::{
     Catalog, Change, ReadTarget, ReadingService, Store,
 };
 
+pub(super) struct Published {
+    revision: u64,
+    interface: if_addrs::Interface,
+    view: miio::miot::local::View,
+}
+
 impl Peer {
     async fn properties(
         &self,
@@ -43,18 +49,18 @@ impl Hub {
         if !valid() {
             return Err(Local::Skipped(miio::miot::local::Skip::Unverified));
         }
-        let rows = match Peer::open(self.network.as_ref(), a, Protocol::Miot).await {
-            Some(peer) => peer.properties(plan, target, valid).await,
-            None => None,
+        let Some(peer) = Peer::open(self.network.as_ref(), a, Protocol::Miot).await else {
+            self.failed(a);
+            return Err(Local::Standby);
         };
-        let Some(rows) = rows else {
+        let Some(rows) = peer.properties(plan, target, valid).await else {
             self.failed(a);
             return Err(Local::Standby);
         };
         if !valid() {
             return Err(Local::Standby);
         }
-        self.publish_properties(a, target, catalog, plan, rows)
+        self.publish_properties(a, target, catalog, plan, rows, &peer)
             .ok_or(Local::Standby)
     }
 
@@ -65,6 +71,7 @@ impl Hub {
         catalog: &Catalog<impl Store>,
         plan: &Plan,
         rows: Vec<ReadingService>,
+        peer: &Peer,
     ) -> Option<Readings> {
         let (readings, view) = plan.issue(catalog, target, rows)?;
         let mut shared = self.shared();
@@ -72,8 +79,62 @@ impl Hub {
             return None;
         }
         shared.retry.remove(&a.did);
-        shared.properties.insert(a.did, (a.revision, view));
+        shared.properties.insert(
+            a.did,
+            Published {
+                revision: a.revision,
+                interface: peer.socket.interface(),
+                view,
+            },
+        );
         Some(readings)
+    }
+
+    // The caller holds the per-device lock. Only the last authenticated
+    // report can select keys and the interface for this one read.
+    pub async fn read_omitted(
+        &self,
+        a: &Access,
+        target: &ReadTarget,
+        catalog: &Catalog<impl Store>,
+        page: usize,
+        current: impl Fn() -> bool,
+    ) -> Option<Vec<ReadingService>> {
+        let (batch, interface) = {
+            let shared = self.shared();
+            let shown = shared.properties.get(&a.did)?;
+            if !shared.only || shared.epoch != a.epoch || shown.revision != a.revision {
+                return None;
+            }
+            (
+                shown.view.omitted(catalog, target, page)?,
+                shown.interface.clone(),
+            )
+        };
+        let valid = || {
+            current()
+                && self
+                    .shared()
+                    .properties
+                    .get(&a.did)
+                    .is_some_and(|shown| shown.view.current(catalog, target))
+        };
+        let socket = self.network.open(a.ip)?;
+        if socket.interface() != interface || !socket.current() || !valid() {
+            return None;
+        }
+        let peer = Peer::hello(socket, a, Protocol::Miot).await?;
+        let Reply::Ok(rows) = peer
+            .call::<Rows>("get_properties", &batch.request(), valid)
+            .await
+            .ok()?
+        else {
+            return None;
+        };
+        if !peer.socket.current() || !valid() {
+            return None;
+        }
+        batch.decode(rows)
     }
 
     pub async fn write_property(
@@ -87,7 +148,7 @@ impl Hub {
         let target = &change.target;
         let (plan, previous) = {
             let mut shared = self.shared();
-            let Some((revision, view)) = shared.properties.get(&a.did) else {
+            let Some(Published { revision, view, .. }) = shared.properties.get(&a.did) else {
                 return (Stale, None);
             };
             if shared.epoch != a.epoch || *revision != a.revision {
@@ -97,7 +158,7 @@ impl Hub {
                 Ok(plan) => plan,
                 Err(result) => return (result, None),
             };
-            (plan, shared.properties.remove(&a.did).unwrap().1)
+            (plan, shared.properties.remove(&a.did).unwrap().view)
         };
         let valid = || current() && previous.current(catalog, target);
         if !valid() {
@@ -139,7 +200,7 @@ impl Hub {
             .as_deref()
             .map_or(Check::Unavailable, |rows| readback(rows, change));
         let view = if !pending && matches!(check, Check::Matched { .. }) {
-            rows.and_then(|rows| self.publish_properties(a, target, catalog, &plan, rows))
+            rows.and_then(|rows| self.publish_properties(a, target, catalog, &plan, rows, &peer))
         } else {
             None
         };

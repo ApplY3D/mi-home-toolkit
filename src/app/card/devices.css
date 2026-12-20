@@ -407,6 +407,12 @@ app-shortcut-order > .shortcut-preview {
   .device-data {
     grid-template-columns: minmax(0, 1fr);
   }
+  .device-report details section > div {
+    flex-wrap: wrap;
+  }
+  .device-report details section > div > span + span {
+    margin-inline-start: auto;
+  }
 }
 .device-tile > span {
   max-width: 100%;

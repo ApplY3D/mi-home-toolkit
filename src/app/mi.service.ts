@@ -10,6 +10,7 @@ import {
   GetDevicesResponse,
   LanControl,
   LightReading,
+  ReadingService,
   Readings,
   Specification,
   WriteResult,
@@ -71,6 +72,26 @@ export class MiService {
       target: { did, model, specType: spec_type },
       refreshSpec,
     })
+  }
+
+  async readOmitted(device: Device, page: number) {
+    const session = this.auth.session()
+    if (
+      !platform.supportsLocalLights ||
+      !this.auth.lanOnly() ||
+      session?.id !== this.sessionId ||
+      !this.currentRow(device)
+    )
+      return null
+    const { did, model, spec_type, rowRef } = device
+    const rows = await command<ReadingService[]>('read_omitted', {
+      sessionId: this.sessionId,
+      listed: { target: { did, model, specType: spec_type }, rowRef, revision: session.revision },
+      page,
+    })
+    return this.auth.session() === session && this.auth.lanOnly() && this.currentRow(device)
+      ? rows
+      : null
   }
 
   invokeAction(

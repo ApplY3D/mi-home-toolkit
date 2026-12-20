@@ -1,4 +1,5 @@
 import {
+  afterRenderEffect,
   Component,
   computed,
   DestroyRef,
@@ -8,15 +9,41 @@ import {
   output,
   resource,
   signal,
+  untracked,
 } from '@angular/core'
 import { ChevronComponent, IconComponent } from '../icon/icon.component'
 import { MiService } from '../mi.service'
 import { platform } from '../platform/platform'
 import { specUrl } from '../platform/spec-url'
-import type { Readings } from '../types'
+import type { Readings, ReadingService } from '../types'
 import type { DeviceControls } from './device-controls'
 import { answersAtHome, format } from './device-view'
 import { LanControlComponent } from './lan-control.component'
+
+// Never mutate the card snapshot or transfer controls from display-only rows.
+function mergeReadings(initial: ReadingService[], extra: ReadingService[]) {
+  let added = 0
+  const services: ReadingService[] = []
+  for (const batch of [initial, extra]) {
+    for (const { siid, label, properties } of batch) {
+      if (!properties.length) continue
+      let service = services.find((s) => s.siid === siid)
+      if (!service) {
+        service = { siid, label, properties: [] }
+        services.push(service)
+      }
+      for (const row of properties) {
+        if (service.properties.some((p) => p.piid === row.piid)) continue
+        if (batch === initial) service.properties.push(row)
+        else {
+          service.properties.push({ ...row, control: undefined })
+          added++
+        }
+      }
+    }
+  }
+  return { services, added }
+}
 
 const flags = ['read', 'write', 'notify']
 export function accessKey(access: string[] | undefined) {
@@ -76,7 +103,7 @@ export class DeviceDetailsComponent {
   report = computed(() => {
     const view = this.card().reported()
     return {
-      services: view?.snapshot.services.filter((service) => service.properties.length) ?? [],
+      ...mergeReadings(view?.snapshot.services ?? [], this.extra()),
       lights:
         view?.sections
           .map(({ id, name, fields }) => ({
@@ -143,6 +170,69 @@ export class DeviceDetailsComponent {
       : 0
   })
   overLimit = computed(() => this.omitted() - this.omittedText())
+  private eligible = computed(
+    () =>
+      platform.supportsLocalLights &&
+      this.card().lanOnly &&
+      this.card().local() === 'Active' &&
+      !this.card().reported()?.snapshot.verifySpec &&
+      !this.card().cloudOffline() &&
+      !this.card().stale() &&
+      this.device().isOnline &&
+      !!this.device().rowRef &&
+      answersAtHome(this.device()) &&
+      this.overLimit() > 0
+  )
+  // A status poll retires the old rows. Only an expansion or manual refresh
+  // requests another pass, even if a poll finishes while the panel is open.
+  private request = linkedSignal({
+    source: () => [this.card(), this.mi.auth.session()],
+    computation: (): HTMLDetailsElement | null => null,
+  })
+  private extra = linkedSignal({
+    source: () => [this.card(), this.card().readings(), this.mi.auth.session(), this.eligible()],
+    computation: (): ReadingService[] => [],
+  })
+  loading = signal(false)
+  remaining = computed(() => Math.max(0, this.overLimit() - this.report().added))
+  skipped = computed(() => (this.eligible() ? 0 : this.overLimit()))
+
+  constructor() {
+    afterRenderEffect(() => {
+      const panel = this.request()
+      if (!panel || this.loading() || this.card().busy() || this.card().checkingLan()) return
+      untracked(() => {
+        this.request.set(null)
+        if (panel.open && this.eligible()) this.load(panel, 0)
+      })
+    })
+  }
+
+  toggleReport(panel: HTMLDetailsElement) {
+    this.extra.set([])
+    this.request.set(panel.open ? panel : null)
+  }
+
+  refreshReport(panel: HTMLDetailsElement) {
+    if (this.card().busy()) return
+    this.toggleReport(panel)
+    this.card().refresh('manual')
+  }
+
+  private load(panel: HTMLDetailsElement, page: number) {
+    const previous = this.extra()
+    this.loading.set(true)
+    const started = this.card().readOmitted(page, (rows) => {
+      this.loading.set(false)
+      if (this.destroy.destroyed || !panel.open || this.extra() !== previous || !rows?.length)
+        return
+      this.extra.set([...previous, ...rows])
+      if (rows.some((s) => s.properties.some((row) => row.state.kind === 'Offline'))) return
+      if ((page + 1) * 6 < this.overLimit()) this.load(panel, page + 1)
+    })
+    if (!started) this.loading.set(false)
+  }
+
   unavailable = computed(() => count(this.coverage()?.unavailableActions))
   summary = computed(() => {
     const card = this.card()
@@ -169,8 +259,9 @@ export class DeviceDetailsComponent {
     if (available && card.cloudOffline()) lines.push('Offline fields')
     if (card.stale()) lines.push('Settings: Stale')
     if (available?.verifySpec === true) lines.push('Spec: Unverified')
-    if (this.omitted()) lines.push(`Omitted fields: ${this.omitted()}`)
-    else if (available?.truncated === true) lines.push('Truncated: Yes')
+    const omitted = this.remaining() + this.omittedText()
+    if (omitted) lines.push(`Omitted fields: ${omitted}`)
+    else if (!this.omitted() && available?.truncated === true) lines.push('Truncated: Yes')
     if (this.omittedText()) lines.push(`Text fields omitted: ${this.omittedText()}`)
     if (this.unavailable()) lines.push(`Unavailable actions: ${this.unavailable()}`)
     return lines.join('\n')
