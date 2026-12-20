@@ -204,7 +204,7 @@ describe('device cards', () => {
     ],
   })
   for (const gesture of ['toggle', 'choice', 'range'])
-    it('commits a generic panel ' + gesture + ' exactly once', async () => {
+    it.each(['panel', 'card'])(`sends generic %s ${gesture} once`, async (surface) => {
       mi.getReadings
         .mockResolvedValueOnce(stationReport('Active', 'local-first'))
         .mockImplementation(async () => stationReport('Standby', 'cloud'))
@@ -213,16 +213,21 @@ describe('device cards', () => {
       expect(fixture.componentInstance.controls()!.view()).toMatchObject({
         power: undefined,
         defaults: [],
-        shortcuts: [],
+        shortcuts: [{ key: '71-4' }, { key: '71-29' }, { key: '71-37' }],
         facts: [],
         lit: undefined,
       })
       expect(host.querySelector('article [role=switch],article select,article input')).toBeNull()
-      const panel = await open()
-      const select = panel.querySelector('select')!
-      const slider = panel.querySelector<HTMLInputElement>('input[type=range]')!
-      expect(panel.textContent).toContain('Station · Chime #71.4')
-      expect(panel.textContent).not.toContain('Apply')
+      if (surface === 'card') {
+        fixture.componentInstance.order.set([4, 29, 37].map((id) => ({ key: 'setting-71-' + id })))
+        await settle()
+      }
+      const container = surface === 'card' ? host.querySelector('article')! : await open()
+      const select = container.querySelector('select')!
+      const slider = container.querySelector<HTMLInputElement>('input[type=range]')!
+      expect(container.textContent).toContain('Station · Chime #71.4')
+      expect(container.textContent).not.toContain('Apply')
+      expect(select.title).toBe('暗')
       select.focus()
       change(select, '2')
       slider.focus()
@@ -237,7 +242,7 @@ describe('device cards', () => {
         change(slider, '45')
         expect(mi.setProperty).toHaveBeenCalledExactlyOnceWith(station, 71, 37, 'level', 40)
       } else if (gesture === 'toggle') {
-        const toggle = panel.querySelector<HTMLButtonElement>('[role=switch]')!
+        const toggle = container.querySelector<HTMLButtonElement>('[role=switch]')!
         toggle.click()
         toggle.click()
         expect(mi.setProperty).toHaveBeenCalledExactlyOnceWith(station, 71, 4, 'switch', true)
@@ -467,10 +472,135 @@ describe('device cards', () => {
       await settle()
       expect(fact()).toBe(before)
       expect(host.querySelector('article input')).toBeNull()
-      expect(fixture.componentInstance.controls()!.view()!.shortcuts).toEqual([])
+      expect(fixture.componentInstance.controls()!.view()!.defaults).toEqual([])
       expect((await open()).querySelector('input[aria-label*="#71.37"]')).not.toBeNull()
     }
   )
+
+  it.each(['Active', 'Standby'])('previews the card’s reported route (%s)', async (local) => {
+    mi.getReadings.mockResolvedValue(stationReport(local, 'list'))
+    const { open, button, settle, find } = await render(station)
+    await open()
+    button('Edit card').click()
+    await settle()
+    expect(find('.shortcut-preview .device-opener .secondary').textContent).toBe(
+      local === 'Active' ? 'Local' : 'Xiaomi Cloud'
+    )
+  })
+
+  it('pins only the selected address and resolves it against the current device report', async () => {
+    vi.stubGlobal('localStorage', new Storage())
+    const layouts = TestBed.inject(Layouts)
+    layouts.keep(['profile-a'])
+    session.set({ id: 1, revision: 0, country: 'de', profile: 'profile-a' })
+    const device = { ...station, did: 'station-41', name: 'Garden' }
+    const report = (ticket?: string) => ({
+      ...available,
+      local: ticket === 'first' ? 'Active' : 'Standby',
+      services: [4, 5].map((siid) => ({
+        siid,
+        label: 'Station',
+        properties: [1, 2].map((piid) => ({
+          piid,
+          label: 'Alert',
+          state: value(false),
+          control:
+            siid === 5 && piid === 2 && !ticket
+              ? undefined
+              : { ...toggle, setting: true, vendor: true, ticket: ticket + '-' + siid + piid },
+        })),
+      })),
+    })
+    mi.getReadings.mockResolvedValue(report('first'))
+    mi.setProperty.mockResolvedValue({ kind: 'Unsent' })
+    const { open, button, settle, fixture, find, host } = await render(device)
+    const panel = await open()
+    button('Edit card').click()
+    await settle()
+    button('Choose shortcuts').click()
+    await settle()
+    const checks = Array.from(panel.querySelectorAll<HTMLButtonElement>('[role=checkbox]'))
+    const labels = ['4.1', '4.2', '5.1', '5.2'].map(
+      (address) => 'Vendor · Station ' + address[0] + ' · Alert #' + address
+    )
+    expect(checks.map((check) => check.getAttribute('aria-label'))).toEqual(labels)
+    checks[3].click()
+    await settle()
+    const preview = find('.layout-pick')
+    expect(preview.textContent).toContain(labels[3])
+    expect(panel.querySelector('app-property-control')).toBeNull()
+    preview.click()
+    await settle()
+    button('Full width').click()
+    await settle()
+    button('Done').click()
+    await settle()
+    const pinned = () => find('article [role=switch]')
+    expect(pinned().getAttribute('aria-label')).toBe(labels[3] + ' · Garden')
+    expect(host.querySelectorAll('article [role=switch]')).toHaveLength(1)
+    const saved = [{ key: 'setting-5-2', full: true }]
+    const restarted = new Layouts()
+    restarted.keep(['profile-a', 'profile-b'])
+    const scope = {
+      profile: 'profile-a',
+      country: 'de',
+      did: device.did,
+      model: device.model,
+      group: false,
+    }
+    expect(restarted.get(scope)).toEqual(saved)
+    for (const other of [{ country: 'us' }, { profile: 'profile-b' }, { did: 'other' }])
+      expect(restarted.get({ ...scope, ...other })).toBeNull()
+    expect(localStorage.getItem('card-layouts-v1:profile-a')).not.toMatch(
+      /Station|Alert|Garden|first|station-41|dummy-secret/
+    )
+
+    const card = fixture.componentInstance.controls()!
+    const old = card.onCard()[0].field
+    mi.getReadings.mockResolvedValueOnce(report('peer'))
+    const peer = await render({ ...device, did: 'other' })
+    expect(peer.find('article [role=switch]')).toBeNull()
+    peer.fixture.componentInstance.controls()!.write(old, true)
+    const refresh = async (ticket?: string) => {
+      mi.getReadings.mockResolvedValue(report(ticket))
+      card.refresh('manual')
+      await settle()
+    }
+    press(pinned())
+    await refresh('cloud')
+    pinned().click()
+    await refresh()
+    expect(pinned()).toBeNull()
+    expect(fixture.componentInstance.order()).toEqual(saved)
+    await refresh('fresh')
+    card.write(old, true)
+    expect(mi.setProperty).not.toHaveBeenCalled()
+    expect(pinned().closest('.full')).not.toBeNull()
+    pinned().click()
+    pinned().click()
+    await settle()
+    expect(mi.setProperty).toHaveBeenCalledExactlyOnceWith(device, 5, 2, 'fresh-52', true)
+  })
+
+  it('keeps measurements and does not turn legacy layout keys into generic pins', async () => {
+    const report = stationReport('Active', 'first')
+    mi.getReadings.mockResolvedValue({
+      ...report,
+      services: [
+        ...report.services,
+        {
+          siid: 6,
+          label: 'Sensors',
+          properties: [{ piid: 1, hint: 'Measurement', label: 'Depth', state: value(12) }],
+        },
+      ],
+    })
+    const { host, fixture, settle } = await render(station)
+    expect(host.querySelector('article dl')?.textContent).toContain('Depth')
+    fixture.componentInstance.order.set([{ key: '71-4' }])
+    await settle()
+    expect(host.querySelector('article [role=switch]')).toBeNull()
+  })
 
   it('distinguishes repeated vendor property names by service and field ID', async () => {
     mi.getReadings.mockResolvedValue({
@@ -617,7 +747,7 @@ describe('device cards', () => {
     }
   )
 
-  async function dense(max = 10_003, min = 3, step = 5, unit: string | null = 'second') {
+  function numericReport(max: number, min: number, step: number, unit: string | null) {
     let reported = min + step
     mi.getReadings.mockImplementation(async () => ({
       ...available,
@@ -645,6 +775,10 @@ describe('device cards', () => {
       reported = next
       return matched(next)
     })
+  }
+
+  async function dense(max = 10_003, min = 3, step = 5, unit: string | null = 'second') {
+    numericReport(max, min, step, unit)
     const page = await render(station)
     const panel = await page.open()
     const input = panel.querySelector<HTMLInputElement>('input[enterkeyhint=done]')!
@@ -676,6 +810,28 @@ describe('device cards', () => {
       await settle()
       expect(mi.setProperty).toHaveBeenCalledExactlyOnceWith(station, 71, 41, 'exact', Number(text))
       expect(input.value).toBe(String(Number(text)))
+    }
+  )
+
+  it.each([
+    [-23, -15, 1, '-20'],
+    [-0.25, 0.75, 0.5, '-0.25'],
+    [2, 655352, 0.012, '2.036'],
+  ] as const)(
+    'sends a pinned setting starting at %s exactly once',
+    async (min, max, step, text) => {
+      numericReport(max, min, step, 'celsius')
+      const { host, fixture, settle } = await render(station)
+      fixture.componentInstance.order.set([{ key: 'setting-71-41' }])
+      await settle()
+      const input = host.querySelector<HTMLInputElement>('article input[enterkeyhint=done]')!
+      input.focus()
+      input.value = text
+      input.dispatchEvent(new InputEvent('input', { bubbles: true }))
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+      await settle()
+      expect(mi.setProperty).toHaveBeenCalledExactlyOnceWith(station, 71, 41, 'exact', Number(text))
+      expect(mi.invokeAction).not.toHaveBeenCalled()
     }
   )
 

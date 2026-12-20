@@ -34,6 +34,10 @@ pub enum CommandError {
     TooManyAnswers,
     RequestFailed,
     CommandInterrupted,
+    RawUnsent,
+    RawRejected,
+    RawTooLarge,
+    RawBusy,
     StorageUnavailable,
     RestoreFailed,
     /// The user allows only local control.
@@ -202,6 +206,8 @@ pub struct AppState<T: HttpTransport = ReqwestTransport> {
     catalog: Arc<Catalog<FileStore>>,
     inner: Arc<Mutex<Inner<T>>>,
     storage: Storage,
+    waits: Arc<miio::Waits>,
+    reads: Arc<miio::Waits>,
     lan: Arc<Hub>,
 }
 
@@ -219,6 +225,8 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
         Self {
             lan: lan.clone(),
             storage,
+            waits: Arc::default(),
+            reads: Arc::default(),
             transport,
             catalog: Arc::new(Catalog::new(FileStore(catalog_dir))),
             inner: Arc::new(Mutex::new(Inner {
@@ -877,6 +885,12 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
         id: u64,
         target: &ReadTarget,
     ) -> Result<miio::miot::LanControl> {
+        self.reads
+            .run(id, &target.did, self.lan_status(id, target))
+            .await
+            .unwrap_or(Ok(miio::miot::LanControl::Busy))
+    }
+    async fn lan_status(&self, id: u64, target: &ReadTarget) -> Result<miio::miot::LanControl> {
         let Some(route) = self.lan.cloud_route() else {
             return Ok(miio::miot::LanControl::Unavailable);
         };
@@ -1292,7 +1306,7 @@ impl<T: HttpTransport> Drop for Login<'_, T> {
 }
 
 mod local;
-pub use local::{Report, Written};
+pub use local::{RawRoute, Report, Written};
 
 #[cfg(test)]
 mod tests;

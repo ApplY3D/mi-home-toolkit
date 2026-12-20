@@ -174,7 +174,8 @@ import {
               {{ title }}
               <select
                 #choice
-                class="select w-auto min-w-0 max-w-full"
+                class="select w-auto min-w-0 max-w-full py-1 whitespace-normal"
+                [attr.title]="state.choice"
                 [attr.aria-label]="label()"
                 [disabled]="blocked() && !control.setting"
                 [attr.aria-disabled]="blocked()"

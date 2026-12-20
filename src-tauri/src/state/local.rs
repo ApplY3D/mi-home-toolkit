@@ -3,6 +3,13 @@ use super::*;
 use crate::lan::{Access, Local};
 use miio::miot::{ActionResult, Change, Invocation, LightChange, WriteResult};
 
+#[derive(Deserialize, Clone, Copy, PartialEq)]
+pub enum RawRoute {
+    Cloud,
+    AutoLan,
+    LanOnly,
+}
+
 #[derive(Serialize)]
 pub struct Report {
     #[serde(flatten)]
@@ -47,6 +54,25 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
     /// Read the device itself when possible, otherwise the cloud at once. With
     /// LAN only the cloud part answers without any request.
     pub async fn report(&self, id: u64, target: &ReadTarget, refresh_spec: bool) -> Result<Report> {
+        self.reads
+            .run(
+                id,
+                &target.did,
+                self.status_report(id, target, refresh_spec),
+            )
+            .await
+            .unwrap_or(Ok(Report {
+                readings: Readings::Busy,
+                local: None,
+            }))
+    }
+
+    async fn status_report(
+        &self,
+        id: u64,
+        target: &ReadTarget,
+        refresh_spec: bool,
+    ) -> Result<Report> {
         let cloud = |readings| Report {
             readings,
             local: None,
@@ -62,7 +88,7 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
         let local = if target.legacy_light() {
             self.lan.read(&access, refresh_spec, current).await
         } else {
-            self.lan.forget(&target.did);
+            self.lan.revoke(&target.did);
             match self
                 .catalog
                 .check_local_plan(&self.transport, target, refresh_spec, self.lan.only())
@@ -195,6 +221,76 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
             return Ok(ActionResult::Busy);
         };
         self.invoke_action(id, invocation).await
+    }
+
+    pub async fn stop_command(&self, id: u64, command_id: &str) {
+        self.waits.stop(id, command_id).await;
+    }
+
+    pub async fn raw_command(
+        &self,
+        id: u64,
+        raw: &miio::RawTarget,
+        route: RawRoute,
+        command_id: &str,
+        method: &str,
+        params: Option<&str>,
+    ) -> Result<Value> {
+        if method.trim().is_empty() || command_id.is_empty() {
+            return Err(CommandError::InvalidParams);
+        }
+        self.waits
+            .run(id, command_id, async {
+                let target = &raw.target;
+                self.reads.stop(id, &target.did).await;
+                if route == RawRoute::Cloud {
+                    return self.run_command(id, raw, method, params).await;
+                }
+                let _guard = self
+                    .lan
+                    .exclusive(&target.did)
+                    .ok_or(CommandError::RawBusy)?;
+                let params = params
+                    .map(serde_json::from_str)
+                    .transpose()
+                    .map_err(|_| CommandError::InvalidParams)?
+                    .unwrap_or(Value::Null);
+                if method.len() > 2048 || params.to_string().len() > 2048 {
+                    return Err(CommandError::RawTooLarge);
+                }
+                let session = self.inner.lock().unwrap().session(id)?.clone();
+                let access = || {
+                    let state = self.inner.lock().unwrap();
+                    let s = state.session(id).ok()?;
+                    if !Arc::ptr_eq(&session.client, &s.client)
+                        || s.info.revision != raw.revision
+                        || self.lan.only() != (route == RawRoute::LanOnly)
+                    {
+                        return None;
+                    }
+                    s.client
+                        .listed_local_device(&s.info.country, raw)
+                        .map(|d| self.lan.access(d))
+                };
+                let device = access().ok_or(CommandError::RawUnsent)?;
+                let current = || access().as_ref() == Some(&device);
+                let _operation = session
+                    .client
+                    .local_command(&session.info.country, raw)
+                    .map_err(|_| CommandError::RawBusy)?;
+                self.lan.revoke(&target.did);
+                self.lan
+                    .raw(&device, target, &self.catalog, method, &params, current)
+                    .await
+                    .map_err(|error| match error {
+                        WriteResult::Invalid => CommandError::RawTooLarge,
+                        WriteResult::Unsent | WriteResult::Stale => CommandError::RawUnsent,
+                        WriteResult::Rejected => CommandError::RawRejected,
+                        _ => CommandError::RequestFailed,
+                    })
+            })
+            .await
+            .unwrap_or(Err(CommandError::Cancelled))
     }
 
     pub async fn run_command(

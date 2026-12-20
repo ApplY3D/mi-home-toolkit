@@ -63,7 +63,10 @@ export class DeviceComponent {
   executeCommand = output<Device>()
   // The list can observe a newly inserted card before its device is bound.
   device = input<Device | null>(null)
-  manual = input(false)
+  setupOpen = input(false)
+  commandPending = input(false)
+  reviewing = input(false)
+  manual = computed(() => this.setupOpen() || this.commandPending() || this.reviewing())
   currentDevice = linkedSignal(() => this.device())
   refreshFailed = linkedSignal({ source: this.device, computation: () => false })
   // A renewed client can replace every row, even when the sign-in, region
@@ -97,7 +100,9 @@ export class DeviceComponent {
   private title = viewChild<ElementRef<HTMLElement>>('title')
   private infoLink = viewChild<ElementRef<HTMLButtonElement>>('infoLink')
   private editLink = viewChild<ElementRef<HTMLButtonElement>>('editLink')
-  private returning?: 'edit' | 'info'
+  private returning?: 'edit' | 'info' | 'raw'
+  private panelScroll = 0
+  private infoScroll = 0
   // A layout choice follows the account, server and device spec. Drafts
   // and grants never do. A renewal or temporary failure keeps the scope.
   private scope = computed(
@@ -147,6 +152,8 @@ export class DeviceComponent {
       this.queue,
       this.order,
       this.manual,
+      this.commandPending,
+      this.reviewing,
       notice,
       this.offlineCheck(),
       () =>
@@ -162,7 +169,7 @@ export class DeviceComponent {
     // Share one delay across the card and panel. Fast local replies keep the refresh icon.
     afterRenderEffect((cleanup) => {
       const card = this.controls()
-      if (!card?.busy()) return
+      if (!card?.refreshBusy()) return
       const timer = setTimeout(() => card.spinning.set(true), 300)
       cleanup(() => {
         clearTimeout(timer)
@@ -203,15 +210,20 @@ export class DeviceComponent {
     afterRenderEffect(() => {
       const title = this.title()?.nativeElement
       if (!title) return
-      const link =
-        this.returning === 'edit'
-          ? this.editLink()
-          : this.returning === 'info'
-            ? this.infoLink()
-            : null
+      const sheet = title.closest<HTMLElement>('.modal-box')
+      const target = this.returning
       this.returning = undefined
-      title.closest('.modal-box')?.scrollTo?.(0, 0)
-      const destination = link?.nativeElement ?? title
+      const link =
+        target === 'raw'
+          ? sheet?.querySelector<HTMLButtonElement>('app-device-details [aria-haspopup="dialog"]')
+          : target === 'edit'
+            ? this.editLink()?.nativeElement
+            : target === 'info'
+              ? this.infoLink()?.nativeElement
+              : null
+      if (sheet)
+        sheet.scrollTop = link ? (target === 'raw' ? this.infoScroll : this.panelScroll) : 0
+      const destination = link ?? title
       destination.focus()
     })
     afterRenderEffect(() => {
@@ -280,9 +292,28 @@ export class DeviceComponent {
     this.resume()
   }
 
+  showInfo(card: DeviceControls) {
+    this.panelScroll = this.scrollTop()
+    card.cancelEdit()
+    this.details.set(true)
+  }
+
+  private scrollTop() {
+    return this.title()?.nativeElement.closest('.modal-box')?.scrollTop ?? 0
+  }
+
+  // Rebuild Device info from the current row. Never retain a token reveal or a draft.
+  returnToInfo() {
+    if (this.destroy.destroyed || !this.controls()?.hasRaw || this.panel()) return
+    this.returning = 'raw'
+    this.open()
+    this.details.set(true)
+  }
+
   // A placeholder from an earlier read is not a basis for a saved layout.
   edit(card: DeviceControls) {
     if (!card.reported()) return
+    this.panelScroll = this.scrollTop()
     card.cancelEdit()
     this.editing.set(true)
   }
@@ -340,6 +371,7 @@ export class DeviceComponent {
       !this.details()
     )
       return
+    this.infoScroll = this.scrollTop()
     this.close()
     this.executeCommand.emit(card.device)
   }

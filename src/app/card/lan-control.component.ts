@@ -44,6 +44,8 @@ import type { DeviceControls } from './device-controls'
             Offline
           } @else if (card.readings()?.kind === 'Renewed' || lan?.kind === 'Stale') {
             Refresh needed
+          } @else if (card.commandPending() || card.commandUnconfirmed() || card.reviewing()) {
+            Paused
           } @else if (!lan || card.checkingLan()) {
             Checking…
           } @else if (lan.kind === 'Busy') {

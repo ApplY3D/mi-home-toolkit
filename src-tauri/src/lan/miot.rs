@@ -12,6 +12,27 @@ pub(super) struct Published {
     view: miio::miot::local::View,
 }
 
+pub(super) struct Verified {
+    revision: u64,
+    issued: Stamp,
+    interface: if_addrs::Interface,
+    check: Option<Plan>,
+}
+
+impl Shared {
+    pub(super) fn verify(&mut self, a: &Access, peer: &Peer, check: Option<Plan>) {
+        self.verified.insert(
+            a.did,
+            Arc::new(Verified {
+                revision: a.revision,
+                issued: Stamp::now(),
+                interface: peer.socket.interface(),
+                check,
+            }),
+        );
+    }
+}
+
 impl Peer {
     async fn properties(
         &self,
@@ -33,6 +54,55 @@ impl Peer {
 }
 
 impl Hub {
+    /// The user selects the raw payload. Authenticate the current peer on
+    /// this socket with a separate, known status read before dispatch.
+    pub async fn raw(
+        &self,
+        a: &Access,
+        target: &ReadTarget,
+        catalog: &Catalog<impl Store>,
+        method: &str,
+        params: &Value,
+        current: impl Fn() -> bool,
+    ) -> Result<Value, WriteResult> {
+        use WriteResult::*;
+        let verified = self.shared().verified.get(&a.did).cloned().ok_or(Unsent)?;
+        let valid = || {
+            current()
+                && verified.revision == a.revision
+                && verified.issued.age() < LIFETIME
+                && verified
+                    .check
+                    .as_ref()
+                    .is_none_or(|plan| plan.current(catalog, target))
+        };
+        if !valid() || target.legacy_light() != verified.check.is_none() {
+            return Err(Unsent);
+        }
+        let socket = self.network.open(a.ip).ok_or(Unsent)?;
+        if socket.interface() != verified.interface || !socket.current() {
+            return Err(Unsent);
+        }
+        let protocol = if verified.check.is_some() {
+            Protocol::Miot
+        } else {
+            Protocol::Classic
+        };
+        let peer = Peer::hello(socket, a, protocol).await.ok_or(Unsent)?;
+        let authenticated = match &verified.check {
+            None => peer.read(&valid).await.is_some(),
+            Some(plan) => peer.properties(plan, target, &valid).await.is_some(),
+        };
+        if !authenticated {
+            return Err(Unsent);
+        }
+        match peer.call::<Value>(method, params, valid).await? {
+            Reply::Ok(value) if peer.socket.current() && current() => Ok(value),
+            Reply::Rejected => Err(Rejected),
+            _ => Err(Unknown),
+        }
+    }
+
     pub async fn read_properties(
         &self,
         a: &Access,
@@ -74,11 +144,17 @@ impl Hub {
         peer: &Peer,
     ) -> Option<Readings> {
         let (readings, view) = plan.issue(catalog, target, rows)?;
+        let check = view.raw_check(catalog);
         let mut shared = self.shared();
         if shared.epoch != a.epoch {
             return None;
         }
         shared.retry.remove(&a.did);
+        if let Some(check) = check {
+            shared.verify(a, peer, Some(check));
+        } else {
+            shared.verified.remove(&a.did);
+        }
         shared.properties.insert(
             a.did,
             Published {

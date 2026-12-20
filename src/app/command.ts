@@ -23,6 +23,10 @@ const messages = {
     'Could not verify this account. Check your connection and retry, or sign in with your password.',
   RequestFailed: 'Request failed. Check your connection and try again.',
   LanOnly: 'Not available with LAN only.',
+  RawBusy: 'Another change is in progress. Try again shortly.',
+  RawUnsent: 'LAN unavailable. Command not sent.',
+  RawRejected: 'Device rejected this command.',
+  RawTooLarge: 'Command too large for LAN.',
   CommandInterrupted:
     'Session renewed. The command was not repeated. Check the device before trying again.',
 }

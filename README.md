@@ -56,7 +56,13 @@ on this computer.
 Open a device to see its readings and controls. For example, a humidifier
 can show both the measured humidity and an adjustable target. A plug's
 indicator light is separate from the outlet. Open the panel to switch an
-outlet or an individual wall switch. Use **Edit card** to add a shortcut.
+outlet or an individual wall switch.
+
+Use **Edit card → Choose shortcuts** to pin a setting. Check the service,
+property and address (for example, **#71.4**) when names repeat. Generic
+settings appear on the card only if you add them. If a control becomes
+unavailable, its shortcut stays hidden until the control returns.
+
 If a setting can't be verified, it stays read-only or appears only under
 **Device info → Reported values**.
 

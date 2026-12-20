@@ -12,7 +12,8 @@ import type {
   Readings,
   WriteResult,
 } from '../types'
-import type { MiService } from '../mi.service'
+import { platform } from '../platform/platform'
+import type { MiService, RawRoute } from '../mi.service'
 import { ReadQueue } from './read-queue'
 import { writeMessage } from './write-message'
 import {
@@ -322,6 +323,8 @@ export class DeviceControls {
   private checking = computed(() => [...this.choices().values()].some((c) => c.checking))
   spinning = signal(false)
   busy = computed(() => this.working() || this.manual() || this.pending())
+  commandUnconfirmed = signal(false)
+  refreshBusy = computed(() => this.busy() && !this.commandPending() && !this.reviewing())
   // Property controls accept the next choice while an earlier one settles. A
   // replacement card shows the last view without grants until its own read.
   locked = computed(
@@ -334,11 +337,30 @@ export class DeviceControls {
       this.checking() ||
       this.readings()?.kind !== 'Available'
   )
-  // Raw commands have their own per-device exclusion in the dialog. Never
-  // offer one beside a read, a send or an unconfirmed choice.
+  // An ordinary read can be superseded. Keep actual changes exclusive.
+  private sending = signal(false)
+  private lastLocal = signal(false)
+  rawRoute = computed<RawRoute | null>(() => {
+    const local = this.readings() === undefined ? this.lastLocal() : this.local() === 'Active'
+    if (platform.supportsLocalLights && answersAtHome(this.device) && local)
+      return this.lanOnly ? 'LanOnly' : 'AutoLan'
+    return this.lanOnly ? null : 'Cloud'
+  })
   rawBlocked = computed(
-    () => this.lanOnly || this.working() || this.checkingLan() || this.pending()
+    () => !this.rawRoute() || this.refreshingDevice() || this.sending() || this.pending()
   )
+
+  startCommand(route: RawRoute) {
+    this.invalidate()
+    // Status grants expire on send. The route is only a hint for the next
+    // command, which must authenticate the endpoint again.
+    this.lastLocal.set(route !== 'Cloud')
+  }
+
+  localUnavailable() {
+    this.lastLocal.set(false)
+  }
+
   stale = signal(false)
   view = computed(() => {
     const read = this.readings()
@@ -399,6 +421,9 @@ export class DeviceControls {
     return data?.kind === 'Available' && hasValue(data)
   })
   status = computed(() => {
+    if (this.commandUnconfirmed()) return 'Command unconfirmed'
+    if (this.commandPending()) return 'Sending command…'
+    if (this.reviewing()) return 'Status paused'
     if (this.missedOffline()) return 'Offline'
     if (!this.canRead) return this.lanOnly ? 'Unavailable with LAN only' : 'Offline in list'
     const data = this.readings()
@@ -473,7 +498,7 @@ export class DeviceControls {
     )
   }
   get hasRaw() {
-    return !this.lanOnly && !this.group && this.device.isOnline
+    return !this.group && this.device.isOnline && !!this.rawRoute()
   }
   onCard = computed(() => {
     const view = this.view()
@@ -530,6 +555,8 @@ export class DeviceControls {
     private queue: ReadQueue,
     readonly order: () => Layout | null,
     private manual: () => boolean,
+    readonly commandPending: () => boolean,
+    readonly reviewing: () => boolean,
     private notice: DeviceNotice,
     private offlineCheck: WritableSignal<OfflineCheck | undefined>,
     private current: () => boolean
@@ -574,6 +601,8 @@ export class DeviceControls {
   }
 
   invalidate(notice = '') {
+    this.commandUnconfirmed.set(false)
+    this.lastLocal.set(false)
     this.localVerified = false
     this.stop()
     this.stale.set(false)
@@ -746,7 +775,7 @@ export class DeviceControls {
   // Only successful, actionable views need a replacement before the grants expire.
   // While a gesture is in progress, leave its exact snapshot intact until expiry.
   private schedule() {
-    if (!this.inView() || this.busy() || this.held) return
+    if (this.commandUnconfirmed() || !this.inView() || this.busy() || this.held) return
     this.stopTimer()
     if (this.unread) return this.refresh()
     if (this.changed && !this.gathering && !this.edit) return this.refresh('renew')
@@ -789,11 +818,14 @@ export class DeviceControls {
 
   refresh(mode: 'auto' | 'manual' | 'renew' | 'confirm' = 'auto') {
     const manual = mode === 'manual'
+    // A lost IPC reply must not queue another request in front of a user retry.
+    if (!manual && this.commandUnconfirmed()) return
     const background = mode === 'renew'
     const confirm = mode === 'confirm'
     if (!manual && !confirm && this.missedOffline() && !this.retryDue()) return
     if (confirm !== this.pending() || this.working() || this.manual()) return
     if (!this.canRead || !this.inView()) return
+    this.commandUnconfirmed.set(false)
     this.cancel?.()
     this.cancelLan?.()
     if (!confirm) this.dropEdit()
@@ -1283,6 +1315,7 @@ export class DeviceControls {
         this.stopTimer()
         clearTimeout(this.limit)
         this.operating.set(true)
+        this.sending.set(true)
         this.set({ ...choice, sent: value })
         // A change can alter the power or mode that other grants rely on. Only
         // another MIoT switch or brightness stays valid beside a MIoT change.
@@ -1299,6 +1332,7 @@ export class DeviceControls {
           (): WriteResult => ({ kind: 'Unknown' })
         )
         clearTimeout(notice)
+        this.sending.set(false)
         this.operating.set(false)
         const interrupted = this.interrupted
         this.interrupted = undefined
@@ -1454,10 +1488,12 @@ export class DeviceControls {
         this.stopTimer()
         this.operating.set(true)
         this.exclusive.set(true)
+        this.sending.set(true)
         this.changingLan.set(lan)
         this.message.set(label + ' · Sending…')
         const stamp = new GrantStamp(this.mi)
         const result = await operation().catch((): WriteResult => ({ kind: 'Unknown' }))
+        this.sending.set(false)
         this.changingLan.set(false)
         this.exclusive.set(false)
         this.operating.set(false)

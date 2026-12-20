@@ -16,6 +16,8 @@ import {
   WriteResult,
 } from './types'
 
+export type RawRoute = 'AutoLan' | 'LanOnly' | 'Cloud'
+
 type DeviceReply<T> = {
   session: Session
   inventory?: { version: number; devices: Device[] }
@@ -36,12 +38,13 @@ export class MiService {
     return () => clearInterval(timer)
   }
 
-  private async request<T>(name: string, args: Record<string, unknown> = {}) {
+  private async request<T>(name: string, args: Record<string, unknown> = {}, active = () => true) {
     const sessionId = this.sessionId
     if (this.auth.session()?.id !== sessionId) throw new CommandError('StaleSession')
     const request = { ...args, sessionId }
     try {
       const reply = await command<DeviceReply<T>>(name, request)
+      if (!active()) throw new CommandError('Cancelled')
       if (reply.session.id !== sessionId) throw new CommandError('StaleSession')
       if (reply.inventory)
         this.auth.publishInventory(reply.session, reply.inventory, name === 'get_device')
@@ -50,7 +53,7 @@ export class MiService {
       if (this.auth.session()?.id !== sessionId) throw new CommandError('StaleSession')
       return reply.result.Ok
     } catch (error) {
-      if (error instanceof CommandError && error.kind === 'SessionExpired') {
+      if (active() && error instanceof CommandError && error.kind === 'SessionExpired') {
         await this.auth.expire(sessionId, error)
       }
       throw error
@@ -147,7 +150,18 @@ export class MiService {
     return rows.length === 1 && rows[0] === device && !!device.rowRef && device.isOnline
   }
 
+  commandId() {
+    return crypto.getRandomValues(new Uint32Array(4)).join('-')
+  }
+
+  stopCommand(commandId: string) {
+    return command<void>('stop_command', { sessionId: this.sessionId, commandId }).catch(() => {})
+  }
+
   callDevice(data: {
+    route?: RawRoute
+    commandId?: string
+    active?: () => boolean
     device: Pick<Device, 'did' | 'model' | 'spec_type' | 'rowRef'>
     revision: number
     method: string
@@ -159,11 +173,17 @@ export class MiService {
       method,
       params,
     } = data
-    return this.request<unknown>('call_device', {
-      raw: { target: { did, model, specType: spec_type }, rowRef, revision },
-      method,
-      params: params || undefined,
-    })
+    return this.request<unknown>(
+      'call_device',
+      {
+        route: data.route ?? 'Cloud',
+        commandId: data.commandId ?? this.commandId(),
+        raw: { target: { did, model, specType: spec_type }, rowRef, revision },
+        method,
+        params: params || undefined,
+      },
+      data.active
+    )
   }
 
   readLanControl({ did, model, spec_type }: Device) {

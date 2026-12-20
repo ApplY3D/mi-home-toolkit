@@ -85,6 +85,50 @@ pub const COUNTRIES: &[(&str, &str)] = &[
     ("de", "Germany"),
 ];
 
+type Stop = tokio::sync::oneshot::Sender<tokio::sync::oneshot::Sender<()>>;
+
+/// Scope Stop waiting to one operation. Drop its transport future and device
+/// guard before acknowledging the stop. This cannot recall a sent packet.
+#[derive(Default)]
+pub struct Waits(std::sync::Mutex<std::collections::HashMap<(u64, String), Stop>>);
+
+impl Waits {
+    pub async fn run<R>(
+        &self,
+        session: u64,
+        key: &str,
+        task: impl std::future::Future<Output = R>,
+    ) -> Option<R> {
+        let (send, stop) = tokio::sync::oneshot::channel::<tokio::sync::oneshot::Sender<()>>();
+        let id = (session, key.to_owned());
+        {
+            let mut waits = self.0.lock().unwrap();
+            waits.retain(|_, tx| !tx.is_closed());
+            if waits.contains_key(&id) {
+                return None;
+            }
+            waits.insert(id, send);
+        }
+        let result = tokio::select! {
+            biased;
+            _ack = stop => None,
+            result = task => Some(result)
+        };
+        self.0.lock().unwrap().retain(|_, tx| !tx.is_closed());
+        result
+    }
+
+    pub async fn stop(&self, session: u64, key: &str) {
+        let wait = self.0.lock().unwrap().remove(&(session, key.to_owned()));
+        if let Some(wait) = wait {
+            let (ack, done) = tokio::sync::oneshot::channel();
+            if wait.send(ack).is_ok() {
+                let _ = done.await;
+            }
+        }
+    }
+}
+
 pub struct MiCloudProtocol<T: HttpTransport> {
     transport: T,
     session: Option<Session>,
@@ -406,6 +450,16 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
     }
 
     /// UI commands must name the exact row that opened the draft.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn local_command<'a>(
+        &'a self,
+        country: &str,
+        raw: &'a RawTarget,
+    ) -> Result<impl Drop + 'a> {
+        self.inventory
+            .manual_command(&raw.target.did, Some((country, raw)))
+    }
+
     pub async fn call_listed_device(
         &self,
         country: &str,

@@ -252,15 +252,34 @@ async fn call_device(
     state: State<'_, AppState>,
     session_id: u64,
     raw: miio::RawTarget,
+    route: state::RawRoute,
+    command_id: String,
     method: String,
     params: Option<String>,
 ) -> Result<DeviceReply<Value>, CommandError> {
     state
         .device_reply(
             session_id,
-            state.run_command(session_id, &raw, &method, params.as_deref()),
+            state.raw_command(
+                session_id,
+                &raw,
+                route,
+                &command_id,
+                &method,
+                params.as_deref(),
+            ),
         )
         .await
+}
+
+#[tauri::command]
+async fn stop_command(
+    state: State<'_, AppState>,
+    session_id: u64,
+    command_id: String,
+) -> Result<(), ()> {
+    state.stop_command(session_id, &command_id).await;
+    Ok(())
 }
 
 #[tauri::command]
@@ -314,6 +333,7 @@ fn main() -> anyhow::Result<()> {
             set_property,
             invoke_action,
             call_device,
+            stop_command,
             set_lan_only
         ])
         .build(tauri::generate_context!())?;

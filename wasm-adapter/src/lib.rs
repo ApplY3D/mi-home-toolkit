@@ -130,8 +130,15 @@ enum Command {
         session_id: u32,
         did: String,
     },
+    #[serde(rename = "stop_command")]
+    StopWaiting {
+        session_id: u32,
+        command_id: String,
+    },
     CallDevice {
         session_id: u32,
+        command_id: Option<String>,
+        route: Option<String>,
         raw: miio::RawTarget,
         method: String,
         params: Option<String>,
@@ -269,6 +276,8 @@ impl State {
 
 #[wasm_bindgen]
 pub struct Browser {
+    waits: miio::Waits,
+    reads: miio::Waits,
     catalog: miio::miot::Catalog<catalog::IndexedDb>,
     state: RefCell<State>,
 }
@@ -276,6 +285,8 @@ pub struct Browser {
 impl Default for Browser {
     fn default() -> Self {
         Self {
+            waits: Default::default(),
+            reads: Default::default(),
             catalog: miio::miot::Catalog::new(catalog::IndexedDb),
             state: RefCell::default(),
         }
@@ -404,21 +415,31 @@ impl Browser {
                 )
                 .await
             }
-            Command::ReadLanControl { session_id, target } => {
-                self.request(
-                    session_id,
-                    false,
-                    async |s| {
-                        s.client
-                            .read_lan_control(&self.catalog, &s.country, &target, || {
-                                self.current_client(session_id, s)
-                            })
-                            .await
-                    },
-                    |_, _| Ok(miio::miot::LanControl::Renewed),
+            Command::ReadLanControl { session_id, target } => self
+                .reads
+                .run(
+                    session_id.into(),
+                    &target.did,
+                    self.request(
+                        session_id,
+                        false,
+                        async |s| {
+                            s.client
+                                .read_lan_control(&self.catalog, &s.country, &target, || {
+                                    self.current_client(session_id, s)
+                                })
+                                .await
+                        },
+                        |_, _| Ok(miio::miot::LanControl::Renewed),
+                    ),
                 )
                 .await
-            }
+                .unwrap_or_else(|| {
+                    self.state
+                        .borrow()
+                        .session(session_id)?
+                        .reply(Ok(miio::miot::LanControl::Busy), false)
+                }),
             Command::SetLight { session_id, change } => {
                 self.request(
                     session_id,
@@ -453,25 +474,35 @@ impl Browser {
                 session_id,
                 target,
                 refresh_spec,
-            } => {
-                self.request(
-                    session_id,
-                    false,
-                    async |s| {
-                        s.client
-                            .read_properties(
-                                &self.catalog,
-                                &s.country,
-                                &target,
-                                refresh_spec,
-                                || self.current_client(session_id, s),
-                            )
-                            .await
-                    },
-                    |_, _| Ok(miio::miot::Readings::Renewed),
+            } => self
+                .reads
+                .run(
+                    session_id.into(),
+                    &target.did,
+                    self.request(
+                        session_id,
+                        false,
+                        async |s| {
+                            s.client
+                                .read_properties(
+                                    &self.catalog,
+                                    &s.country,
+                                    &target,
+                                    refresh_spec,
+                                    || self.current_client(session_id, s),
+                                )
+                                .await
+                        },
+                        |_, _| Ok(miio::miot::Readings::Renewed),
+                    ),
                 )
                 .await
-            }
+                .unwrap_or_else(|| {
+                    self.state
+                        .borrow()
+                        .session(session_id)?
+                        .reply(Ok(miio::miot::Readings::Busy), false)
+                }),
             Command::GetDevices { session_id } => {
                 {
                     let mut state = self.state.borrow_mut();
@@ -497,8 +528,17 @@ impl Browser {
                 )
                 .await
             }
+            Command::StopWaiting {
+                session_id,
+                command_id,
+            } => {
+                self.waits.stop(session_id.into(), &command_id).await;
+                Ok(JsValue::NULL)
+            }
             Command::CallDevice {
                 session_id,
+                command_id,
+                route,
                 raw,
                 method,
                 params,
@@ -508,22 +548,36 @@ impl Browser {
                     .map(serde_json::from_str)
                     .transpose()
                     .map_err(|_| InvalidParams)?;
-                self.request(
-                    session_id,
-                    false,
-                    async |s| {
-                        if raw.revision != u64::from(s.revision) {
-                            anyhow::bail!("Stale draft");
-                        }
-                        s.client
-                            .call_listed_device(&s.country, &raw, &method, params, || {
-                                self.current_client(session_id, s)
-                            })
-                            .await
-                    },
-                    |_, _| Err(CommandInterrupted),
-                )
-                .await
+                if route.is_some_and(|name| name != "Cloud") {
+                    return Err(InvalidParams);
+                }
+                let operation = async {
+                    self.reads.stop(session_id.into(), &raw.target.did).await;
+                    self.request(
+                        session_id,
+                        false,
+                        async |s| {
+                            if raw.revision != u64::from(s.revision) {
+                                anyhow::bail!("Stale draft");
+                            }
+                            s.client
+                                .call_listed_device(&s.country, &raw, &method, params, || {
+                                    self.current_client(session_id, s)
+                                })
+                                .await
+                        },
+                        |_, _| Err(CommandInterrupted),
+                    )
+                    .await
+                };
+                match command_id {
+                    Some(key) => self
+                        .waits
+                        .run(session_id.into(), &key, operation)
+                        .await
+                        .unwrap_or(Err(Cancelled)),
+                    None => operation.await,
+                }
             }
         }
     }

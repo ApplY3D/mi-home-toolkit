@@ -578,7 +578,7 @@ describe('desktop sign-in and devices', () => {
     expect(page.querySelectorAll('dialog[open]')).toHaveLength(1)
     expect(dialog.querySelector('input')?.value).toBe('')
     expect(page.innerHTML).not.toContain(revealed)
-    button(dialog, 'Close').click()
+    dialog.querySelector<HTMLButtonElement>('[aria-label=Close]')!.click()
     await fixture.whenStable()
     expect(dialog.open).toBe(false)
     expect(document.activeElement === opener).toBe(true)
@@ -704,7 +704,7 @@ describe('desktop sign-in and devices', () => {
     expect(page.textContent).toContain('1 of 2 online')
   })
 
-  it('keeps a pending manual command open and clears its result on close', async () => {
+  it('defers inventory replacement until dismissal and clears the result on close', async () => {
     const { page, fixture } = await renderLamp()
     const open = page.querySelector<HTMLButtonElement>('article [aria-haspopup]')!
     await openCommand(page)
@@ -719,16 +719,16 @@ describe('desktop sign-in and devices', () => {
     method.dispatchEvent(new Event('input'))
     method.form!.requestSubmit()
     method.form!.requestSubmit()
-    await expect.poll(() => result.value).toContain('Loading')
-    dialog.dispatchEvent(new Event('cancel', { cancelable: true }))
+    await expect.poll(() => dialog.textContent).toContain('Sending…')
     method.form!.requestSubmit()
     await fixture.whenStable()
     expect(dialog.open).toBe(true)
     expect(ipc.mock.calls.filter(([cmd]) => cmd === 'call_device')).toHaveLength(1)
     command.resolve({ message: 'sample'.repeat(200) })
     await expect.poll(() => result.value).toContain('sample')
-    await expect.poll(() => ipc.mock.calls.at(-1)?.[0]).toBe('get_device')
+    expect(ipc.mock.calls.at(-1)?.[0]).toBe('call_device')
     dialog.dispatchEvent(new Event('cancel', { cancelable: true }))
+    await expect.poll(() => ipc.mock.calls.at(-1)?.[0]).toBe('get_device')
     await fixture.whenStable()
     expect(dialog.open).toBe(false)
     expect(result.value).toBe('')
@@ -896,10 +896,10 @@ describe('desktop sign-in and devices', () => {
       params.value = '[1]'
       params.dispatchEvent(new Event('input'))
       method.form!.requestSubmit()
-      await expect.poll(() => result.value).toContain('Loading')
+      await expect.poll(() => dialog.textContent).toContain('Sending…')
       dialog.dispatchEvent(new Event('cancel', { cancelable: true }))
-      dialog.close()
       await fixture.whenStable()
+      expect(dialog.open).toBe(false)
       expect([method.value, params.value, result.value]).toEqual(['', '', ''])
 
       const next = target === 'same' ? lamp : other
@@ -922,18 +922,19 @@ describe('desktop sign-in and devices', () => {
         method.form!.requestSubmit()
       } else {
         // Another device may already have a command of its own in flight.
-        await expect.poll(() => result.value).toContain('Loading')
+        await expect.poll(() => dialog.textContent).toContain('Sending…')
         firstCommand.reject({ kind: 'RequestFailed' })
       }
       await fixture.whenStable()
       expect(dialog.open).toBe(true)
-      expect(result.value).toContain('Loading')
+      expect(dialog.textContent).toContain('Sending…')
       expect(method.value).toBe('new_command')
       expect(ipc.mock.calls.map(([name]) => name)).toEqual([
         'login', 'get_devices', 'call_device', 'call_device',
       ])
       nextCommand.resolve(['new result'])
       await expect.poll(() => result.value).toContain('new result')
+      dialog.dispatchEvent(new Event('cancel', { cancelable: true }))
       await expect.poll(() => ipc.mock.calls.at(-1)).toEqual([
         'get_device', { sessionId: first.id, did: next.did },
       ])
@@ -1736,8 +1737,9 @@ describe('desktop sign-in and devices', () => {
     method.value = 'get_status'
     method.dispatchEvent(new Event('input'))
     method.form!.requestSubmit()
+    await expect.poll(() => dialog.querySelectorAll('textarea')[1].value).toBe('[]')
+    dialog.querySelector<HTMLButtonElement>('[aria-label=Close]')!.click()
     await expect.poll(() => ipc.mock.calls.at(-1)?.[0]).toBe('get_device')
-    button(dialog, 'Close').click()
     await fixture.whenStable()
     const open = await openSettings(page, fixture)
     expect(blocked(open)).toBe(true)
