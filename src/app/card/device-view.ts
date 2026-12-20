@@ -176,12 +176,12 @@ export function remembered({ reported }: Field) {
 export function granted(field: Field) {
   const { control, state } = field.row
   const domain = control?.domain
-  // A unitless full-width code has no usable scale (722231.switch.sw3b01 11.3).
+  // Mirror the setting policy for whole uint32 words, including nonzero words.
   if (
     control?.setting &&
     !field.unit &&
     domain?.kind === 'Range' &&
-    domain.min === 0 &&
+    (domain.min === 0 || domain.min === 1) &&
     domain.max === 0xffff_ffff &&
     domain.step === 1
   )
@@ -342,11 +342,12 @@ function sectionsFor(device: Device, snapshot: Snapshot, painted: Painted) {
         ((hint && named.has(hint) && (snapshot.truncated || (multiple && hint !== 'Power'))) ||
           active.some((s) => s !== service && s.properties.some(sameRole)))
       const setting = row.control?.setting
+      const origin = row.control?.vendor ? 'Vendor · ' : ''
       const channel = qualified ? label : ambient && channels.includes(service) ? 'Main' : undefined
       fields.push({
         key,
         ...(key !== published && { published }),
-        label: setting ? label + ' · ' + row.label + ' #' + service.siid + '.' + row.piid : caption,
+        label: setting ? `${origin}${label} · ${row.label} #${service.siid}.${row.piid}` : caption,
         ...(setting && { panelOnly: true }),
         ...(setting &&
           hint &&

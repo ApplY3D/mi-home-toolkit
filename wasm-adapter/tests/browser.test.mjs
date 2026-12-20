@@ -2655,11 +2655,19 @@ test('a new family exposes only validated panel readings and no writable tickets
 test('panel settings send one typed cloud property after exact keyed preflight', async t => {
   const spec = JSON.parse(await readFile(new URL(
     '../../src-tauri/miio/src/tests/e2e_miot/readings/settings.json', import.meta.url)))
+  const vendor = JSON.parse(await readFile(new URL(
+    '../../src-tauri/miio/src/tests/e2e_miot/readings/vendor-settings.json', import.meta.url)))
+  spec.services.push(...vendor.services)
   const model = 'new.station.other'
   const target = { did: 'd1', model, specType: spec.type }
-  const result = [[71, 29, 9], [71, 37, 10], [71, 6, true], [19, 4, 25], [71, 4, true], [19, 17, false]]
-    .map(([siid, piid, value]) => ({ ...reading, siid, piid, value }))
-  const cases = [[71, 29, 2, 6], [71, 4, false, 6], [71, 37, 13, 6], [19, 4, 30, 17]]
+  const result = [
+    [71, 29, 9], [71, 37, 10], [71, 6, true], [19, 4, 25], [71, 4, true], [19, 17, false],
+    [83, 27, 12], [83, 23, 9], [83, 17, false],
+  ].map(([siid, piid, value]) => ({ ...reading, siid, piid, value }))
+  const cases = [
+    [71, 29, 2, 6], [71, 4, false, 6], [71, 37, 13, 6], [19, 4, 30, 17],
+    [83, 17, true], [83, 23, 2], [83, 27, 35],
+  ]
   const ok = result => response({ code: 0, result })
   const { calls, invoke, login } = await fixture(
     t, sign(), direct(), token(), inventory({ ...lamp, model, spec_type: spec.type }),
@@ -2673,7 +2681,13 @@ test('panel settings send one typed cloud property after exact keyed preflight',
   await invoke('get_devices', { sessionId })
   for (const [siid, piid, value, peer] of cases) {
     const view = await invoke('get_readings', { sessionId, target, refreshSpec: false })
-    const row = view.services.find(s => s.siid === siid).properties.find(r => r.piid === piid)
+    const service = view.services.find(s => s.siid === siid)
+    const row = service.properties.find(r => r.piid === piid)
+    if (siid === 83) {
+      assert.ok(row.control.vendor)
+      assert.equal(service.label, 'status panel')
+      assert.equal(row.label, { 17: 'quiet alert', 23: 'style', 27: 'delay' }[piid])
+    }
     assert.ok(row.control.setting)
     const ticket = row.control.ticket
     const change = { target, siid, piid, ticket, value }

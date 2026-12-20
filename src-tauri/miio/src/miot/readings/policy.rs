@@ -32,10 +32,22 @@ impl Domain {
 }
 
 // The catalog parser has validated syntax, positive versions and unique
-// instance IDs. For controls also require the standard namespace, exact
-// name/code and, if present, the device's own product suffix.
+// instance IDs. Role and peer identification still require standard URNs.
+const STANDARD: &str = "miot-spec-v2";
+
 fn standard<'a>(urn: &'a str, spec: &Specification) -> Option<(&'a str, &'a str)> {
-    let mut parts = urn.strip_prefix("urn:miot-spec-v2:")?.split(':');
+    component(urn, spec, STANDARD)
+}
+
+fn component<'a>(
+    urn: &'a str,
+    spec: &Specification,
+    namespace: &str,
+) -> Option<(&'a str, &'a str)> {
+    let mut parts = urn.strip_prefix("urn:")?.split(':');
+    if parts.next()? != namespace {
+        return None;
+    }
     parts.next()?;
     let key = (parts.next()?, parts.next()?);
     if let Some(owner) = parts.next() {
@@ -51,19 +63,28 @@ fn standard<'a>(urn: &'a str, spec: &Specification) -> Option<(&'a str, &'a str)
         {
             return None;
         }
+    } else if namespace != STANDARD {
+        return None;
     }
     Some(key)
 }
 
 // Private codes have their own numbering, but a reused standard name
 // (even private), or a reused code in the standard namespace, is ambiguous.
-pub(super) fn collides(urn: &str, (name, code): (&str, &str)) -> bool {
+pub(super) fn collides(urn: &str, key: (&str, &str)) -> bool {
+    collides_in(urn, STANDARD, key)
+}
+
+// A vendor service may reuse device-information's 00007801. Compare
+// numeric codes within their namespace, and names across namespaces.
+// https://github.com/merdok/homebridge-miot/blob/e2be59240bb510b2a5341190a31f6781c2744a5e/lib/modules/heater/devices/isleep.blanket.hs2201.js#L33-L55
+fn collides_in(urn: &str, namespace: &str, (name, code): (&str, &str)) -> bool {
     let mut parts = urn.split(':');
-    let standard = parts
+    let same_namespace = parts
         .nth(1)
-        .is_some_and(|ns| ns.eq_ignore_ascii_case("miot-spec-v2"));
+        .is_some_and(|ns| ns.eq_ignore_ascii_case(namespace));
     parts.nth(1).is_some_and(|n| n.eq_ignore_ascii_case(name))
-        || (standard && parts.next().is_some_and(|c| c.eq_ignore_ascii_case(code)))
+        || (same_namespace && parts.next().is_some_and(|c| c.eq_ignore_ascii_case(code)))
 }
 
 pub(super) fn distinct_property(
@@ -71,10 +92,12 @@ pub(super) fn distinct_property(
     p: &Property,
     key: (&str, &str),
 ) -> Option<String> {
+    let namespace = p.urn.split(':').nth(1)?;
     let name = label(&p.label)?;
     (!service.properties.iter().any(|other| {
         other.iid != p.iid
-            && (collides(&other.urn, key) || label(&other.label).as_ref() == Some(&name))
+            && (collides_in(&other.urn, namespace, key)
+                || label(&other.label).as_ref() == Some(&name))
     }))
     .then_some(name)
 }
@@ -84,13 +107,15 @@ pub(super) fn distinct_service(
     service: &Service,
     key: (&str, &str),
 ) -> Option<String> {
+    let namespace = service.urn.split(':').nth(1)?;
     let name = label(&service.label)?;
     (!spec.services.iter().any(|s| {
         // Multiple standard instances (e.g. left/right lights) are
         // legitimate. A different namespace or conflicting pair isn't.
-        let same = standard(&s.urn, spec) == Some(key);
+        let same = namespace == STANDARD && standard(&s.urn, spec) == Some(key);
         s.iid != service.iid
-            && (label(&s.label).as_ref() == Some(&name) || (!same && collides(&s.urn, key)))
+            && (label(&s.label).as_ref() == Some(&name)
+                || (!same && collides_in(&s.urn, namespace, key)))
     }))
     .then_some(name)
 }
@@ -436,11 +461,16 @@ fn owns(spec: &Specification, s: &Service, p: &Property) -> bool {
     }
 }
 
-// Unclaimed standard fields share the panel validator. Never infer an
-// operation from a label, host, icon or display hint.
+// Like Xiaomi Home, classify unclaimed vendor settings by their typed domain.
+// https://github.com/XiaoMi/ha_xiaomi_home/blob/75b3acb6325a3a8d295688b13904737d6738a6a5/custom_components/xiaomi_home/miot/miot_device.py#L686-L709
 fn setting<'a>(spec: &Specification, service: &Service, p: &'a Property) -> Option<Capability<'a>> {
-    let key = standard(&service.urn, spec)?;
-    let prop = standard(&p.urn, spec)?;
+    let namespace = service.urn.split(':').nth(1)?;
+    let vendor = namespace != STANDARD;
+    if vendor && namespace.eq_ignore_ascii_case(STANDARD) {
+        return None;
+    }
+    let key = component(&service.urn, spec, namespace)?;
+    let prop = component(&p.urn, spec, namespace)?;
     if !p.access.iter().any(|a| a == "read") {
         return None;
     }
@@ -451,19 +481,21 @@ fn setting<'a>(spec: &Specification, service: &Service, p: &'a Property) -> Opti
         ("mode", "00000008"),
         ("mute", "00000040"),
     ] {
-        if collides(&p.urn, peer) && prop != peer {
+        if collides(&p.urn, peer) && (vendor || prop != peer) {
             return None;
         }
     }
     distinct_service(spec, service, key)?;
     distinct_property(service, p, prop)?;
-    let domain = panel_domain(spec, service, p, Panel::Setting)?;
-    // The full uint32 storage width alone gives no scale (722231.switch.sw3b01 11.3).
+    let domain = typed_domain(service, p, key.0, prop, Panel::Setting)?;
+    // Unitless uint32 words can include zero (722231.switch.sw3b01 11.3)
+    // or reserve it (giot.switch.v64ksm 19.1).
+    // Neither whole-word domain supplies a scale for the number editor.
     if p.unit.as_deref().unwrap_or("none") == "none"
         && matches!(
             domain,
             Domain::Range {
-                min: 0,
+                min: 0 | 1,
                 max: u32::MAX,
                 step: 1
             }
@@ -639,6 +671,16 @@ enum Panel {
 fn panel_domain(spec: &Specification, s: &Service, p: &Property, purpose: Panel) -> Option<Domain> {
     let (service, _) = standard(&s.urn, spec)?;
     let property_key = standard(&p.urn, spec)?;
+    typed_domain(s, p, service, property_key, purpose)
+}
+
+fn typed_domain(
+    s: &Service,
+    p: &Property,
+    service: &str,
+    property_key: (&str, &str),
+    purpose: Panel,
+) -> Option<Domain> {
     let on = ("on", "00000006");
     // Do not reintroduce a conflicting power identity via the fallback.
     if collides(&p.urn, on) && property_key != on {
@@ -647,7 +689,7 @@ fn panel_domain(spec: &Specification, s: &Service, p: &Property, purpose: Panel)
     // Xiaomi parses components by name and ID:
     // https://github.com/XiaoMi/ha_xiaomi_home/blob/75b3acb6325a3a8d295688b13904737d6738a6a5/custom_components/xiaomi_home/miot/miot_spec.py#L1441-L1480
     // In 090615.switch.aikw1 2.3 only the property omits the extension.
-    // standard() checked both owners and any explicit extension above.
+    // component() checked both owners and any explicit extension above.
     let extension = p.urn.split(':').nth(7);
     let omitted = s.urn.split(':').nth(7) != extension;
     if omitted

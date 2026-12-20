@@ -942,6 +942,18 @@ fn settings() -> Value {
     serde_json::from_str(include_str!("settings.json")).unwrap()
 }
 
+fn vendor_settings() -> Value {
+    serde_json::from_str(include_str!("vendor-settings.json")).unwrap()
+}
+
+fn vendor_rows() -> [Value; 3] {
+    [
+        row(83, 17, json!(false)),
+        row(83, 23, json!(9)),
+        row(83, 27, json!(12)),
+    ]
+}
+
 fn station() -> Vec<Value> {
     vec![
         row(71, 29, json!(9)),
@@ -960,9 +972,18 @@ async fn settings_preflight_only_the_exact_target_and_peers_then_consume_the_vie
         (71, 29, json!(2), Some(6)),
         (71, 37, json!(13), Some(6)),
         (19, 4, json!(30), Some(17)),
+        (83, 17, json!(true), None),
+        (83, 23, json!(2), None),
+        (83, 27, json!(35), None),
     ] {
-        let (mi, catalog, t) = fixture(&settings()).await;
-        let rows = station();
+        let mut spec = settings();
+        spec["services"]
+            .as_array_mut()
+            .unwrap()
+            .push(vendor_settings()["services"][0].take());
+        let (mi, catalog, t) = fixture(&spec).await;
+        let mut rows = station();
+        rows.extend(vendor_rows());
         let services = report(&mi, &catalog, &t, &rows).await;
         let target = &services
             .as_array()
@@ -1508,5 +1529,263 @@ async fn singleton_mode_needs_a_unique_readable_typed_value() {
     rows.remove(4);
     let services = report(&mi, &catalog, &t, &rows).await;
     assert!(services[1]["properties"][1].get("control").is_none());
+    mi.transport.finish();
+}
+
+// Unknown manufacturer, unrelated numeric namespace, explicit service and field labels.
+fn vendor_station() -> Value {
+    json!({"type":"urn:miot-spec-v2:device:station:0000ABCD:example-north:3","services":[
+        {"iid":1,"type":"urn:miot-spec-v2:service:device-information:00007801"},
+        {"iid":83,"type":"urn:upstream-spec:service:panel:00007801:example-north:1",
+         "description":"Status panel","properties":[
+          {"iid":17,"type":"urn:upstream-spec:property:quiet:00000006:example-north:2",
+           "access":["read","write"],"description":"静音提示","format":"bool"}]}
+    ]})
+}
+
+#[tokio::test]
+async fn vendor_setting_requires_valid_captions_identity_and_state() {
+    let original = vendor_station();
+    let declaration = &original["services"][1]["properties"][0];
+    for (field, bad) in [
+        ("description", json!("Quiet\u{200b}")),
+        ("description", json!("Serial number")),
+        ("description", json!("用户ID")),
+        (
+            "type",
+            json!("urn:other-spec:property:quiet:00000006:example-north:2"),
+        ),
+        (
+            "type",
+            json!("urn:upstream-spec:property:quiet:00000006:example-west:2"),
+        ),
+        ("type", json!("urn:upstream-spec:property:quiet:00000006")),
+        (
+            "type",
+            json!("urn:upstream-spec:property:quiet:00000006:example-north:2:ABC"),
+        ),
+        (
+            "type",
+            json!("urn:upstream-spec:property:on:00000006:example-north:2"),
+        ),
+        (
+            "type",
+            json!("urn:upstream-spec:property:brightness:0000000D:example-north:2"),
+        ),
+        ("access", json!(["read", "notify"])),
+        ("access", json!(["read", "write", "write"])),
+        ("unit", json!("percentage")),
+    ] {
+        let mut spec = original.clone();
+        spec["services"][1]["properties"][0][field] = bad;
+        let (mi, catalog, t) = fixture(&spec).await;
+        let services = report(&mi, &catalog, &t, &[row(83, 17, json!(true))]).await;
+        assert!(!services.to_string().contains("ticket"), "{field}");
+        mi.transport.finish();
+    }
+    for case in [
+        "service", "name", "code", "label", "fallback", "mode", "power", "off_grid", "opaque",
+        "type",
+    ] {
+        let mut spec = original.clone();
+        let service = &mut spec["services"][1];
+        let mut other = declaration.clone();
+        other["iid"] = json!(18);
+        other["access"] = json!(["notify"]);
+        other["description"] = json!("Companion");
+        let mut current = json!(true);
+        match case {
+            "service" => service["description"] = json!("User account"),
+
+            "off_grid" | "opaque" => {
+                let field = &mut service["properties"][0];
+                current = json!(0);
+                field["format"] = json!("uint32");
+                field["value-range"] = json!([0, 31, 4]);
+                if case == "opaque" {
+                    field["value-range"] = json!([0, 4294967295_u32, 1]);
+                }
+            }
+            "type" => current = json!(1),
+            _ => {
+                let (name, code) = match case {
+                    "mode" => ("mode", "00000008"),
+                    "power" => ("on", "00000006"),
+                    "code" => ("different", "00000006"),
+                    "name" => ("quiet", "00000005"),
+                    "fallback" => {
+                        service["properties"][0]["description"] = json!("");
+                        other["description"] = json!("Quiet");
+                        ("different", "00000005")
+                    }
+                    _ => {
+                        other["description"] = json!("静音提示");
+                        ("different", "00000005")
+                    }
+                };
+                other["type"] = json!(format!(
+                    "urn:upstream-spec:property:{name}:{code}:example-north:1"
+                ));
+                service["properties"].as_array_mut().unwrap().push(other);
+            }
+        }
+        let (mi, catalog, t) = fixture(&spec).await;
+        let services = report(&mi, &catalog, &t, &[row(83, 17, current)]).await;
+        assert!(!services.to_string().contains("ticket"), "{case}");
+        mi.transport.finish();
+    }
+}
+
+#[tokio::test]
+async fn vendor_whole_words_need_a_scale_but_bounded_numbers_do_not() {
+    for (min, max, unit, writable) in [
+        (1, u32::MAX, "none", false),
+        (0, u32::MAX, "seconds", true),
+        (1, u32::MAX, "seconds", true),
+        (1, 36000, "none", true),
+    ] {
+        let mut spec = vendor_station();
+        let p = &mut spec["services"][1]["properties"][0];
+        p["format"] = json!("uint32");
+        p["unit"] = json!(unit);
+        p["value-range"] = json!([min, max, 1]);
+        let (mi, catalog, t) = fixture(&spec).await;
+        let services = report(&mi, &catalog, &t, &[row(83, 17, json!(1))]).await;
+        let field = &services[0]["properties"][0];
+        assert_eq!(field["state"]["value"], 1);
+        assert_eq!(field["control"]["ticket"].is_string(), writable);
+        mi.transport.finish();
+    }
+}
+
+#[tokio::test]
+async fn vendor_setting_rechecks_ticket_session_and_exact_current_value() {
+    for case in [
+        "session",
+        "changed",
+        "foreign",
+        "duplicate",
+        "noop",
+        "domain",
+    ] {
+        let (mi, catalog, t) = fixture(&vendor_station()).await;
+        let services = report(&mi, &catalog, &t, &[row(83, 17, json!(true))]).await;
+        let p = &services[0]["properties"][0];
+        assert_eq!(p["control"]["setting"], true);
+        assert_eq!(p["control"]["vendor"], true);
+        assert!(p.get("hint").is_none_or(Value::is_null));
+        let value = match case {
+            "noop" => json!(true),
+            "domain" => json!(0),
+            _ => json!(false),
+        };
+        let change = request(&t, 83, p, value);
+        let wrong = request(&t, 84, p, json!(false));
+        assert!(matches!(
+            mi.set_property(&catalog, "ru", &wrong, || true).await,
+            Ok(WriteResult::Stale)
+        ));
+        let fresh = match case {
+            "changed" => vec![row(83, 17, json!(false))],
+            "foreign" => vec![row(83, 18, json!(true))],
+            "duplicate" => vec![row(83, 17, json!(true)); 2],
+            _ => vec![],
+        };
+        if !fresh.is_empty() {
+            mi.transport
+                .append_response(response(200, &json!({"code":0,"result":fresh}).to_string()));
+        }
+        let result = mi
+            .set_property(&catalog, "ru", &change, || case != "session")
+            .await
+            .unwrap();
+        if matches!(case, "noop" | "domain") {
+            assert!(matches!(result, WriteResult::Invalid));
+        } else {
+            assert!(matches!(result, WriteResult::Stale));
+        }
+        assert!(matches!(
+            mi.set_property(&catalog, "ru", &change, || true).await,
+            Ok(WriteResult::Stale)
+        ));
+        assert_eq!(
+            mi.transport.finish().len(),
+            4 + usize::from(!fresh.is_empty())
+        );
+    }
+}
+
+#[tokio::test]
+async fn fallback_names_preserve_vendor_targets_and_domains() {
+    let rows = vendor_rows();
+    let mut spec = vendor_settings();
+    let (mi, catalog, t) = fixture(&spec).await;
+    let fallback = report(&mi, &catalog, &t, &rows).await;
+    mi.transport.finish();
+    assert_eq!(fallback[0]["label"], "status panel");
+    assert_eq!(fallback[0]["properties"][0]["label"], "quiet alert");
+
+    let service = &mut spec["services"][0];
+    service["description"] = json!("Display");
+    service["properties"][0]["description"] = json!("Sound");
+    service["properties"][1]["description"] = json!("Theme");
+    service["properties"][2]["description"] = json!("Timeout");
+    let (mi, catalog, t) = fixture(&spec).await;
+    let named = report(&mi, &catalog, &t, &rows).await;
+    mi.transport.finish();
+    assert_eq!(named[0]["label"], "Display");
+    assert_eq!(named[0]["properties"][0]["label"], "Sound");
+    assert_eq!(named[0]["siid"], fallback[0]["siid"]);
+    for i in 0..3 {
+        let a = &fallback[0]["properties"][i];
+        let b = &named[0]["properties"][i];
+        assert_eq!(a["piid"], b["piid"]);
+        assert!(a["control"]["ticket"].is_string() && b["control"]["ticket"].is_string());
+        assert_eq!(a["control"]["domain"], b["control"]["domain"]);
+    }
+}
+
+#[tokio::test]
+async fn vendor_settings_share_a_service_without_adopting_roles_or_actions() {
+    let mut spec = vendor_settings();
+    let s = &mut spec["services"][0];
+    s["properties"].as_array_mut().unwrap().push(
+        json!({"iid":33,"type":"urn:upstream-spec:property:message:00000041:example-north:2",
+            "description":"message","format":"string","access":["read","write"]}),
+    );
+    s["actions"] = json!([{"iid":1,"type":"urn:upstream-spec:action:example:00002801:example-north:1","description":"Example","in":[],"out":[]}]);
+    let (mi, catalog, t) = fixture(&spec).await;
+    let services = report(
+        &mi,
+        &catalog,
+        &t,
+        &[
+            row(83, 27, json!(12)),
+            row(83, 23, json!(9)),
+            row(83, 17, json!(false)),
+            row(83, 33, json!("sample")),
+        ],
+    )
+    .await;
+    let fields = services[0]["properties"].as_array().unwrap();
+    assert_eq!(fields.len(), 4);
+    for p in fields {
+        let kind = match p["piid"].as_u64().unwrap() {
+            17 => "Toggle",
+            23 => "Choice",
+            27 => "Range",
+            33 => {
+                assert!(p.get("control").is_none());
+                continue;
+            }
+            _ => unreachable!(),
+        };
+        assert_eq!(p["control"]["domain"]["kind"], kind);
+        assert_eq!(p["control"]["vendor"], true);
+        assert!(p.get("hint").is_none_or(Value::is_null));
+    }
+    assert!(services[0]
+        .get("actions")
+        .is_none_or(|v| v.as_array().unwrap().is_empty()));
     mi.transport.finish();
 }

@@ -528,7 +528,15 @@ async fn setting_uses_the_same_local_field_once_after_checking_even_unhinted_pee
         "../../../../miio/src/tests/e2e_miot/readings/settings.json"
     ))
     .unwrap();
+    let vendor: Value = serde_json::from_str(include_str!(
+        "../../../../miio/src/tests/e2e_miot/readings/vendor-settings.json"
+    ))
+    .unwrap();
     for (siid, piid, value, drift) in [
+        (83, 17, json!(true), None),
+        (83, 23, json!(2), None),
+        (83, 27, json!(35), None),
+        (83, 27, json!(35), Some((83, 27, json!(15)))),
         (71, 4, json!(false), None),
         (71, 29, json!(2), None),
         (71, 37, json!(13), None),
@@ -540,7 +548,11 @@ async fn setting_uses_the_same_local_field_once_after_checking_even_unhinted_pee
         (71, 29, json!(2), Some((71, 29, json!(2)))),
         (71, 37, json!(13), Some((71, 4, json!(0)))),
     ] {
-        let mut spec = spec.clone();
+        let mut spec = if siid == 83 {
+            vendor.clone()
+        } else {
+            spec.clone()
+        };
         let mut companion = json!(true);
         if matches!(drift, Some((71, 4, _))) {
             spec["services"][1]["properties"][0] = json!({
@@ -567,14 +579,18 @@ async fn setting_uses_the_same_local_field_once_after_checking_even_unhinted_pee
         rig.list().await;
         assert!(rig.state.set_lan_only(true));
         let replies = |update: Option<(u32, u32, Value)>| {
-            let mut rows = json!([
-                [71, 29, 9],
-                [71, 37, 10],
-                [71, 6, true],
-                [71, 4, companion],
-                [19, 17, false],
-                [19, 4, 25]
-            ]);
+            let mut rows = if siid == 83 {
+                json!([[83, 27, 12], [83, 23, 9], [83, 17, false]])
+            } else {
+                json!([
+                    [71, 29, 9],
+                    [71, 37, 10],
+                    [71, 6, true],
+                    [71, 4, companion],
+                    [19, 17, false],
+                    [19, 4, 25]
+                ])
+            };
             for r in rows.as_array_mut().unwrap() {
                 if let Some((s, p, v)) = &update {
                     if r[0] == *s && r[1] == *p {

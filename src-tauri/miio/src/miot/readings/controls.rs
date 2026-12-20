@@ -27,6 +27,8 @@ pub struct Control {
     pub domain: Domain,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub setting: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub vendor: bool,
 }
 
 #[derive(Deserialize)]
@@ -158,6 +160,7 @@ impl Grant {
                 ticket,
                 domain,
                 setting: false,
+                vendor: false,
             },
         )
     }
@@ -261,6 +264,7 @@ impl Snapshot {
                 let (mut grant, mut control) =
                     Grant::named(value, domain, if local { "local-" } else { "" });
                 control.setting = setting;
+                control.vendor = setting && !metadata.urn.starts_with("urn:miot-spec-v2:");
                 if local || setting || !peers.is_empty() {
                     peers.push((row.piid, value.clone()));
                     grant.preflight = peers;
