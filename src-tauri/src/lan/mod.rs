@@ -340,6 +340,7 @@ impl Hub {
                         ticket,
                         domain,
                         setting: false,
+                        vendor: false,
                     });
                 }
                 Some(LightReading {

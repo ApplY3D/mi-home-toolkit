@@ -60,6 +60,18 @@ outlet or an individual wall switch. Use **Edit card** to add a shortcut.
 If a setting can't be verified, it stays read-only or appears only under
 **Device info → Reported values**.
 
+**Vendor** marks a setting from the device maker’s specification. The panel
+shows the service, property and address. If the maker leaves a description
+blank, the app shows the name from the specification’s identifier. A control
+needs an exact model release and a readable, writable switch, list or numeric
+range with a valid current value. The app checks the value again before
+sending. Only change values you recognize. A number without a unit can
+represent several options at once.
+
+Switches, selections and sliders send when you finish the gesture. For
+an exact number, press **Enter** or **Done** to send. Leaving the field or
+pressing **Escape** cancels the edit.
+
 Open a light to pick a color temperature under **Warmth**. The presets match
 the range and step each light supports. **Device info** separates the device list’s
 online status from the latest status check. A local candidate still needs

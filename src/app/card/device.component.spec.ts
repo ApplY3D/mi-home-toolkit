@@ -471,6 +471,132 @@ describe('device cards', () => {
     }
   )
 
+  it('distinguishes repeated vendor property names by service and field ID', async () => {
+    mi.getReadings.mockResolvedValue({
+      ...available,
+      services: ['extra service', 'custom service'].map((label, i) => ({
+        siid: 4 + i,
+        label,
+        properties: [
+          {
+            piid: 1,
+            label: 'a',
+            format: 'bool',
+            unit: null,
+            state: value(false),
+            control: { ...toggle, setting: true, vendor: true, ticket: 'ticket-' + i },
+          },
+        ],
+      })),
+    })
+    mi.setProperty.mockResolvedValue({ kind: 'Unsent' })
+    const { open, settle } = await render(station)
+    const panel = await open()
+    const switches = panel.querySelectorAll<HTMLButtonElement>('[role=switch]')
+    const labels = ['Vendor · extra service · a #4.1', 'Vendor · custom service · a #5.1']
+    expect(Array.from(switches, (button) => button.textContent.trim())).toEqual(labels)
+    expect(Array.from(switches, (button) => button.getAttribute('aria-label'))).toEqual(labels)
+    expect(panel.textContent).not.toContain('Apply')
+    switches[1].click()
+    await settle()
+    expect(mi.setProperty).toHaveBeenCalledExactlyOnceWith(station, 5, 1, 'ticket-1', true)
+  })
+
+  it.each(['toggle', 'choice', 'number'])(
+    'commits a vendor %s via the common editor once',
+    async (kind) => {
+      const dense = kind === 'number'
+      const choice = kind === 'choice'
+      const device = { ...station, model: dense ? '090615.light.cx20' : 'dreame.vacuum.p2140' }
+      const siid = dense || choice ? 4 : 5
+      const piid = dense ? 19 : choice ? 11 : 1
+      const label = dense ? 'breathdelay' : choice ? 'break-point-restart' : '使能'
+      const service = dense ? 'setmode' : choice ? '扫地机扩展功能协议' : '勿扰设置'
+      const domain = dense
+        ? { kind: 'Range', min: 0, max: 1180, step: 1 }
+        : choice
+          ? {
+              kind: 'Choice',
+              options: [
+                { value: 0, label: '关闭' },
+                { value: 1, label: '打开' },
+              ],
+            }
+          : { kind: 'Toggle' }
+      const report = (ticket: string) => ({
+        ...available,
+        services: [
+          {
+            label: service,
+            siid,
+            properties: [
+              {
+                label,
+                piid,
+                state: value(dense || choice ? 0 : true),
+                unit: dense ? 'seconds' : null,
+                control: {
+                  setting: true,
+                  vendor: true,
+                  ticket,
+                  domain,
+                },
+              },
+            ],
+          },
+        ],
+      })
+      mi.getReadings.mockResolvedValueOnce(report('old')).mockResolvedValue(report('fresh'))
+      mi.setProperty.mockResolvedValue({ kind: 'Unsent' })
+      const { host, open, fixture, settle } = await render(device)
+      expect(host.querySelector('article [role=switch],article select,article input')).toBeNull()
+      const panel = await open()
+      expect(panel.textContent).toContain(
+        'Vendor · ' + service + ' · ' + label + ' #' + siid + '.' + piid
+      )
+      expect(panel.textContent).not.toContain('Apply')
+      const editor = () =>
+        panel.querySelector<HTMLInputElement>(
+          dense ? 'input[inputmode=numeric]' : choice ? 'select' : '[role=switch]'
+        )!
+      const old = editor()
+      old.focus()
+      if (dense || choice) {
+        change(old, '1')
+        press(old)
+      }
+      fixture.componentInstance.controls()!.refresh('manual')
+      await settle()
+      if (dense || choice) change(old, '1')
+      expect(mi.setProperty).not.toHaveBeenCalled()
+      const current = editor()
+      if (dense) {
+        current.focus()
+        current.value = '1001'
+        current.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText' }))
+        current.dispatchEvent(
+          new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
+        )
+        change(current, '1001')
+      } else if (choice) {
+        press(current)
+        change(current, '1')
+        change(current, '1')
+      } else {
+        current.click()
+        current.click()
+      }
+      expect(mi.setProperty).toHaveBeenCalledExactlyOnceWith(
+        device,
+        siid,
+        piid,
+        'fresh',
+        dense ? 1001 : choice ? 1 : false
+      )
+      await settle()
+    }
+  )
+
   async function dense(max = 10_003, min = 3, step = 5, unit: string | null = 'second') {
     let reported = min + step
     mi.getReadings.mockImplementation(async () => ({
@@ -519,13 +645,22 @@ describe('device cards', () => {
     expect(!!panel.querySelector('input[type=range]')).toBe(count === 256)
   })
 
-  it('keeps an opaque full-width code read-only even with an unexpected grant', async () => {
-    const { panel, fixture } = await dense(4_294_967_295, 0, 1, null)
-    expect(panel.textContent).toContain('Delay')
-    expect(panel.querySelector('input')).toBeNull()
-    const card = fixture.componentInstance.controls()!
-    card.write(card.view()!.sections[0].fields[0], 11)
-    expect(mi.setProperty).not.toHaveBeenCalled()
+  it.each([0, 1])(
+    'keeps a unitless uint32 word from %i read-only even with a grant',
+    async (min) => {
+      const { panel, fixture } = await dense(4_294_967_295, min, 1, null)
+      expect(panel.textContent).toContain('Delay')
+      expect(panel.querySelector('input')).toBeNull()
+      const card = fixture.componentInstance.controls()!
+      card.write(card.view()!.sections[0].fields[0], 11)
+      expect(mi.setProperty).not.toHaveBeenCalled()
+    }
+  )
+
+  it('keeps an explicit seconds scale even at the uint32 maximum', async () => {
+    const { input, panel } = await dense(4_294_967_295, 0, 1, 'seconds')
+    expect(input.value).toBe('1')
+    expect(panel.textContent).toContain('4294967295')
   })
 
   it.each([
@@ -4859,6 +4994,40 @@ describe('device cards', () => {
     afterEach(() => {
       platform.supportsLocalLights = supported
       mi.auth.lanOnly.set(false)
+    })
+
+    it('keeps vendor labels, values and tickets out of the shareable summary', async () => {
+      mi.getReadings.mockResolvedValue({
+        ...available,
+        services: [
+          {
+            label: 'Vendor label',
+            siid: 19,
+            properties: [
+              {
+                piid: 9,
+                label: 'Custom setting',
+                state: value(91, 'Vendor value'),
+                control: {
+                  setting: true,
+                  vendor: true,
+                  ticket: 'vendor-ticket',
+                  domain: {
+                    kind: 'Choice',
+                    options: [
+                      { value: 91, label: 'Vendor value' },
+                      { value: 92, label: 'Other' },
+                      { value: 93, label: 'Third' },
+                    ],
+                  },
+                },
+              },
+            ],
+          },
+        ],
+      })
+      const { preview } = await diagnostics()
+      expect(preview.value).not.toMatch(/vendor|custom setting|91|19\.9/i)
     })
 
     async function diagnostics(device = bulb) {

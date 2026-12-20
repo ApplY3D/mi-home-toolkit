@@ -65,6 +65,7 @@ type ReadingState =
 export type Control = {
   // Panel-only setting from the specification.
   setting?: boolean
+  vendor?: boolean
   ticket: string
   domain:
     | { kind: 'Toggle' }

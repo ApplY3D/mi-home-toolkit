@@ -162,8 +162,7 @@ fn unique(ids: impl Iterator<Item = u32>) -> Result<(), Unavailable> {
     Ok(())
 }
 
-// Component URNs are display metadata only. Public specs include dotted
-// names (pm2.5), bare type codes, and vendor suffixes such as ":1:1".
+// Public specs include dotted names (pm2.5), bare type codes and vendor suffixes such as ":1:1".
 fn label(urn: &str, kind: &str, label: &mut String) -> Result<(), Unavailable> {
     if urn.len() > 256 {
         return Err(Unavailable);
@@ -190,6 +189,8 @@ fn label(urn: &str, kind: &str, label: &mut String) -> Result<(), Unavailable> {
             return Err(Unavailable);
         }
     }
+    // Xiaomi Home also uses the component name when a description is empty.
+    // https://github.com/XiaoMi/ha_xiaomi_home/blob/75b3acb6325a3a8d295688b13904737d6738a6a5/custom_components/xiaomi_home/miot/miot_spec.py#L1441-L1513
     if label.trim().is_empty() {
         *label = name.replace('-', " ");
     }

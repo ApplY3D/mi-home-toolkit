@@ -1,0 +1,25 @@
+{
+  "type": "urn:miot-spec-v2:device:station:0000ABCD:example-north:3",
+  "services": [
+    {
+      "iid": 83, "type": "urn:upstream-spec:service:status-panel:00007801:example-north:1",
+      "description": "",
+      "properties": [
+        {
+          "iid": 17, "type": "urn:upstream-spec:property:quiet-alert:00000006:example-north:2",
+          "description": " ", "format": "bool", "access": ["read", "write"]
+        },
+        {
+          "iid": 23, "type": "urn:upstream-spec:property:style:00000008:example-north:2",
+          "format": "uint8", "access": ["read", "write"],
+          "value-list": [{"value": 9, "description": "暗"}, {"value": 2, "description": "亮"}]
+        },
+        {
+          "iid": 27, "type": "urn:upstream-spec:property:delay:00000040:example-north:2",
+          "description": "", "format": "uint16", "access": ["read", "write"],
+          "value-range": [0, 4096, 1]
+        }
+      ]
+    }
+  ]
+}
