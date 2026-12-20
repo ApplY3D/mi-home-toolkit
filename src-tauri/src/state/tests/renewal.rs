@@ -1110,3 +1110,34 @@ async fn interrupted_raw_reply_publishes_the_new_reveal_reference_without_replay
     }
     assert!(app.requests.try_recv().is_err());
 }
+
+#[tokio::test]
+async fn optional_wifi_telemetry_allows_restore_and_renewal() {
+    let mut app = TestApp::new().await;
+    let account = app.renewable(true).await.account.unwrap();
+    let (mut app, _) = TestApp::start(app.store.clone()).await;
+    let mut body: Value = serde_json::from_str(DEVICES).unwrap();
+    let row = body["result"]["list"][0].as_object_mut().unwrap();
+    row.remove("bssid");
+    row.insert("rssi".into(), Value::Null);
+    let restore = app.restore(1, account);
+    app.respond(response(&body.to_string())).await;
+    let session = bounded(restore).await.unwrap().unwrap();
+    assert_eq!(session.account, Some(account));
+    assert_eq!(
+        bounded(app.state.get_devices(session.id))
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    let list = app.list(session.id);
+    app.respond(response(EXPIRED)).await;
+    let verify = app.verify_renewal("de").await;
+    assert!(verify.send(response(&body.to_string())).is_ok());
+    assert_eq!(bounded(list).await.unwrap().unwrap().len(), 1);
+    assert_ne!(
+        app.state.session_info(session.id).await.unwrap().account,
+        Some(account)
+    );
+}

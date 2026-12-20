@@ -119,7 +119,10 @@ pub struct InventorySnapshot {
 pub struct Device {
     #[serde(rename = "adminFlag")]
     admin_flag: Number,
-    bssid: String,
+    // Consume the optional network identifier without retaining it or shifting
+    // the remaining fields in Serde's positional representation.
+    #[serde(default, rename = "bssid", skip_serializing)]
+    _bssid: serde::de::IgnoredAny,
     desc: String,
     #[serde(deserialize_with = "inventory_id")]
     did: String,
@@ -161,7 +164,12 @@ pub struct Device {
     #[serde(deserialize_with = "inventory_id")]
     pid: String,
     reset_flag: Number,
-    rssi: Number,
+    #[serde(
+        default,
+        deserialize_with = "listed_rssi",
+        skip_serializing_if = "Option::is_none"
+    )]
+    rssi: Option<i8>,
     #[serde(rename = "shareFlag")]
     share_flag: Number,
     show_mode: Number,
@@ -230,6 +238,15 @@ fn inventory_id<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Str
         Value::Number(id) if id.is_u64() => Ok(id.to_string()),
         _ => Err(serde::de::Error::custom("Invalid inventory identifier")),
     }
+}
+
+// Match the existing Device info display rule. A list value has no freshness
+// guarantee and must never decide whether to attempt a read.
+fn listed_rssi<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<i8>, D::Error> {
+    Ok(Value::deserialize(deserializer)?
+        .as_f64()
+        .filter(|n| n.fract() == 0.0 && (-127.0..0.0).contains(n))
+        .map(|n| n as i8))
 }
 
 // Older inventories may omit spec_type or use a non-string placeholder.
