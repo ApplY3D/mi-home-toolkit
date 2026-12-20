@@ -897,3 +897,22 @@ async fn omitted_pages_require_the_online_row_session_spec_and_original_home_int
         assert_eq!(rig.calls(), 0);
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn raw_reauthenticates_with_the_active_miot_spec_before_custom_json() {
+    let rig = Rig::fan(false).await;
+    rig.script([rows(1), rows(1)]);
+    assert_eq!(rig.status().await["local"], "Active");
+    let id = rig.info.id;
+    let raw = rig.state.current_raw(id).await;
+    let result = rig
+        .state
+        .raw_command(id, &raw, RawRoute::AutoLan, "custom", "custom", Some("[5]"))
+        .await;
+    assert_eq!(result, Ok(json!([5])));
+    let bulb = rig.home.bulb.lock().unwrap();
+    assert_eq!(bulb.calls.len(), 3);
+    assert_eq!(bulb.calls[0], bulb.calls[1]);
+    assert_eq!(bulb.calls[2], ("custom".into(), json!([5])));
+    assert_eq!(rig.calls(), 0);
+}

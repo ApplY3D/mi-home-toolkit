@@ -2890,3 +2890,26 @@ test('pinned generic cloud actions retain service-local signatures and never rep
   }
   assert.equal(calls.filter(c => c.url.endsWith('/miotspec/action')).length, cases.length)
 })
+
+test('stopping a cloud reply releases only that attempt and permits a new raw command', async (t) => {
+  const late = Promise.withResolvers()
+  const started = Promise.withResolvers()
+  const { invoke, login } = await fixture(
+    t, sign(), direct(), token(), inventory(lamp),
+    ({ signal }) => { started.resolve(signal); return late.promise },
+    response({ result: ['next'] })
+  )
+  const { id: sessionId } = await login().result
+  const raw = draft((await invoke('get_devices', { sessionId }))[0])
+  const args = { sessionId, raw, method: 'first', route: 'Cloud', commandId: 'one' }
+  await rejects(invoke('call_device', { ...args, route: 'AutoLan' }), 'InvalidParams')
+  const stopped = rejects(invoke('call_device', args), 'Cancelled')
+  const signal = await started.promise
+  await invoke('stop_command', { sessionId, commandId: 'other' })
+  assert.equal(signal.aborted, false)
+  await invoke('stop_command', { sessionId, commandId: 'one' })
+  await stopped
+  assert.equal(signal.aborted, true)
+  assert.deepEqual(await invoke('call_device', { ...args, commandId: 'two', method: 'next' }), ['next'])
+  late.resolve(response({ result: ['late'] }))
+})

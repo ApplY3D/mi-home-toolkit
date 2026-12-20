@@ -404,6 +404,14 @@ app-shortcut-order > .shortcut-preview {
   margin-inline: 0;
 }
 @container sheet (max-width:18rem) {
+  /* Leave room for the device name beside refresh, power and close. */
+  .sheet-head:has(> app-property-control) {
+    gap: 4px;
+  }
+  .sheet-head:has(> app-property-control) > app-device-thumbnail {
+    display: none;
+  }
+
   .device-data {
     grid-template-columns: minmax(0, 1fr);
   }

@@ -14,8 +14,8 @@ import { CommandError } from '../../command'
 import { identity } from '../../card/read-queue'
 import { isGroup } from '../../card/device-view'
 import type { Device, ReadingService } from '../../types'
-import { MiService } from '../../mi.service'
-import { IconComponent } from '../../icon/icon.component'
+import { MiService, type RawRoute } from '../../mi.service'
+import { ChevronComponent, IconComponent } from '../../icon/icon.component'
 import { DialogDirective } from '../dialog.directive'
 
 @Component({
@@ -27,11 +27,11 @@ import { DialogDirective } from '../dialog.directive'
       aria-labelledby="command-title"
       app-dialog
       [visible]="!!draft()"
-      (onClose)="close()"
-      (close)="!dialog.open && reset()"
+      (onClose)="dismiss()"
+      (close)="!dialog.open && dismiss()"
     >
-      @let busy = reply()?.status === 'pending';
       @let waiting = pendingDevices().includes(draft()?.did ?? '');
+      @let busy = waiting && reply()?.status === 'pending';
       <form
         class="modal-box"
         [formGroup]="form"
@@ -39,97 +39,162 @@ import { DialogDirective } from '../dialog.directive'
         (keydown)="(!$event.repeat || $event.key !== 'Enter')"
       >
         <div class="sheet-head">
-          <app-icon icon="terminal" class="sheet-icon" />
+          @if (canReturn()) {
+            <button class="icon-button" type="button" title="Back" (click)="back(dialog)">
+              <app-chevron class="rotate-90" /><span class="sr-only">Back</span>
+            </button>
+          } @else {
+            <app-icon icon="terminal" class="sheet-icon" />
+          }
           <h2 id="command-title">
             Raw command<small>{{ device()?.name }}</small>
           </h2>
-        </div>
-        <p class="alert alert-warning">
-          Raw commands go through Xiaomi Cloud. They can change settings or make the device stop
-          responding.
-        </p>
-        <label class="field">
-          Method
-          <input
-            type="text"
-            autofocus
-            required
-            spellcheck="false"
-            formControlName="method"
-            class="input font-mono"
-            autocomplete="off"
-            [readonly]="busy || retired()"
-          />
-        </label>
-        <label class="field">
-          Parameters (JSON)
-          <textarea
-            class="textarea resize-y font-mono"
-            formControlName="params"
-            [attr.aria-invalid]="invalidJson()"
-            (input)="invalidJson.set(false)"
-            [readonly]="busy || retired()"
-            spellcheck="false"
-            autocorrect="off"
-          ></textarea>
-        </label>
-        @if (invalidJson()) {
-          <span class="block text-error" role="alert"
-            >Enter valid JSON for the command parameters.</span
-          >
-        }
-        @if (!retired() && example(); as sample) {
-          <div class="flex flex-wrap items-center gap-2">
-            <span class="secondary">Example</span>
-            <button
-              type="button"
-              class="btn btn-sm"
-              [disabled]="busy"
-              (click)="form.reset(sample); invalidJson.set(false)"
-            >
-              {{ sample.label }}
+          @if (draft()?.fromInfo) {
+            <button type="button" class="icon-button" aria-label="Close" (click)="dismiss()">
+              <span aria-hidden="true">✕</span>
             </button>
+          }
+        </div>
+        <div class="sheet-body space-y-2">
+          <p id="command-route" class="text-sm" aria-live="polite">
+            <strong>{{ routeLabel(route()) }}</strong> · May change settings.
+          </p>
+          <div class="sample flex items-center justify-between gap-2">
+            <label for="raw-method" class="text-sm font-semibold">Method</label>
+            @if (!retired() && example(); as sample) {
+              <button
+                type="button"
+                class="btn btn-sm min-w-0"
+                [disabled]="busy"
+                (click)="form.reset(sample); invalidJson.set(false)"
+              >
+                <span class="truncate">{{ sample.label }}</span>
+              </button>
+            }
           </div>
-        }
-        <label class="field" [hidden]="!reply()">
-          Result
-          <textarea
-            readonly
-            class="textarea resize-y font-mono"
-            [class.textarea-error]="reply()?.status === 'error'"
-            [class.textarea-success]="reply()?.status === 'success'"
-            spellcheck="false"
-            [value]="reply()?.text ?? ''"
-          ></textarea>
-        </label>
-        @if (waiting && !busy) {
-          <p role="status" class="text-sm">A previous command for this device is still pending.</p>
-        }
-        @if (retired() && !waiting) {
-          <p role="status">Device refreshed. Copy any text you need. Reopen to send a command.</p>
-        } @else if (draft() && blocked() && !waiting) {
-          <p role="status">Device updating or changed. Reopen to send another command.</p>
-        }
+          <div class="field">
+            <input
+              id="raw-method"
+              type="text"
+              #method
+              autofocus
+              required
+              spellcheck="false"
+              formControlName="method"
+              class="input font-mono"
+              autocomplete="off"
+              [readonly]="busy || retired()"
+            />
+          </div>
+          <label class="field">
+            Parameters (JSON)
+            <textarea
+              class="textarea resize-y font-mono"
+              formControlName="params"
+              [attr.aria-invalid]="invalidJson()"
+              (input)="invalidJson.set(false)"
+              [readonly]="busy || retired()"
+              spellcheck="false"
+              autocorrect="off"
+            ></textarea>
+          </label>
+          <label class="field">
+            <span aria-live="polite"
+              >{{ reply()?.status === 'error' ? 'Error' : 'Result' }}
+              @if (reply(); as r) {
+                · {{ attempt() }} · {{ routeLabel(r.route) }}
+              }
+            </span>
+            <textarea
+              readonly
+              class="textarea resize-y font-mono"
+              [class.textarea-error]="reply()?.status === 'error'"
+              [class.textarea-success]="reply()?.status === 'success'"
+              spellcheck="false"
+              [value]="reply()?.text ?? ''"
+            ></textarea>
+          </label>
+        </div>
+        <div id="command-status" role="status" class="text-sm">
+          @if (waiting) {
+            <span class="delayed">Sending…</span>
+          } @else if (retired()) {
+            Device refreshed. Reset to start a new command.
+          } @else if (invalidJson()) {
+            <span role="alert" class="text-error"
+              >Enter valid JSON for the command parameters.</span
+            >
+          } @else if (unconfirmed()) {
+            No reply. Sending again may repeat the command.
+          } @else if (!route()) {
+            LAN unavailable. Refresh device status.
+          }
+        </div>
         <div class="sheet-actions">
-          <button type="button" class="btn" [disabled]="busy" (click)="close()">Close</button>
+          @if (waiting) {
+            <button class="btn" type="button" (click)="stopWaiting(method)">Stop waiting</button>
+          } @else if (draft()?.fromInfo) {
+            <button type="button" class="btn" (click)="clear(method)">Reset</button>
+          } @else {
+            <button type="button" class="btn" (click)="dismiss()">Close</button>
+          }
           <button
             class="btn btn-primary"
             type="submit"
             [disabled]="form.invalid || retired()"
-            [attr.aria-disabled]="waiting || retired() || blocked()"
+            [attr.aria-disabled]="form.invalid || !!waiting || retired() || blocked()"
             [attr.aria-busy]="busy"
+            aria-describedby="command-route command-status"
           >
-            @if (busy) {
-              <span class="loading loading-spinner size-4"></span>
-            }
             Send
           </button>
         </div>
       </form>
     </dialog>
   `,
+  styles: `
+    .sheet-body p {
+      min-height: 1lh;
+    }
+    @container sheet (width < 18em) {
+      .sheet-body p {
+        min-height: 2lh;
+      }
+    }
+    .sample {
+      height: 2.25rem;
+    }
+    .textarea {
+      height: clamp(3.5rem, 11dvh, 6rem);
+      min-height: 3rem;
+    }
+    #command-status {
+      height: 2lh;
+      overflow-y: auto;
+    }
+    .sheet-actions {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+    .sheet-actions .btn {
+      min-height: max(44px, 2.5lh);
+      height: auto;
+      padding-inline: 4px;
+    }
+    .delayed {
+      animation: reveal 0s 200ms backwards;
+    }
+    @keyframes reveal {
+      from {
+        opacity: 0;
+      }
+      to {
+        opacity: 1;
+      }
+    }
+  `,
   changeDetection: ChangeDetectionStrategy.Eager,
-  imports: [IconComponent, DialogDirective, ReactiveFormsModule],
+  imports: [ChevronComponent, IconComponent, DialogDirective, ReactiveFormsModule],
 })
 export class ExecuteCommandDialogComponent {
   device = input<Device | null>()
@@ -137,6 +202,7 @@ export class ExecuteCommandDialogComponent {
     did: string
     scope: string
     revision: number
+    fromInfo: boolean
     original: WeakSet<Device>
   } | null>(null)
   services = input<ReadingService[]>()
@@ -155,6 +221,10 @@ export class ExecuteCommandDialogComponent {
       label: 'Read ' + row.label,
     }
   })
+  route = input<RawRoute | null>('Cloud')
+  routeLabel(route: RawRoute | null) {
+    return route === 'Cloud' ? 'Xiaomi Cloud' : 'LAN'
+  }
   blocked = input(false)
   private scope(device: Device) {
     const session = this.miService.auth.session()
@@ -163,6 +233,7 @@ export class ExecuteCommandDialogComponent {
       session?.country,
       session?.account,
       session?.profile,
+      this.miService.auth.lanOnly(),
       identity(device),
       device.uid,
       device.mac,
@@ -172,14 +243,44 @@ export class ExecuteCommandDialogComponent {
     ])
   }
 
-  open(device: Device) {
+  returned = output()
+  // A cache replacement can precede the next render. Check again at the click.
+  canReturn() {
+    const draft = this.draft()
+    const device = this.device()
+    return (
+      draft?.fromInfo &&
+      device &&
+      draft.scope === this.scope(device) &&
+      draft.revision === this.miService.auth.session()?.revision &&
+      this.miService.currentRow(device)
+    )
+  }
+
+  back(dialog: HTMLDialogElement) {
+    if (!dialog.open) return
+    // Native close can synchronously clear the draft that identifies the card.
+    if (this.canReturn()) this.returned.emit()
+    dialog.close()
+    this.dismiss()
+  }
+
+  open(device: Device, fromInfo = false) {
     const session = this.miService.auth.session()
-    if (this.draft() || !session || !this.miService.currentRow(device) || isGroup(device)) return
+    if (
+      this.draft() ||
+      !session ||
+      session.id !== this.miService.sessionId ||
+      !this.miService.currentRow(device) ||
+      isGroup(device)
+    )
+      return
     // Remember exact row membership without retaining its token or references.
     this.draft.set({
       did: device.did,
       scope: this.scope(device),
       revision: session.revision,
+      fromInfo,
       original: new WeakSet([device]),
     })
   }
@@ -196,7 +297,7 @@ export class ExecuteCommandDialogComponent {
   })
 
   constructor() {
-    this.destroyRef.onDestroy(() => this.reset())
+    this.destroyRef.onDestroy(() => this.dismiss())
     effect(() => {
       const draft = this.draft()
       if (!draft) return
@@ -204,15 +305,17 @@ export class ExecuteCommandDialogComponent {
       if (
         !device?.rowRef ||
         !device.isOnline ||
-        this.miService.auth.lanOnly() ||
         draft.scope !== this.scope(device) ||
         (!this.reply() && draft.revision !== this.miService.auth.session()?.revision)
       )
-        this.reset()
+        this.dismiss()
     })
   }
-  started = output()
-  completed = output()
+  started = output<RawRoute>()
+  unavailable = output()
+  settled = output<{ device: Device; timedOut: boolean }>()
+  unconfirmed = input(false)
+  refreshInventory = output()
   private miService = inject(MiService)
   private destroyRef = inject(DestroyRef)
 
@@ -221,20 +324,58 @@ export class ExecuteCommandDialogComponent {
     params: '',
   })
 
-  reply = signal<{ status: 'pending' | 'error' | 'success'; text: string } | null>(null)
+  reviewing = signal(false)
+  attempt = signal(0)
+  reply = signal<{ status: 'pending' | 'error' | 'success'; text: string; route: RawRoute } | null>(
+    null
+  )
 
-  // A native close can dismiss the form but cannot cancel an in-flight command.
+  // The UI guard outlives the form. The transport owns actual serialization.
   pendingDevices = signal<string[]>([])
 
-  close() {
-    if (this.reply()?.status !== 'pending') this.reset()
+  private stops = new Map<string, () => void>()
+  stopWaiting(method: HTMLInputElement) {
+    this.stops.get(this.draft()?.did ?? '')?.()
+    method.focus()
   }
 
-  reset() {
-    if (!this.draft()) return
+  private clearForm() {
     this.invalidJson.set(false)
     this.form.reset()
+    this.attempt.set(0)
     this.reply.set(null)
+  }
+
+  clear(method: HTMLInputElement) {
+    const device = this.device()
+    const draft = this.draft()
+    if (!draft || this.reply()?.status === 'pending') return
+    if (!device || draft.scope !== this.scope(device) || !this.miService.currentRow(device))
+      return this.dismiss()
+    // Only an explicit reset can bind a blank form to a new inventory row.
+    this.clearForm()
+    this.draft.set(null)
+    this.open(device, draft.fromInfo)
+    method.focus()
+  }
+
+  dismiss() {
+    const draft = this.draft()
+    if (!draft) return
+    // Resume status only on exit. Local commands never request cloud inventory.
+    const device = this.device()
+    if (
+      this.reply()?.route === 'Cloud' &&
+      !this.pendingDevices().includes(draft.did) &&
+      !this.destroyRef.destroyed &&
+      device &&
+      !this.retired() &&
+      draft.scope === this.scope(device) &&
+      this.miService.currentRow(device)
+    )
+      this.refreshInventory.emit()
+    this.reviewing.set(false)
+    this.clearForm()
     this.draft.set(null)
   }
 
@@ -243,12 +384,13 @@ export class ExecuteCommandDialogComponent {
     const { method, params } = this.form.value
     const draft = this.draft()
     const revision = draft?.revision
+    const route = this.route()
     if (
+      !route ||
       !device?.did ||
       !draft ||
       this.retired() ||
       draft.scope !== this.scope(device) ||
-      this.miService.auth.lanOnly() ||
       !this.miService.currentRow(device) ||
       revision == null ||
       isGroup(device) ||
@@ -265,22 +407,80 @@ export class ExecuteCommandDialogComponent {
         return
       }
     }
-    this.pendingDevices.update((ids) => [...ids, device.did])
-    this.started.emit()
-    // Each opening owns its reply, even when the same device is reopened.
-    const pending = { status: 'pending', text: 'Loading…' } as const
+    const did = device.did
+    this.reviewing.set(true)
+    this.pendingDevices.update((devices) => [...devices, did])
+    this.attempt.update((count) => count + 1)
+    this.started.emit(route)
+    const commandId = this.miService.commandId()
+    const pending = { status: 'pending', text: '', route } as const
     this.reply.set(pending)
+    // Each exchange has a 30 s transport timeout. Bound the UI attempt too.
+    // Only the winner can publish or release it, even after a manual retry.
+    const expired = Symbol()
+    let timer: ReturnType<typeof setTimeout>
+    const deadline = new Promise<typeof expired>((resolve) => {
+      const stop = () => {
+        this.stops.delete(did)
+        resolve(expired)
+        void this.miService.stopCommand(commandId)
+      }
+      this.stops.set(did, stop)
+      timer = setTimeout(stop, 35_000)
+    })
+    const stop = this.stops.get(did)!
+    const unregister = this.destroyRef.onDestroy(() => clearTimeout(timer))
+    let timedOut = false
     try {
-      const data = await this.miService.callDevice({ device, revision, method, params })
-      if (this.destroyRef.destroyed || this.reply() !== pending) return
-      this.reply.set({ status: 'success', text: JSON.stringify(data) ?? '' })
+      const data = await Promise.race([
+        this.miService.callDevice({
+          device,
+          revision,
+          method,
+          params,
+          route,
+          commandId,
+          active: () => this.stops.get(did) === stop,
+        }),
+        deadline,
+      ])
+      timedOut = data === expired
+      if (this.reply() !== pending) return
+      this.reply.set(
+        timedOut ? null : { route, status: 'success', text: JSON.stringify(data) ?? '' }
+      )
     } catch (error) {
-      if (this.destroyRef.destroyed || this.reply() !== pending) return
-      const text = error instanceof CommandError ? error.message : 'Command failed'
-      this.reply.set({ status: 'error', text })
+      if (this.reply() !== pending) return
+      const text =
+        error instanceof CommandError &&
+        [
+          'CommandInterrupted',
+          'InvalidParams',
+          'LanOnly',
+          'RawRejected',
+          'RawTooLarge',
+          'RawBusy',
+          'RawUnsent',
+        ].includes(error.kind)
+          ? error.message
+          : 'Request failed. Delivery unknown. Check the device before retrying.'
+      if (error instanceof CommandError && error.kind === 'RawUnsent' && route === 'AutoLan')
+        this.unavailable.emit()
+      this.reply.set({ route, status: 'error', text })
     } finally {
-      this.pendingDevices.update((ids) => ids.filter((id) => id !== device.did))
+      this.stops.delete(did)
+      clearTimeout(timer!)
+      if (!this.destroyRef.destroyed) {
+        unregister()
+        this.pendingDevices.update((devices) => devices.filter((id) => id !== did))
+        // A fast command can finish before the original card renders as busy.
+        if (
+          draft.scope === this.scope(device) &&
+          revision === this.miService.auth.session()?.revision &&
+          this.miService.currentRow(device)
+        )
+          this.settled.emit({ device, timedOut })
+      }
     }
-    if (!this.retired() && this.miService.currentRow(device)) this.completed.emit()
   }
 }

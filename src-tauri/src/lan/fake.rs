@@ -123,6 +123,12 @@ impl Datagram for Endpoint {
                 return true;
             }
             json!({"id":id,"result":result})
+        } else if method == "get_prop" && params == &json!(["lan_ctrl"]) {
+            b.calls.push((method.to_owned(), params.clone()));
+            json!({"id":id,"result":["1"]})
+        } else if method == "custom" {
+            b.calls.push((method.to_owned(), params.clone()));
+            json!({"id":id,"result":params})
         } else if method == "get_prop" {
             assert_eq!(params, &json!(PROPS));
             match b.behavior {

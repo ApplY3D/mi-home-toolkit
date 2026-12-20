@@ -26,7 +26,7 @@ export type Field = {
   sleepRange?: { min: number; max: number }
   text?: string
   panelOnly?: boolean
-  // Preserve a display hint's card caption beside a panel-only editor.
+  // Preserve a display hint's card caption when a setting gains an editor.
   factLabel?: string
 }
 
@@ -223,8 +223,14 @@ export type Layout = { key: string; full?: boolean }[]
 export const arrangement = (layout: Layout | null) =>
   layout && JSON.stringify(layout.map(({ key, full }) => [key, !!full]))
 
+// A saved light or other specialized shortcut must never select a generic
+// editor automatically, even if the published property has the same address.
+export function layoutKey(field: Field) {
+  return field.reported.control?.setting ? 'setting-' + (field.published ?? field.key) : field.key
+}
+
 export function resolveLayout(layout: Layout, candidates: Field[]) {
-  const choices = new Map(candidates.map((field) => [field.key, field]))
+  const choices = new Map(candidates.map((field) => [layoutKey(field), field]))
   return layout.flatMap(({ key, full }) => {
     const field = choices.get(key)
     return field ? [{ field, full }] : []
@@ -494,17 +500,16 @@ export function present(device: Device, data: Snapshot, painted: Painted = new M
     primary[0].row.control?.domain.kind === 'Toggle'
       ? primary[0]
       : undefined
-  const shortcuts = fields.filter(
-    (f) => f !== power && !f.reported.control?.setting && (granted(f) || (!group && sleeping(f)))
-  )
-  const paired = shortcuts.filter((f) => f.hint === 'Brightness' || f.hint === 'Power')
+  const shortcuts = fields.filter((f) => f !== power && (granted(f) || (!group && sleeping(f))))
+  const automatic = shortcuts.filter((f) => !f.reported.control?.setting)
+  const paired = automatic.filter((f) => f.hint === 'Brightness' || f.hint === 'Power')
   // Loads are operated in the panel unless the user adds a named shortcut.
   const defaults: Layout = (
     switches.some((f) => f.hint === 'Relay')
       ? []
       : switches.length > 1 && paired.length
         ? paired
-        : [...shortcuts].sort((a, b) => Number(b.hint === 'Rgb') - Number(a.hint === 'Rgb'))
+        : automatic.sort((a, b) => Number(b.hint === 'Rgb') - Number(a.hint === 'Rgb'))
   ).map(({ key }) => ({ key }))
   const facts = fields.flatMap((f) => {
     if (f.factLabel) return [{ ...f, label: f.factLabel, row: f.reported }]
@@ -514,7 +519,7 @@ export function present(device: Device, data: Snapshot, painted: Painted = new M
   })
   const actions = snapshot.services.filter((s) => s.actions?.some((a) => a.ticket))
   const direct = actions.filter((s) => s.actions?.every(immediate))
-  if (!facts.length && !switches.length && !shortcuts.length && !actions.length)
+  if (!facts.length && !switches.length && !automatic.length && !actions.length)
     facts.push(
       ...fields.filter((f) => f.hint === 'Measurement' && f.row.state.kind === 'Value').slice(0, 2)
     )

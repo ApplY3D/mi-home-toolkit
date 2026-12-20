@@ -457,6 +457,17 @@ impl Omitted {
 }
 
 impl View {
+    /// One read-only identity check from the previously authenticated report.
+    pub fn raw_check(&self, catalog: &Catalog<impl Store>) -> Option<Plan> {
+        let mut fields = self.fields.clone();
+        fields.keys.truncate(BATCH_SIZE);
+        Some(Plan {
+            selection: self.snapshot.selection(catalog)?,
+            fields,
+            allow_partial: true,
+        })
+    }
+
     pub fn omitted(
         &self,
         catalog: &Catalog<impl Store>,

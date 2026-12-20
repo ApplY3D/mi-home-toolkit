@@ -24,6 +24,7 @@ struct Cloud {
     catalog_down: bool,
     catalog_calls: usize,
     stall_setting: bool,
+    hold_reply: bool,
     lan: String,
     reads: usize,
     changes: Vec<String>,
@@ -214,8 +215,16 @@ impl Rig {
                 {
                     tokio::time::sleep(Duration::from_secs(20)).await;
                 }
-                if let Some(answer) = answers.lock().unwrap().answer(&request) {
-                    let _ = reply.send(answer);
+                let mut cloud = answers.lock().unwrap();
+                if let Some(answer) = cloud.answer(&request) {
+                    if std::mem::take(&mut cloud.hold_reply) {
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_secs(20)).await;
+                            assert!(reply.send(answer).is_err());
+                        });
+                    } else {
+                        let _ = reply.send(answer);
+                    }
                 }
             }
         });
@@ -1085,4 +1094,270 @@ async fn a_stalled_optional_setting_releases_the_device_before_a_gesture_expires
         "Matched"
     );
     assert_eq!(rig.sent(), ["set_bright 22"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn raw_prefers_the_verified_bulb_even_during_an_ordinary_refresh() {
+    for only in [true, false] {
+        let rig = Rig::new(false).await;
+        rig.state.set_lan_only(only);
+        let id = rig.info.id;
+        let raw = rig.state.current_raw(id).await;
+        let route = if only {
+            RawRoute::LanOnly
+        } else {
+            RawRoute::AutoLan
+        };
+        let send = || {
+            rig.state.raw_command(
+                id,
+                &raw,
+                route,
+                "sample",
+                "get_prop",
+                Some(r#"["lan_ctrl"]"#),
+            )
+        };
+        assert_eq!(send().await, Err(RawUnsent));
+        let view = rig.local().await;
+        let target = target();
+        let (read, result) = tokio::join!(biased; rig.state.report(id, &target, false), send());
+        assert!(matches!(read.unwrap().readings, Readings::Busy));
+        assert_eq!(result, Ok(json!(["1"])));
+        assert_eq!(
+            rig.write(&view, Brightness, json!(20)).await["kind"],
+            "Stale"
+        );
+        let params = r#"{"nested":[1,null,true]}"#;
+        assert_eq!(
+            rig.state
+                .raw_command(id, &raw, route, "second", "custom", Some(params))
+                .await,
+            Ok(json!({"nested":[1,null,true]}))
+        );
+        assert_eq!(rig.home.bulb.lock().unwrap().calls.len(), 2);
+        assert_eq!(rig.calls(), 0);
+        rig.state.set_lan_only(!only);
+        assert_eq!(send().await, Err(RawUnsent));
+        assert_eq!(rig.calls(), 0);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn raw_never_forwards_failed_or_uncertain_local_commands() {
+    for (behavior, error, sent) in [
+        (Behavior::WrongToken, RawUnsent, false),
+        (Behavior::OtherDevice, RawUnsent, false),
+        (Behavior::MoveAfterRead, RawUnsent, false),
+        (Behavior::Reject, RawRejected, true),
+        (Behavior::LoseReply, RequestFailed, true),
+    ] {
+        let rig = Rig::new(false).await;
+        rig.local().await;
+        let id = rig.info.id;
+        let raw = rig.state.current_raw(id).await;
+        rig.home.bulb.lock().unwrap().behavior = behavior;
+        let result = rig
+            .state
+            .raw_command(
+                id,
+                &raw,
+                RawRoute::AutoLan,
+                "one",
+                "set_bright",
+                Some("[12]"),
+            )
+            .await;
+        assert_eq!(result, Err(error));
+        assert_eq!(rig.sent().len(), usize::from(sent));
+        assert_eq!(rig.calls(), 0);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn raw_requires_the_same_row_session_and_fresh_proof() {
+    let rig = Rig::new(false).await;
+    rig.local().await;
+    let id = rig.info.id;
+    let mut raw = rig.state.current_raw(id).await;
+    raw.revision += 1;
+    let route = RawRoute::AutoLan;
+    assert_eq!(
+        rig.state
+            .raw_command(id, &raw, route, "one", "custom", None)
+            .await,
+        Err(RawUnsent)
+    );
+    raw.revision -= 1;
+    assert_eq!(
+        rig.state
+            .raw_command(id + 1, &raw, route, "two", "custom", None)
+            .await,
+        Err(StaleSession)
+    );
+    assert_eq!(
+        rig.state
+            .raw_command(id, &raw, route, "three", "custom", Some("{"))
+            .await,
+        Err(InvalidParams)
+    );
+    assert_eq!(
+        rig.state
+            .raw_command(id, &raw, route, "four", &"a".repeat(2049), None)
+            .await,
+        Err(RawTooLarge)
+    );
+    tokio::time::advance(Duration::from_secs(301)).await;
+    assert_eq!(
+        rig.state
+            .raw_command(id, &raw, route, "five", "custom", None)
+            .await,
+        Err(RawUnsent)
+    );
+    rig.list().await;
+    rig.local().await;
+    assert_eq!(
+        rig.state
+            .raw_command(id, &raw, route, "six", "custom", None)
+            .await,
+        Err(RawUnsent)
+    );
+    assert!(rig.home.bulb.lock().unwrap().calls.is_empty());
+    assert_eq!(rig.calls(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn stop_waiting_releases_the_socket_before_an_explicit_second_command() {
+    let rig = Rig::new(false).await;
+    rig.local().await;
+    let id = rig.info.id;
+    let raw = rig.state.current_raw(id).await;
+    rig.home.bulb.lock().unwrap().behavior = Behavior::Silent;
+    let route = RawRoute::AutoLan;
+    let start = tokio::time::Instant::now();
+    let (first, second) = tokio::join!(
+        rig.state
+            .raw_command(id, &raw, route, "first", "set_bright", Some("[12]")),
+        async {
+            while rig.sent().is_empty() {
+                tokio::task::yield_now().await;
+            }
+            rig.state.stop_command(id, "wrong").await;
+            let send = || {
+                rig.state.raw_command(
+                    id,
+                    &raw,
+                    route,
+                    "second",
+                    "get_prop",
+                    Some(r#"["lan_ctrl"]"#),
+                )
+            };
+            assert_eq!(send().await, Err(RawBusy));
+            rig.state.stop_command(id, "first").await;
+            send().await
+        }
+    );
+    assert_eq!(first, Err(Cancelled));
+    assert_eq!(second, Ok(json!(["1"])));
+    assert!(start.elapsed() < Duration::from_secs(1));
+    assert_eq!(rig.sent(), ["set_bright 12"]);
+    assert_eq!(rig.calls(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn stop_waiting_drops_the_cloud_wait_without_replaying_a_lost_reply() {
+    let rig = Rig::new(false).await;
+    let id = rig.info.id;
+    let raw = rig.state.current_raw(id).await;
+    let start = tokio::time::Instant::now();
+    rig.cloud.lock().unwrap().hold_reply = true;
+    let (first, next) = tokio::join!(
+        rig.state.raw_command(
+            id,
+            &raw,
+            RawRoute::Cloud,
+            "first",
+            "set_bright",
+            Some("[22]")
+        ),
+        async {
+            while rig.calls() == 0 {
+                tokio::task::yield_now().await;
+            }
+            rig.state.stop_command(id, "first").await;
+            rig.state
+                .raw_command(
+                    id,
+                    &raw,
+                    RawRoute::Cloud,
+                    "next",
+                    "get_prop",
+                    Some(r#"["bright"]"#),
+                )
+                .await
+        }
+    );
+    assert_eq!(first, Err(Cancelled));
+    assert_eq!(next, Ok(json!(["22"])));
+    assert!(start.elapsed() < Duration::from_secs(1));
+    tokio::time::advance(Duration::from_secs(21)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(rig.calls(), 2);
+    assert_eq!(rig.cloud_sent(), ["set_bright 22"]);
+    assert!(rig.sent().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn changing_mode_during_raw_authentication_prevents_dispatch() {
+    let rig = Rig::new(false).await;
+    rig.local().await;
+    let id = rig.info.id;
+    let raw = rig.state.current_raw(id).await;
+    let (result, _) = tokio::join!(biased;
+        rig.state.raw_command(id,&raw,RawRoute::AutoLan,"one","set_bright",Some("[13]")),
+        async {rig.state.set_lan_only(true);}
+    );
+    assert_eq!(result, Err(RawUnsent));
+    assert_eq!(
+        rig.state
+            .raw_command(
+                id,
+                &raw,
+                RawRoute::Cloud,
+                "next",
+                "set_bright",
+                Some("[14]")
+            )
+            .await,
+        Err(LanOnly)
+    );
+    assert!(rig.sent().is_empty());
+    assert_eq!(rig.calls(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn raw_does_not_probe_an_offline_or_reassigned_device() {
+    let rig = Rig::new(false).await;
+    rig.local().await;
+    let id = rig.info.id;
+    let opened = rig.home.connects();
+    for (field, value) in [
+        ("isOnline", json!(false)),
+        ("uid", json!(USER + 1)),
+        ("shareFlag", json!(1)),
+    ] {
+        let mut row = device(DID, BULB);
+        row[field] = value;
+        rig.cloud.lock().unwrap().inventory = vec![row];
+        rig.list().await;
+        let raw = rig.state.current_raw(id).await;
+        let result = rig
+            .state
+            .raw_command(id, &raw, RawRoute::AutoLan, "one", "custom", None)
+            .await;
+        assert_eq!(result, Err(RawUnsent));
+        assert_eq!(rig.home.connects(), opened);
+        assert_eq!(rig.calls(), 0);
+    }
 }

@@ -40,17 +40,25 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
-async function mount() {
+async function mount(local = false, only = false) {
   TestBed.configureTestingModule({
     providers: [provideRouter(routes), provideTanStackQuery(queries), MiService],
   })
   vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response('<svg></svg>'))
   TestBed.inject(AuthService).session.set(initial)
-  const full = vi.fn().mockResolvedValue(list([desk, hall]))
+  TestBed.inject(AuthService).lanOnly.set(only)
+  const first = local ? { ...desk, localControl: true, model: 'yeelink.light.color5' } : desk
+  const full = vi.fn().mockResolvedValue(list([first, hall]))
   const one = vi.fn()
   const raw = vi.fn()
+  const stop = vi.fn()
   const send = vi.fn()
   const read = vi.fn().mockReturnValue({ session: initial, result: { Ok: { kind: 'NoSpec' } } })
+  if (local)
+    read.mockReturnValue({
+      session: initial,
+      result: { Ok: { kind: 'Available', local: 'Active', truncated: false, services: [] } },
+    })
   const reveal = vi.fn()
   mockIPC((name, args) => {
     if (name === 'get_devices') return full()
@@ -58,6 +66,7 @@ async function mount() {
     if (name === 'get_readings') return read(args)
     if (name === 'set_property' || name === 'invoke_action') return send(name, args)
     if (name === 'reveal_token') return reveal(args)
+    if (name === 'stop_command') return stop(args)
     if (name === 'call_device') return raw(args)
     throw new Error(name)
   })
@@ -81,7 +90,7 @@ async function mount() {
   }
   const refresh = (index: number) =>
     cards()[index].querySelector<HTMLButtonElement>('[aria-label="Refresh device"]')!.click()
-  return { page, cards, read, send, full, one, raw, reveal, click, info, refresh, fixture }
+  return { page, cards, read, send, full, one, raw, stop, reveal, click, info, refresh, fixture }
 }
 
 it.each(['complete', 'offline', 'failed', 'missing', 'newer warning'])(
@@ -390,23 +399,200 @@ async function draft() {
   return { ...mounted, dialog, method, params }
 }
 
+it('returns one level at a time, clearing the raw form and token reveal', async () => {
+  const { page, fixture, cards, click, raw, reveal } = await mount()
+  const card = cards()[0]
+  card.querySelector<HTMLButtonElement>('.device-opener')!.click()
+  await fixture.whenStable()
+  const sheet = () => card.querySelector<HTMLElement>('.modal-box')!
+  sheet().scrollTop = 57
+  await click('Device info')
+  reveal.mockResolvedValueOnce('synthetic-reveal')
+  await click('Reveal')
+  expect(card.innerHTML).toContain('synthetic-reveal')
+  sheet().scrollTop = 81
+  await click('Send raw command')
+  const dialog = page.querySelector<HTMLDialogElement>('app-execute-command-dialog dialog[open]')!
+  const method = dialog.querySelector('input')!
+  method.value = 'example'
+  method.dispatchEvent(new Event('input'))
+  expect(page.innerHTML).not.toContain('synthetic-reveal')
+  expect(dialog.querySelectorAll('[title=Back]')).toHaveLength(1)
+  await click('Back')
+  expect(method.value).toBe('')
+  expect(page.querySelectorAll('dialog[open]')).toHaveLength(1)
+  expect(page.innerHTML).not.toContain('synthetic-reveal')
+  expect(sheet().scrollTop).toBe(81)
+  expect(document.activeElement?.textContent).toContain('Send raw command')
+  await click('Back')
+  expect(sheet().scrollTop).toBe(57)
+  expect(document.activeElement?.textContent).toContain('Device info')
+  expect(reveal).toHaveBeenCalledOnce()
+  expect(raw).not.toHaveBeenCalled()
+})
+
+it('returns to info during a command and keeps the same device locked until settlement', async () => {
+  const { dialog, method, fixture, raw, one, page, click } = await draft()
+  let finish!: (value: unknown) => void
+  raw.mockReturnValueOnce(new Promise((resolve) => (finish = resolve)))
+  method.form!.requestSubmit()
+  await fixture.whenStable()
+  const back = dialog.querySelector<HTMLButtonElement>('[title=Back]')!
+  expect(back.disabled).toBe(false)
+  back.click()
+  await fixture.whenStable()
+  expect(dialog.open).toBe(false)
+  expect(document.activeElement?.textContent).toContain('Send raw command')
+  expect(page.querySelector('app-device-details')).not.toBeNull()
+  await click('Send raw command')
+  expect(dialog.textContent).toContain('Sending…')
+  method.value = 'next'
+  method.dispatchEvent(new Event('input'))
+  method.form!.requestSubmit()
+  finish({ session: initial, result: { Ok: 'synthetic-result' } })
+  await fixture.whenStable()
+  expect(method.value).toBe('next')
+  expect(dialog.querySelectorAll('textarea')[1].value).toBe('')
+  expect(raw).toHaveBeenCalledOnce()
+  expect(one).not.toHaveBeenCalled()
+})
+
+it.each([true, false])(
+  'allows repeat sends after success=%s and identical errors',
+  async (success) => {
+    const { dialog, method, params, fixture, raw, one } = await draft()
+    const result = dialog.querySelectorAll('textarea')[1]
+    one.mockResolvedValueOnce(list([refreshed, hall], 0, 2))
+    if (success) raw.mockResolvedValueOnce({ session: initial, result: { Ok: ['1'] } })
+    raw.mockRejectedValue({ kind: 'RequestFailed' })
+    for (let i = 1; i <= 3; i++) {
+      method.form!.requestSubmit()
+      method.form!.requestSubmit()
+      await fixture.whenStable()
+      expect(raw).toHaveBeenCalledTimes(i)
+      expect([method.value, params.value]).toEqual(['get_prop', '["power"]'])
+      if (i === 1 && success) expect(result.value).toBe('["1"]')
+      else expect(result.value).toContain('Request failed')
+    }
+    expect(result.value).toContain('Check the device')
+    expect(one).not.toHaveBeenCalled()
+    dialog.querySelector<HTMLButtonElement>('.sheet-actions [type=button]')!.click()
+    await fixture.whenStable()
+    expect(dialog.open).toBe(true)
+    expect([method.value, params.value, result.value]).toEqual(['', '', ''])
+    expect(raw).toHaveBeenCalledTimes(3)
+  }
+)
+
+it('resumes the original card after native dismissal before a fast command renders', async () => {
+  vi.stubGlobal('IntersectionObserver', undefined)
+  try {
+    const { dialog, method, fixture, raw, cards, read } = await draft()
+    raw.mockResolvedValueOnce({ session: initial, result: { Ok: ['1'] } })
+    const count = read.mock.calls.length
+    method.form!.requestSubmit()
+    dialog.close()
+    await fixture.whenStable()
+    expect(raw).toHaveBeenCalledOnce()
+    expect(dialog.open).toBe(false)
+    expect(cards()[0].textContent).not.toContain('Checking')
+    expect(read.mock.calls.length).toBe(count + 1)
+  } finally {
+    vi.unstubAllGlobals()
+  }
+})
+
+it.each(['never', 'during retry', 'after retry', 'after Back', 'after dismissal'])(
+  'permits a deliberate retry after timeout and ignores a late reply (%s)',
+  async (late) => {
+    const { dialog, method, params, fixture, raw, page, click, info, one } = await draft()
+    let first!: (v: unknown) => void
+    let second!: (v: unknown) => void
+    raw
+      .mockReturnValueOnce(new Promise((resolve) => (first = resolve)))
+      .mockReturnValueOnce(new Promise((resolve) => (second = resolve)))
+    const submit = () => method.form!.requestSubmit()
+    const result = dialog.querySelectorAll('textarea')[1]
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      submit()
+      fixture.detectChanges()
+      expect(dialog.textContent).toContain('Sending…')
+      submit()
+      if (late === 'after Back') dialog.querySelector<HTMLButtonElement>('[title=Back]')!.click()
+      if (late === 'after dismissal') dialog.dispatchEvent(new Event('click'))
+      fixture.detectChanges()
+      await vi.advanceTimersByTimeAsync(35_000)
+      fixture.detectChanges()
+    } finally {
+      vi.useRealTimers()
+    }
+    await fixture.whenStable()
+    if (late === 'after dismissal') await info()
+    if (late === 'after Back' || late === 'after dismissal') {
+      const details = page.querySelector('app-device-details')!
+      expect(details.textContent).not.toContain('Checking')
+      await click('Send raw command')
+      expect(method.value).toBe('')
+      method.value = 'get_prop'
+      method.dispatchEvent(new Event('input'))
+      await fixture.whenStable()
+    } else {
+      expect([method.value, params.value]).toEqual(['get_prop', '["power"]'])
+    }
+    expect(dialog.textContent).toContain('Sending again may repeat')
+    expect(page.querySelector('article')?.textContent).toContain('Command unconfirmed')
+    expect(page.querySelector('app-device [aria-busy=true]')).toBeNull()
+    expect(raw).toHaveBeenCalledOnce()
+    expect(one).not.toHaveBeenCalled()
+    const send = dialog.querySelector<HTMLButtonElement>('[type=submit]')!
+    expect(send.getAttribute('aria-disabled')).toBe('false')
+    send.click()
+    await fixture.whenStable()
+    expect(raw).toHaveBeenCalledTimes(2)
+    if (late === 'during retry') first({ session: initial, result: { Ok: 'old' } })
+    await fixture.whenStable()
+    expect(result.value).toBe('')
+    expect(send.getAttribute('aria-busy')).toBe('true')
+    submit()
+    second({ session: initial, result: { Ok: 'next' } })
+    await fixture.whenStable()
+    expect(result.value).toBe('"next"')
+    if (late !== 'during retry' && late !== 'never')
+      first({ session: initial, result: { Ok: 'old' } })
+    await fixture.whenStable()
+    expect(result.value).toBe('"next"')
+    expect(raw).toHaveBeenCalledTimes(2)
+    expect(one).not.toHaveBeenCalled()
+  }
+)
+
+it('does not return to a removed device before the next render', async () => {
+  const { fixture, dialog, page, raw } = await draft()
+  const back = dialog.querySelector<HTMLButtonElement>('[title=Back]')!
+  queries.setQueryData(['devices', 1], [hall])
+  back.click()
+  await fixture.whenStable()
+  await expect.poll(() => dialog.open).toBe(false)
+  expect(page.querySelector('dialog[open]')).toBeNull()
+  expect(raw).not.toHaveBeenCalled()
+})
+
 it('keeps raw text for review after a list refresh without granting a send', async () => {
-  const { dialog, method, params, full, raw, page, fixture, info, click, one } = await draft()
+  const { dialog, method, params, full, raw, page, fixture, click, one } = await draft()
   full.mockResolvedValueOnce(list([refreshed, { ...hall, rowRef: 'd' }], 0, 2))
   page.querySelector<HTMLButtonElement>('[aria-label="Refresh devices"]')!.click()
   await expect.poll(() => queries.getQueryData<Device[]>(['devices', 1])?.[0].rowRef).toBe('c')
   await fixture.whenStable()
   expect(dialog.open).toBe(true)
   expect([method.value, params.value]).toEqual(['get_prop', '["power"]'])
-  expect(dialog.querySelector('[role=status]')?.textContent).toContain('Reopen')
+  expect(dialog.querySelector('[role=status]')?.textContent).toContain('Reset')
   expect(dialog.querySelector('[type=submit]')?.getAttribute('aria-disabled')).toBe('true')
   method.form!.requestSubmit()
   await fixture.whenStable()
   expect(raw).not.toHaveBeenCalled()
-  dialog.close()
-  await fixture.whenStable()
-  await info()
-  await click('Send raw command')
+  await click('Reset')
+  expect(dialog.open).toBe(true)
   expect([method.value, params.value]).toEqual(['', ''])
   method.value = 'get_status'
   method.dispatchEvent(new Event('input'))
@@ -474,8 +660,116 @@ it('keeps the interruption result and never repeats a raw command after renewal'
   const result = dialog.querySelectorAll('textarea')[1]
   await expect.poll(() => result.value).toContain('Check the device before trying again')
   expect(dialog.open).toBe(true)
+  expect(dialog.querySelector('[title=Back]')).toBeNull()
   method.form!.requestSubmit()
   await fixture.whenStable()
   expect(raw).toHaveBeenCalledTimes(1)
   expect(one).not.toHaveBeenCalled()
+  dialog.querySelector<HTMLButtonElement>('.sheet-actions [type=button]')!.click()
+  await fixture.whenStable()
+  expect(method.value).toBe('')
+  expect(result.value).toBe('')
+  expect(dialog.open).toBe(true)
+  expect(dialog.querySelector('[title=Back]')).not.toBeNull()
+  method.value = 'get_prop'
+  method.dispatchEvent(new Event('input'))
+  raw.mockResolvedValueOnce({ session: { ...initial, revision: 1 }, result: { Ok: ['1'] } })
+  method.form!.requestSubmit()
+  await fixture.whenStable()
+  expect(raw).toHaveBeenLastCalledWith(
+    expect.objectContaining({
+      raw: expect.objectContaining({ rowRef: 'c', revision: 1 }),
+    })
+  )
+  expect(raw).toHaveBeenCalledTimes(2)
+})
+
+it.each([true, false])(
+  'keeps the verified route through a delayed status read (LAN only=%s)',
+  async (only) => {
+    vi.stubGlobal('IntersectionObserver', undefined)
+    try {
+      const { page, cards, click, fixture, read, raw, one } = await mount(true, only)
+      const first = cards()[0]
+      first.querySelector<HTMLButtonElement>('.device-opener')!.click()
+      await fixture.whenStable()
+      let finish!: (v: unknown) => void
+      read.mockReturnValueOnce(new Promise((resolve) => (finish = resolve)))
+      first.querySelector<HTMLButtonElement>('[aria-label="Refresh status"]')!.click()
+      await fixture.whenStable()
+      const count = read.mock.calls.length
+      await click('Device info')
+      expect(first.textContent).toContain('Via LAN')
+      await click('Send raw command')
+      const dialog = page.querySelector<HTMLDialogElement>(
+        'app-execute-command-dialog dialog[open]'
+      )!
+      expect(dialog.querySelector('strong')!.textContent).toBe('LAN')
+      const method = dialog.querySelector('input')!
+      method.value = 'example'
+      method.dispatchEvent(new Event('input'))
+      raw.mockResolvedValueOnce({ session: initial, result: { Ok: [1] } })
+      method.form!.requestSubmit()
+      await fixture.whenStable()
+      finish({ session: initial, result: { Ok: { kind: 'NoSpec' } } })
+      await fixture.whenStable()
+      expect(dialog.querySelectorAll('textarea')[1].value).toBe('[1]')
+      expect(first.textContent).not.toContain('Checking')
+      expect(dialog.textContent).not.toContain('Updating device')
+      expect(read).toHaveBeenCalledTimes(count)
+      raw.mockRejectedValueOnce({ kind: 'RawUnsent' })
+      method.form!.requestSubmit()
+      await fixture.whenStable()
+      expect(raw.mock.calls.map(([args]) => args.route)).toEqual(
+        Array(2).fill(only ? 'LanOnly' : 'AutoLan')
+      )
+      expect(dialog.querySelectorAll('textarea')[1].value).toContain('not sent')
+      expect(dialog.querySelector('strong')!.textContent).toBe(only ? 'LAN' : 'Xiaomi Cloud')
+      expect(dialog.textContent).toContain('· 2 · LAN')
+      expect(one).not.toHaveBeenCalled()
+      if (!only) {
+        raw.mockResolvedValueOnce({ session: initial, result: { Ok: 2 } })
+        method.form!.requestSubmit()
+        await fixture.whenStable()
+        expect(raw.mock.lastCall![0].route).toBe('Cloud')
+      }
+      TestBed.inject(AuthService).lanOnly.set(!only)
+      method.form!.requestSubmit()
+      await fixture.whenStable()
+      expect(dialog.open).toBe(false)
+      expect(raw).toHaveBeenCalledTimes(only ? 2 : 3)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  }
+)
+
+it('stops one wait, allows a different payload immediately and ignores the late reply', async () => {
+  const { dialog, method, params, fixture, raw, stop, click } = await draft()
+  let finish!: (v: unknown) => void
+  raw
+    .mockReturnValueOnce(new Promise((resolve) => (finish = resolve)))
+    .mockResolvedValueOnce({ session: initial, result: { Ok: 'new' } })
+  method.form!.requestSubmit()
+  method.form!.requestSubmit()
+  await fixture.whenStable()
+  await click('Stop waiting')
+  expect(stop).toHaveBeenCalledExactlyOnceWith({
+    sessionId: initial.id,
+    commandId: raw.mock.calls[0][0].commandId,
+  })
+  expect([method.value, params.value, method.readOnly]).toEqual(['get_prop', '["power"]', false])
+  expect(dialog.textContent).toContain('Sending again may repeat')
+  expect(raw).toHaveBeenCalledTimes(1)
+  method.value = 'next'
+  method.dispatchEvent(new Event('input'))
+  method.form!.requestSubmit()
+  await fixture.whenStable()
+  expect(raw).toHaveBeenCalledTimes(2)
+  expect(raw.mock.calls[1][0].commandId).not.toBe(raw.mock.calls[0][0].commandId)
+  expect(raw.mock.calls[1][0]).toMatchObject({ method: 'next', route: 'Cloud' })
+  finish({ ...list([refreshed, hall], 1, 2), result: { Ok: 'late' } })
+  await fixture.whenStable()
+  expect(dialog.querySelectorAll('textarea')[1].value).toBe('"new"')
+  expect(TestBed.inject(AuthService).session()?.revision).toBe(0)
 })

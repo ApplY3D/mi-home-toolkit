@@ -168,10 +168,16 @@
       (click)="raw.emit()"
     >
       <app-icon class="size-[20px]" icon="terminal" />
-      <span>Send raw command<small>Via Xiaomi Cloud</small></span>
+      <span
+        >Send raw command<small
+          >Via {{ card().rawRoute() === 'Cloud' ? 'Xiaomi Cloud' : 'LAN' }}</small
+        ></span
+      >
       <app-chevron class="-rotate-90" />
     </button>
   </div>
+} @else if (card().lanOnly && !group && card().device.isOnline) {
+  <p class="text-sm">Raw command unavailable on LAN</p>
 }
 <div class="device-report relative">
   @let canRefresh = card().canRead && !group && !card().incomplete();
@@ -182,7 +188,7 @@
       aria-label="Refresh reported values"
       title="Refresh reported values"
       [attr.aria-disabled]="card().busy()"
-      [attr.aria-busy]="card().busy()"
+      [attr.aria-busy]="card().refreshBusy()"
       (click)="refreshReport(reported)"
     >
       @if (spinning()) {

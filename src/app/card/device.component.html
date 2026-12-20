@@ -35,7 +35,7 @@
           type="button"
           aria-label="Refresh device"
           [attr.aria-disabled]="card.busy()"
-          [attr.aria-busy]="card.busy()"
+          [attr.aria-busy]="card.refreshBusy()"
           (click)="refreshDevice()"
         >
           @if (spinning()) {
@@ -115,7 +115,7 @@
                   class="icon-button"
                   aria-label="Refresh status"
                   [attr.aria-disabled]="card.busy()"
-                  [attr.aria-busy]="card.busy()"
+                  [attr.aria-busy]="card.refreshBusy()"
                   (click)="card.refresh('manual')"
                 >
                   @if (spinning()) {
@@ -177,7 +177,7 @@
                   <app-chevron class="-rotate-90" />
                 </button>
               }
-              <button #infoLink type="button" (click)="card.cancelEdit(); details.set(true)">
+              <button #infoLink type="button" (click)="showInfo(card)">
                 <svg
                   aria-hidden="true"
                   width="20"

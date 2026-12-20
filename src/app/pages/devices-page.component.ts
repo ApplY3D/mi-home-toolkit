@@ -167,8 +167,10 @@ import { supportsLan } from '../card/device-view'
             "
             [inert]="devicesQuery.isFetching() || lanOpen()"
             [device]="entry.device"
-            [manual]="lanOpen() || commands.pendingDevices().includes(entry.did)"
-            (executeCommand)="commands.open($event)"
+            [setupOpen]="lanOpen()"
+            [reviewing]="commands.draft()?.did === entry.did && commands.reviewing()"
+            [commandPending]="commands.pendingDevices().includes(entry.did)"
+            (executeCommand)="commands.open($event, true)"
           />
         } @empty {
           <div role="status" class="col-span-full py-12 text-center">
@@ -201,8 +203,13 @@ import { supportsLan } from '../card/device-view'
         devicesQuery.isFetching() || !commandCard() || !!commandCard()?.controls()?.rawBlocked()
       "
       [device]="commandCard()?.currentDevice()"
-      (started)="commandCard()?.controls()?.invalidate()"
-      (completed)="commandCard()?.refreshDevice(true)"
+      (returned)="commandCard()?.returnToInfo()"
+      [route]="commandCard()?.controls()?.rawRoute() ?? null"
+      (started)="commandCard()?.controls()?.startCommand($event)"
+      (unavailable)="commandCard()?.controls()?.localUnavailable()"
+      [unconfirmed]="!!commandCard()?.controls()?.commandUnconfirmed()"
+      (settled)="commandSettled($event)"
+      (refreshInventory)="commandCard()?.refreshDevice(true)"
     />
   `,
   host: { class: 'block min-h-dvh bg-base-200' },
@@ -356,6 +363,12 @@ class DeviceListComponent {
     const country = this.authService.session()?.country
     return this.authService.countryName(country ?? '')
   })
+
+  commandSettled({ device, timedOut }: { device: Device; timedOut: boolean }) {
+    const card = this.deviceComponents().find((item) => item.currentDevice() === device)
+    if (timedOut) card?.controls()?.commandUnconfirmed.set(true)
+    else if (this.commandCard() !== card) card?.resume()
+  }
 
   // The dialog checks the identity and exact opening row before dispatch.
   commandCard = computed(() => {

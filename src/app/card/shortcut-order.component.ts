@@ -18,6 +18,7 @@ import {
   type Field,
   fixedWidth,
   type Layout,
+  layoutKey,
   resolveLayout,
   shortcutLabel,
 } from './device-view'
@@ -70,6 +71,7 @@ export class ShortcutOrderComponent {
   // Freeze the preview and checklist together. A renewal cannot change a
   // drag target. Only layout keys and widths leave this component.
   view!: NonNullable<ReturnType<DeviceControls['view']>>
+  summary = ''
   showLan = false
   draft = signal<Layout | null>(null)
   private loaded = signal<Layout | null>(null)
@@ -116,6 +118,7 @@ export class ShortcutOrderComponent {
   ngOnInit() {
     const card = this.card()
     this.view = card.view()!
+    this.summary = this.view.summary || card.status()
     this.showLan = card.showLanOnCard
     this.rebase(card.order())
   }
@@ -164,11 +167,12 @@ export class ShortcutOrderComponent {
 
   toggle(field: Field) {
     const at = this.position(field)
+    const key = layoutKey(field)
     if (at < 0) {
-      this.draft.set([...this.layout, { key: field.key }])
+      this.draft.set([...this.layout, { key }])
       this.announcement = this.label(field) + ' added'
     } else {
-      this.draft.set(this.layout.filter((item) => item.key !== field.key))
+      this.draft.set(this.layout.filter((item) => item.key !== key))
       this.announcement = this.label(field) + ' removed'
       this.selected = undefined
       if (!this.choosing) this.focus(this.tiles()[Math.min(at, this.tiles().length - 1)]?.field.key)
@@ -176,8 +180,8 @@ export class ShortcutOrderComponent {
   }
 
   resize(field: Field, full: boolean) {
-    if (!!this.layout.find((item) => item.key === field.key)?.full === full) return
-    const key = field.key
+    const key = layoutKey(field)
+    if (!!this.layout.find((item) => item.key === key)?.full === full) return
     this.draft.set(
       this.layout.map((item) => (item.key !== key ? item : full ? { key, full } : { key }))
     )
@@ -190,9 +194,9 @@ export class ShortcutOrderComponent {
     // Keep temporarily unavailable keys in the layout, without making
     // them into new controls or shifting their width onto another field.
     const next = [...this.layout]
-    const index = next.findIndex((item) => item.key === target.key)
+    const index = next.findIndex((item) => item.key === layoutKey(target))
     const [moved] = next.splice(
-      next.findIndex((item) => item.key === field.key),
+      next.findIndex((item) => item.key === layoutKey(field)),
       1
     )
     next.splice(index, 0, moved)

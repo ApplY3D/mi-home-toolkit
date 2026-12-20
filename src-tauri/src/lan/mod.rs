@@ -100,6 +100,9 @@ impl Peer {
             .checked_add(elapsed.as_secs() as u32 + 1)
             .ok_or(WriteResult::Unsent)?;
         let request = self.codec.request(id, stamp, method, params);
+        if request.len() > 2048 {
+            return Err(WriteResult::Invalid);
+        }
         if !current() {
             return Err(WriteResult::Stale);
         }
@@ -160,11 +163,15 @@ struct Shared {
     views: HashMap<u32, View>,
     properties: HashMap<u32, miot::Published>,
     retry: HashMap<u32, Instant>,
+    // A status refresh retires grants before awaiting a reply. Keep the prior
+    // interface and read-only identity check available if Raw interrupts it.
+    verified: HashMap<u32, Arc<miot::Verified>>,
 }
 impl Shared {
     fn retire(&mut self) {
         self.epoch += 1;
         self.views.clear();
+        self.verified.clear();
         self.properties.clear();
         self.retry.clear();
     }
@@ -279,6 +286,13 @@ impl Hub {
     }
 
     pub fn forget(&self, did: &str) {
+        if let Ok(key) = did.parse::<u32>() {
+            self.shared().verified.remove(&key);
+        }
+        self.revoke(did);
+    }
+
+    pub fn revoke(&self, did: &str) {
         if let Ok(did) = did.parse::<u32>() {
             let mut shared = self.shared();
             shared.views.remove(&did);
@@ -309,13 +323,14 @@ impl Hub {
         if !self.begin_read(a, refresh) {
             return Err(Local::Cooldown);
         }
-        let state = match Peer::open(self.network.as_ref(), a, Protocol::Classic).await {
+        let peer = Peer::open(self.network.as_ref(), a, Protocol::Classic).await;
+        let state = match &peer {
             Some(p) => p.read(current).await,
             None => None,
         };
-        match state {
-            Some(state) => self.publish(a, state).ok_or(Local::Standby),
-            None => {
+        match (peer, state) {
+            (Some(peer), Some(state)) => self.publish(a, state, &peer).ok_or(Local::Standby),
+            _ => {
                 self.failed(a);
                 Err(Local::Standby)
             }
@@ -324,10 +339,11 @@ impl Hub {
     fn failed(&self, a: &Access) {
         let mut shared = self.shared();
         if shared.epoch == a.epoch {
+            shared.verified.remove(&a.did);
             shared.retry.insert(a.did, Instant::now() + RETRY);
         }
     }
-    fn publish(&self, a: &Access, state: State) -> Option<Readings> {
+    fn publish(&self, a: &Access, state: State, peer: &Peer) -> Option<Readings> {
         let mut shared = self.shared();
         if shared.epoch != a.epoch {
             return None;
@@ -365,6 +381,7 @@ impl Hub {
             tickets,
             issued: Stamp::now(),
         };
+        shared.verify(a, peer, None);
         shared.views.insert(a.did, view);
         Some(Readings::Available {
             services: vec![],
@@ -453,7 +470,7 @@ impl Hub {
         let mut readings = None;
         if current() {
             if let Some(s) = peer.read(&current).await.filter(|_| current()) {
-                readings = self.publish(a, s);
+                readings = self.publish(a, s, &peer);
                 if readings.is_some() && value(&s, field).is_some() {
                     let state = reading(&s, field);
                     check = if shows(&s, field, wanted) {
