@@ -209,7 +209,8 @@ test('direct login, scoped cookies, signed inventory, individual refresh and RPC
   assert.equal(exchange.overrides.Cookie, undefined)
 
   const [{rowRef, ...row}] = await invoke('get_devices', { sessionId: 1 })
-  assert.deepEqual(row, bulb)
+  const { bssid, rssi, ...expected } = bulb
+  assert.deepEqual(row, expected)
   const [current] = await invoke('get_device', {sessionId: session.id, did: bulb.did})
   assert.notEqual(current.rowRef, rowRef)
   const args = { sessionId: session.id, raw: draft(current) }
@@ -2742,4 +2743,23 @@ test('a single listed mode is evidence only and must survive cloud preflight', a
   assert.deepEqual(JSON.parse(calls.at(-1).fields.get('data')).params, [
     { did: 'd1', siid: 33, piid: 8 }, { did: 'd1', siid: 33, piid: 42 },
   ])
+})
+
+test('optional Wi-Fi telemetry does not block QR verification or refresh of a sibling', async (t) => {
+  const first = { ...lamp, rssi: -60 }
+  const other = { ...lamp, did: 'd2', isOnline: false, rssi: undefined, bssid: null }
+  const { invoke } = await fixture(
+    t, ticket(), direct(), token(), inventory(first, other),
+    inventory(first, { ...other, rssi: '-60', bssid: {} }),
+    inventory(first, { ...other, uid: null })
+  )
+  const { id: sessionId } = await qrLogin(invoke)
+  const rows = await invoke('get_devices', { sessionId })
+  assert.deepEqual(rows.map(row => row.did), ['d1', 'd2'])
+  assert.equal(rows[0].rssi, -60)
+  assert.equal('rssi' in rows[1], false)
+  assert.equal('bssid' in rows[1], false)
+  const refreshed = await invoke('get_device', { sessionId, did: 'd1' })
+  assert.deepEqual(refreshed.map(row => row.did), ['d1'])
+  await rejects(invoke('get_devices', { sessionId }), 'RequestFailed')
 })

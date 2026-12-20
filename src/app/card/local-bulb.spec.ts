@@ -1114,12 +1114,14 @@ describe('a bulb that answers at home', () => {
     const data = host.querySelector('.device-data')!.textContent
     expect(data).toContain('2.0.8_0022')
     expect(data).toContain('-54 dBm')
+    expect(data).toContain('from device list')
     expect(data).not.toContain('never-display')
     expect(house.reads).toEqual(['home'])
   })
 
   it.each([
     ['0', 0],
+    ['0', undefined],
     ['0', -130],
     ['0', -55.5],
     ['3', -55],

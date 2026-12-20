@@ -65,6 +65,7 @@ export class DeviceDetailsComponent {
   signalStrength = computed(() => {
     if (!this.device().isOnline || this.card().cloudOffline()) return null
     const { pid, rssi } = this.device()
+    if (rssi === undefined) return null
     return pid === '0' && Number.isInteger(rssi) && rssi >= -127 && rssi < 0 ? rssi : null
   })
   url = computed(() => specUrl(this.device().model))

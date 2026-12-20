@@ -1,6 +1,5 @@
 export type Device = {
   adminFlag: number
-  bssid: string
   desc: string
   did: string
   extra: Record<string, any>
@@ -22,7 +21,7 @@ export type Device = {
   permitLevel: number
   pid: string
   reset_flag: number
-  rssi: number
+  rssi?: number
   shareFlag: number
   show_mode: number
   ssid: string

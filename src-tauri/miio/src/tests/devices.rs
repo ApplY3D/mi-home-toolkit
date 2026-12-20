@@ -206,3 +206,46 @@ async fn local_candidates_match_on_the_direct_list_and_snapshot() {
     assert!(mi.inventory_snapshot("us").devices.is_empty());
     mi.transport.finish();
 }
+
+#[tokio::test]
+async fn optional_wifi_telemetry_never_replaces_identity_or_owner_checks() {
+    let mut first = device("1", "Lamp", "yeelink.light.color5", true);
+    first["rssi"] = json!(-60);
+    first["bssid"] = json!("02:00:00:00:00:01");
+    let mut other = device("2", "Bulb", "yeelink.light.color5", false);
+    other["localip"] = json!("192.168.1.20");
+    other["token"] = json!("11".repeat(16));
+    other.as_object_mut().unwrap().remove("rssi");
+    other.as_object_mut().unwrap().remove("bssid");
+    let mut rows = vec![first, other.clone()];
+    for (index, value) in [json!(null), json!("-60"), json!({}), json!(0), json!(-60.5)]
+        .into_iter()
+        .enumerate()
+    {
+        let mut row = other.clone();
+        row["did"] = json!(index + 3);
+        row["rssi"] = value;
+        row["bssid"] = json!([]);
+        row["uid"] = json!(7);
+        rows.push(row);
+    }
+    let mi = authenticated(vec![inventory(rows)]);
+    let list = mi.get_devices(None, Some("ru")).await.unwrap();
+    for rows in [list, mi.inventory_snapshot("ru").devices] {
+        assert_eq!(rows.len(), 7);
+        for (index, device) in rows.iter().enumerate() {
+            assert_eq!(device.did, (index + 1).to_string());
+            assert_eq!(device.local_control, index == 1);
+            assert!(device.token.is_empty());
+            let row = serde_json::to_value(device).unwrap();
+            assert!(row.get("bssid").is_none());
+            assert_eq!(row.get("rssi"), (index == 0).then_some(&json!(-60)));
+        }
+    }
+    for field in ["did", "model", "uid", "shareFlag", "isOnline"] {
+        let mut bad = other.clone();
+        bad.as_object_mut().unwrap().remove(field);
+        let mi = authenticated(vec![inventory(vec![other.clone(), bad])]);
+        assert!(mi.get_devices(None, Some("ru")).await.is_err(), "{field}");
+    }
+}
