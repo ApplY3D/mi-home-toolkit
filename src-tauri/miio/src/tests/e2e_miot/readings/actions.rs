@@ -759,3 +759,171 @@ async fn thirty_third_model_preserves_an_active_action_and_reuses_verified_specs
     assert_eq!(run(&mi, &catalog, &fresh).await["kind"], "Stale");
     mi.transport.finish();
 }
+
+async fn generic(spec: &Value, pinned: bool) -> (Client, Catalog, ReadTarget) {
+    let model = "unseen.station.north";
+    let mut item = device("d1", "Example", model, true);
+    if pinned {
+        item["spec_type"] = spec["type"].clone();
+    }
+    let mi = authenticated(vec![
+        inventory(vec![item]),
+        response(
+            200,
+            &json!({"instances":[{"model":model,"type":spec["type"],"version":2}]}).to_string(),
+        ),
+        response(200, &spec.to_string()),
+    ]);
+    mi.get_devices(None, Some("ru")).await.unwrap();
+    let target = ReadTarget {
+        model: model.into(),
+        spec_type: pinned.then(|| spec["type"].as_str().unwrap().into()),
+        ..target()
+    };
+    (mi, Catalog::default(), target)
+}
+
+#[tokio::test]
+async fn generic_actions_bind_the_service_and_ordered_inputs_of_the_pinned_release() {
+    let spec: Value = serde_json::from_str(include_str!("generic-actions.json")).unwrap();
+    for (siid, aiid, args, expected) in [
+        (7, 6, json!([[17, 45], [1, 3]]), "Acknowledged"),
+        (7, 6, json!([[1, 3], [17, 45]]), "Invalid"),
+        (7, 6, json!([[17, 42], [1, 3]]), "Invalid"),
+        (7, 4, json!([]), "Acknowledged"),
+        (7, 4, json!([[1, 1]]), "Invalid"),
+        (13, 6, json!([[1, -20]]), "Acknowledged"),
+        (13, 6, json!([[1, -21]]), "Invalid"),
+        (13, 6, json!([[1, "-20"]]), "Invalid"),
+        (13, 9, json!([]), "Unknown"),
+    ] {
+        let (mi, catalog, t) = generic(&spec, true).await;
+        let view = serde_json::to_value(
+            mi.read_properties(&catalog, "ru", &t, false, || true)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(view["unavailableActions"], 1);
+        let service = &view["services"][if siid == 7 { 1 } else { 0 }];
+        let action = service["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["aiid"] == aiid)
+            .unwrap();
+        assert_eq!(action["kind"], "Generic");
+        let inputs: Vec<_> = args
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| json!({"piid":a[0],"value":a[1]}))
+            .collect();
+        let req = json!({"target":{"did":t.did,"model":t.model,"specType":t.spec_type},"siid":siid,"aiid":aiid,"ticket":action["ticket"],"inputs":inputs});
+        let mut wrong = req.clone();
+        wrong["siid"] = json!(if siid == 7 { 13 } else { 7 });
+        assert_eq!(run(&mi, &catalog, &wrong).await["kind"], "Stale");
+        match expected {
+            "Acknowledged" => mi.transport.append_response(response(
+                200,
+                &json!({"code":0,"result":{"did":"d1","siid":siid,"aiid":aiid,"code":0,"out":[]}})
+                    .to_string(),
+            )),
+            "Unknown" => mi.transport.append_failure(TransportError::Timeout),
+            _ => {}
+        }
+        assert_eq!(run(&mi, &catalog, &req).await["kind"], expected);
+        assert_eq!(run(&mi, &catalog, &req).await["kind"], "Stale");
+        let calls = mi.transport.finish();
+        if expected == "Invalid" {
+            assert_eq!(calls.len(), 3);
+        } else {
+            assert_eq!(calls.len(), 4);
+            let values: Vec<_> = inputs.iter().map(|i| &i["value"]).collect();
+            assert_request(
+                &mi,
+                &calls[3],
+                "/miotspec/action",
+                json!({"params":{"did":"d1","siid":siid,"aiid":aiid,"in":values}}),
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn generic_actions_reject_unknown_effects_unpinned_and_malformed_signatures() {
+    let original: Value = serde_json::from_str(include_str!("generic-actions.json")).unwrap();
+    let (mi, catalog, t) = generic(&original, false).await;
+    let view = serde_json::to_value(
+        mi.read_properties(&catalog, "ru", &t, false, || true)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(view["kind"], "Unsupported");
+    assert_eq!(mi.transport.finish().len(), 3);
+
+    for (path, bad) in [
+        (
+            "/actions/0/type",
+            json!("urn:vendor-spec:action:seek:0000280A:example-north:1"),
+        ),
+        (
+            "/actions/0/type",
+            json!("urn:miot-spec-v2:action:seek:0000280A:other-owner:1"),
+        ),
+        (
+            "/actions/0/type",
+            json!("urn:miot-spec-v2:action:unlock:0000280A:example-north:1"),
+        ),
+        ("/actions/0/in", json!([])),
+        ("/actions/0/in", json!([1, 1])),
+        ("/actions/0/in", json!([17])),
+        ("/actions/0/out", json!([1])),
+        ("/properties/0/format", json!("string")),
+        ("/properties/0/unit", json!("none")),
+        ("/properties/0/value-range", json!([-40000, 40000, 10])),
+        ("/properties/0/value-range", json!([-30000, 30000, 11])),
+        (
+            "/properties/0/type",
+            json!("urn:miot-spec-v2:property:password:00000042:example-north:1"),
+        ),
+    ] {
+        let mut spec = original.clone();
+        *spec["services"][0].pointer_mut(path).unwrap() = bad;
+        let (mi, catalog, t) = generic(&spec, true).await;
+        let view = serde_json::to_value(
+            mi.read_properties(&catalog, "ru", &t, false, || true)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let actions = view["services"][0]["actions"].as_array().unwrap();
+        assert_eq!(actions.len(), 1, "{path}");
+        assert_eq!(actions[0]["aiid"], 9);
+        assert_eq!(mi.transport.finish().len(), 3);
+    }
+}
+
+#[tokio::test]
+async fn generic_cloud_actions_do_not_displace_local_readings_or_issue_local_tickets() {
+    let mut spec: Value = serde_json::from_str(include_str!("generic-actions.json")).unwrap();
+    spec["services"][1]["properties"][1]["access"] = json!(["read"]);
+    let (mi, catalog, t) = generic(&spec, true).await;
+    for only in [false, true] {
+        let plan = catalog
+            .local_plan(&mi.transport, &t, false, only)
+            .await
+            .unwrap();
+        let batch =
+            serde_json::from_value(json!([{"did":"d1","siid":7,"piid":17,"code":0,"value":45}]))
+                .unwrap();
+        let rows = plan.decode(&t, vec![batch]).unwrap();
+        let (view, _) = plan.issue(&catalog, &t, rows).unwrap();
+        let view = serde_json::to_value(view).unwrap();
+        assert_eq!(view["unavailableActions"], 5);
+        assert_eq!(view["services"][0]["properties"][0]["state"]["value"], 45);
+        assert!(view["services"][0].get("actions").is_none());
+    }
+    assert_eq!(mi.transport.finish().len(), 3);
+}

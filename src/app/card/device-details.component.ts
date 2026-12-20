@@ -263,6 +263,19 @@ export class DeviceDetailsComponent {
     if (!this.destroy.destroyed && this.summaryCopy() === request) this.summaryCopy.set({ message })
   }
 
+  actionAvailable(siid: number, aiid: number) {
+    const card = this.card()
+    return (
+      !card.stale() &&
+      card
+        .reported()
+        ?.actions.some(
+          (service) =>
+            service.siid === siid && service.actions?.some((a) => a.aiid === aiid && !!a.ticket)
+        )
+    )
+  }
+
   references(ids: number[] | null) {
     return ids === null ? 'Unspecified' : ids.join(', ') || 'None'
   }

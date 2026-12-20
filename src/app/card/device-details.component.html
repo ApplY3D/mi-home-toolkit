@@ -301,7 +301,15 @@
             @for (action of actions; track action.iid) {
               <div>
                 <span
-                  >{{ action.label }} <small>AIID {{ action.iid }}</small>
+                  >{{ action.label }}
+                  <small>
+                    AIID {{ action.iid }} ·
+                    {{
+                      !data.stale && actionAvailable(service.iid, action.iid)
+                        ? 'Cloud action'
+                        : 'Unavailable'
+                    }}
+                  </small>
                   <small class="block">Input PIIDs · {{ references(action.inputs) }}</small>
                   <small class="block">Output PIIDs · {{ references(action.outputs) }}</small>
                 </span>

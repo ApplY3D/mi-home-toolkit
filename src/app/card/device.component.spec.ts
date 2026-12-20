@@ -3322,6 +3322,67 @@ describe('device cards', () => {
     )
   }
 
+  it.each([false, true])('confirms an addressed generic action with inputs %s', async (typed) => {
+    const action = {
+      ...command('Generic', typed ? 'Seek' : 'Stop', 6),
+      inputs: typed
+        ? [
+            {
+              piid: 1,
+              label: 'Seek Time',
+              unit: 'seconds',
+              domain: { kind: 'Range', min: -30000, max: 30000, step: 10 },
+            },
+          ]
+        : [],
+    }
+    mi.getReadings.mockResolvedValue(actionView(action))
+    const { host, button, open, settle } = await render(station)
+    expect(host.querySelector('app-device-actions')).toBeNull()
+    const panel = await open()
+    button('Controls · ' + action.label + ' #4.6').click()
+    await settle()
+    const confirm = button('Confirm ' + action.label)
+    expect(panel.textContent).toContain('Xiaomi Cloud')
+    if (typed) {
+      const field = panel.querySelector<HTMLInputElement>('app-device-actions input')!
+      for (const text of ['-11', '-10']) {
+        field.value = text
+        field.dispatchEvent(new Event('input'))
+        await settle()
+        expect(confirm.disabled).toBe(text === '-11')
+      }
+    }
+    expect(mi.invokeAction).not.toHaveBeenCalled()
+    confirm.click()
+    confirm.click()
+    await settle()
+    expect(mi.invokeAction).toHaveBeenCalledExactlyOnceWith(station, 4, {
+      action,
+      inputs: typed ? [{ piid: 1, value: -10 }] : [],
+    })
+  })
+
+  it('marks actions by service and action ID in Capabilities', async () => {
+    mi.getReadings.mockResolvedValue(actionView(command('Generic', 'Stop', 6)))
+    mi.getSpec.mockResolvedValue({
+      services: [4, 5].map((iid) => ({
+        iid,
+        label: 'Controls',
+        properties: [],
+        actions: [{ iid: 6, label: 'Stop', inputs: [], outputs: [] }],
+      })),
+    })
+    const { open, button, settle } = await render(station)
+    const panel = await open()
+    button('Device info').click()
+    await settle()
+    button('Capabilities').click()
+    await settle()
+    expect(panel.textContent).toContain('AIID 6 · Cloud action')
+    expect(panel.textContent).toContain('AIID 6 · Unavailable')
+  })
+
   it('dismisses a pending confirmation first even after tabbing to Device info', async () => {
     const action = {
       ...command('Adjust', 'Brightness Up', 2),

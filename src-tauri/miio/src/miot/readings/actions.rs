@@ -17,6 +17,7 @@ pub enum ActionKind {
     Playback,
     Adjust,
     Transition,
+    Generic,
 }
 
 #[derive(Serialize)]
@@ -83,18 +84,22 @@ fn signature(
     spec: &Specification,
     s: &Service,
     a: &Action,
+    pinned: bool,
 ) -> Option<(ActionKind, Vec<ActionInput>)> {
     use ActionKind::*;
     let mut device = spec.urn.split(':').skip(3);
     let kind = (device.next()?, device.next()?);
     let owner = device.next()?;
     device.next()?;
-    let suffix = match device.next() {
-        None => "",
-        Some("0000C802") if kind == ("light", "0000A001") => ":0000C802",
+    let extension = device.next();
+    // A packaged or downloaded exact pin can identify an ordinary service on
+    // an unfamiliar appliance. Any explicit service suffix must match it.
+    let (service_urn, suffix) = match s.urn.split(':').nth(7) {
+        Some(code) if Some(code) == extension => s.urn.split_at(s.urn.len() - code.len() - 1),
+        None => (s.urn.as_str(), ""),
         _ => return None,
     };
-    let service = component(s.urn.strip_suffix(suffix)?, owner)?;
+    let service = component(service_urn, owner)?;
     let action = component(&a.urn, owner)?;
     let ids = a.inputs.as_deref()?;
     if !a.outputs.as_deref()?.is_empty() {
@@ -133,48 +138,106 @@ fn signature(
             domain,
         })
     };
-    let plan = match (kind, service, action, ids) {
-        (("vacuum", "0000A006"), ("identify", "0000782C"), ("identify", "00002801"), []) => {
-            (Identify, vec![])
+    // Each service/action pair defines a known effect. Neither an empty
+    // argument list nor an editable property makes an unknown action safe.
+    // Preserve direct gestures only for the original device signatures.
+    let (role, inputs) = match (service, action, ids) {
+        (("identify", "0000782C"), ("identify", "00002801"), []) => {
+            let direct = kind == ("vacuum", "0000A006") && extension.is_none();
+            (if direct { Identify } else { Generic }, vec![])
         }
         (
-            ("speaker", "0000A015") | ("television", "0000A010"),
             ("play-control", "0000781D"),
-            ("play", "0000280B") | ("pause", "0000280C"),
+            ("play", "0000280B")
+            | ("pause", "0000280C")
+            | ("next", "0000280F")
+            | ("previous", "0000280E")
+            | ("stop", "0000280D"),
             [],
-        )
-        | (
-            ("speaker", "0000A015"),
-            ("play-control", "0000781D"),
-            ("next", "0000280F") | ("previous", "0000280E"),
-            [],
-        ) => (Playback, vec![]),
-        (("light", "0000A001"), ("light", "00007802"), action, ids) => match (action, ids) {
-            (("brightness-up", "00002828") | ("brightness-down", "00002829"), &[id]) => {
-                (Adjust, vec![input(id, "brightness-delta")?])
+        ) => {
+            let direct = extension.is_none()
+                && action.0 != "stop"
+                && (kind == ("speaker", "0000A015")
+                    || (kind == ("television", "0000A010")
+                        && matches!(action.0, "play" | "pause")));
+            (if direct { Playback } else { Generic }, vec![])
+        }
+        (("play-control", "0000781D"), ("seek", "0000280A"), &[id]) => {
+            // xgimi2.g0095 publishes a signed seek offset in seconds.
+            let p = s.properties.iter().find(|p| p.iid == id)?;
+            let key = component(&p.urn, owner)?;
+            let unit = p.unit.as_deref()?;
+            if key != ("seek-time", "00000042")
+                || policy::distinct_property(s, p, key)? != "seek time"
+                || !matches!(
+                    (p.format.as_str(), unit),
+                    ("int16", "seconds") | ("int32", "ms")
+                )
+            {
+                return None;
             }
             (
-                ("color-temperature-up", "000028F1") | ("color-temperature-down", "000028F2"),
-                &[id],
-            ) => (Adjust, vec![input(id, "color-temperature-delta")?]),
-            (("set-brightness", "000028F4"), &[level, time]) => (
-                Transition,
-                vec![
-                    input(level, "brightness")?,
-                    input(time, "gradual-duration")?,
-                ],
-            ),
-            (("set-color-temperature", "000028F3"), &[level, time]) => (
-                Transition,
-                vec![
-                    input(level, "color-temperature")?,
-                    input(time, "gradual-duration")?,
-                ],
-            ),
-            _ => return None,
-        },
+                Generic,
+                vec![ActionInput {
+                    piid: id,
+                    label: p.label.clone(),
+                    unit: unit.into(),
+                    domain: policy::decimal_range(p)?,
+                }],
+            )
+        }
+        (("light", "00007802"), action, ids) => {
+            // An extension on the device alone cannot select a light channel.
+            if !matches!(extension, None | Some("0000C802"))
+                || extension.is_some() && suffix.is_empty()
+            {
+                return None;
+            }
+            let (role, inputs) = match (action, ids) {
+                (
+                    ("brightness-up", "00002828")
+                    | ("brightness-down", "00002829")
+                    | ("color-temperature-up", "000028F1")
+                    | ("color-temperature-down", "000028F2"),
+                    [],
+                ) => (Generic, vec![]),
+                (("brightness-up", "00002828") | ("brightness-down", "00002829"), &[id]) => {
+                    (Adjust, vec![input(id, "brightness-delta")?])
+                }
+                (
+                    ("color-temperature-up", "000028F1") | ("color-temperature-down", "000028F2"),
+                    &[id],
+                ) => (Adjust, vec![input(id, "color-temperature-delta")?]),
+                (("set-brightness", "000028F4"), &[level, time]) => (
+                    Transition,
+                    vec![
+                        input(level, "brightness")?,
+                        input(time, "gradual-duration")?,
+                    ],
+                ),
+                (("set-color-temperature", "000028F3"), &[level, time]) => (
+                    Transition,
+                    vec![
+                        input(level, "color-temperature")?,
+                        input(time, "gradual-duration")?,
+                    ],
+                ),
+                _ => return None,
+            };
+            (
+                if kind == ("light", "0000A001") {
+                    role
+                } else {
+                    Generic
+                },
+                inputs,
+            )
+        }
         _ => return None,
     };
+    if matches!(role, Generic) && !pinned {
+        return None;
+    }
     let label = policy::label(&a.label)?;
     if policy::distinct_service(spec, s, service)? != service.0.replace('-', " ")
         || label != action.0.replace('-', " ")
@@ -187,23 +250,33 @@ fn signature(
         return None;
     }
 
-    Some(plan)
+    Some((role, inputs))
 }
 
+// Only the original specialized actions affect Auto routing. Additional
+// actions are available when a cloud view is already being requested.
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn supported(spec: &Specification) -> bool {
-    spec.services
-        .iter()
-        .any(|s| s.actions.iter().any(|a| signature(spec, s, a).is_some()))
+    available(spec, false)
+}
+
+pub(super) fn available(spec: &Specification, pinned: bool) -> bool {
+    spec.services.iter().any(|s| {
+        s.actions
+            .iter()
+            .any(|a| signature(spec, s, a, pinned).is_some())
+    })
 }
 
 pub(super) fn issue(
     spec: &Specification,
+    pinned: bool,
     services: &mut Vec<ReadingService>,
 ) -> HashMap<(u32, u32), String> {
     let mut tickets = HashMap::new();
     for s in &spec.services {
         for a in &s.actions {
-            let Some((kind, inputs)) = signature(spec, s, a) else {
+            let Some((kind, inputs)) = signature(spec, s, a, pinned) else {
                 continue;
             };
             // Identify and playback often live in services with no readable rows.
@@ -277,7 +350,7 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
         let spec = selection.spec();
         let Some((_, expected)) = spec.services.iter().find(|s| s.iid == *siid).and_then(|s| {
             let a = s.actions.iter().find(|a| a.iid == *aiid)?;
-            signature(spec, s, a)
+            signature(spec, s, a, target.spec_type.as_ref() == Some(&spec.urn))
         }) else {
             return Ok(Stale);
         };

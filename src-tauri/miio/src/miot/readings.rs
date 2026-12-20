@@ -649,7 +649,10 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
             .any(|row| matches!(row.state, ReadingState::Offline));
         if services.is_empty()
             && fields.is_empty()
-            && (group || !spec.is_some_and(actions::supported))
+            && (group
+                || !spec.is_some_and(|s| {
+                    actions::available(s, target.spec_type.as_ref() == Some(&s.urn))
+                }))
         {
             return Ok(Readings::Unsupported);
         }

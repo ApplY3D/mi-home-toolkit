@@ -181,7 +181,7 @@ export type Readings =
     }
 
 export type ActionControl = {
-  kind: 'Identify' | 'Playback' | 'Adjust' | 'Transition'
+  kind: 'Identify' | 'Playback' | 'Adjust' | 'Transition' | 'Generic'
   playback?: 'previous' | 'play' | 'pause' | 'next'
   aiid: number
   label: string
