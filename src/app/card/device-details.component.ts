@@ -90,6 +90,19 @@ export class DeviceDetailsComponent {
   format = format
   accessKey = accessKey
   copyStatus = signal('')
+  statusRead = computed(() => {
+    const card = this.card()
+    if (card.local() === 'Active') return 'Local (miIO)'
+    // A missed local check already explains the cloud skip under Local access.
+    if (
+      !card.device.isOnline &&
+      !card.lanOnly &&
+      !card.missedOffline() &&
+      (!card.canRead || card.readings()?.kind === 'Offline')
+    )
+      return 'Cloud check skipped (listed offline)'
+    return card.status()
+  })
   localNote = computed(() => {
     const card = this.card()
     if (!platform.supportsLocalLights || card.group) return ''
