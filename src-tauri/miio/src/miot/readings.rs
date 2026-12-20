@@ -378,6 +378,9 @@ impl Selection {
             && self.record.fresh(now, SPEC_TTL)
             && !self.index.retry
             && self.index.fresh(now, INDEX_TTL)
+            && now
+                .checked_sub(self.index_at)
+                .is_some_and(|age| age < INDEX_TTL)
             && self
                 .index
                 .data

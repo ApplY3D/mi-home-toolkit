@@ -124,7 +124,7 @@ impl<'a> Operation<'a> {
         if !snapshot.fresh(catalog) {
             return None;
         }
-        let selection = snapshot.selection()?;
+        let selection = snapshot.selection(catalog)?;
         Some((*snapshot, selection))
     }
 }
@@ -172,7 +172,8 @@ enum Binding {
     // Pointer identity binds *all* displayed metadata, even if a release
     // keeps its URN and timestamp. Don't pin entries against eviction.
     Published {
-        index: Weak<Record<Index>>,
+        generation: Weak<()>,
+        fetched_at: u64,
         entry: Weak<SpecEntry>,
         record: Weak<Record<Published>>,
     },
@@ -233,7 +234,8 @@ impl Snapshot {
         let mut view = Self::new(
             wall,
             Binding::Published {
-                index: Arc::downgrade(&selection.index),
+                generation: Arc::downgrade(&selection.index.data.generation),
+                fetched_at: selection.index_at,
                 entry: Arc::downgrade(&selection.entry),
                 record: Arc::downgrade(&selection.record),
             },
@@ -292,7 +294,7 @@ impl Snapshot {
         match &self.binding {
             Binding::Lan => true,
             Binding::Published { .. } => self
-                .selection()
+                .selection(catalog)
                 .is_some_and(|s| s.eligible(catalog, target)),
             Binding::Unmapped(previous) => catalog.index.ready().is_some_and(|index| {
                 previous.ptr_eq(&Arc::downgrade(&index))
@@ -304,17 +306,23 @@ impl Snapshot {
         }
     }
 
-    pub(super) fn selection(&self) -> Option<Selection> {
+    pub(super) fn selection(&self, catalog: &Catalog<impl Store>) -> Option<Selection> {
         let Binding::Published {
-            index,
+            generation,
+            fetched_at,
             entry,
             record,
         } = &self.binding
         else {
             return None;
         };
+        let index = catalog.index.current()?;
+        if !generation.ptr_eq(&Arc::downgrade(&index.data.generation)) {
+            return None;
+        }
         Some(Selection {
-            index: index.upgrade()?,
+            index_at: *fetched_at,
+            index,
             entry: entry.upgrade()?,
             record: record.upgrade()?,
             stale: false,

@@ -1,4 +1,5 @@
 import { TestBed } from '@angular/core/testing'
+import { By } from '@angular/platform-browser'
 import { provideRouter, Router } from '@angular/router'
 import { provideTanStackQuery, QueryClient } from '@tanstack/angular-query-experimental'
 import type { Channel } from '@tauri-apps/api/core'
@@ -9,6 +10,7 @@ import { loggedInGuardWithRedirect } from './app.routes'
 import { AuthService, Prompt } from './auth.service'
 import { DeviceControls } from './card/device-controls'
 import { Layouts } from './card/layouts'
+import { ReadQueue } from './card/read-queue'
 import { formatBytes } from './dialogs/settings-dialog/settings-dialog.component'
 import type { Device } from './types'
 import type { QrProgress } from './platform/types'
@@ -2202,6 +2204,7 @@ describe('desktop sign-in and devices', () => {
       const dialog = page.querySelector<HTMLDialogElement>('app-settings-dialog dialog')!
       expect(dialog.open).toBe(true)
       return {
+        queue: fixture.debugElement.query(By.css('app-device-list')).injector.get(ReadQueue),
         fixture,
         session,
         dialog,
@@ -2241,6 +2244,81 @@ describe('desktop sign-in and devices', () => {
       button(dialog, '✕').click()
       await fixture.whenStable()
       expect(dialog.open).toBe(false)
+    })
+
+    it('remeasures once when the visible reads finish refilling an empty cache', async () => {
+      const { fixture, dialog, calls, clear, reply, queue } = await setup()
+      const first = pending<void>()
+      const last = pending<void>()
+      vi.spyOn(DeviceControls.prototype, 'reload').mockImplementation(() => {
+        queue.enqueue('one', () => first.promise)
+        queue.enqueue('two', () => last.promise)
+      })
+      reply({ size: 0 })
+      clear.click()
+      await expect.poll(() => dialog.textContent).toContain('0 B')
+      expect(clear.getAttribute('aria-disabled')).toBe('true')
+      first.resolve()
+      await fixture.whenStable()
+      expect(calls('cache_size')).toBe(2)
+      reply({ size: 1908 })
+      last.resolve()
+      await expect.poll(() => dialog.textContent).toContain('2 KB')
+      expect(clear.getAttribute('aria-disabled')).toBe('false')
+      expect(calls('cache_size')).toBe(3)
+      expect(calls('get_devices')).toBe(1)
+      expect(calls('clear_cache')).toBe(1)
+    })
+
+    it('ignores delayed measurements across clears, close and reopen', async () => {
+      const { fixture, dialog, calls, clear, reply, queue } = await setup()
+      const stale = pending<number>()
+      reply({ size: stale.promise })
+      queue.enqueue('one', async () => {})
+      await expect.poll(() => calls('cache_size')).toBe(2)
+      reply({ size: 0 })
+      clear.click()
+      await expect.poll(() => dialog.textContent).toContain('0 B')
+      stale.resolve(999)
+      await fixture.whenStable()
+      expect(dialog.textContent).toContain('0 B')
+      const late = pending<number>()
+      reply({ size: late.promise })
+      queue.enqueue('two', async () => {})
+      await expect.poll(() => calls('cache_size')).toBe(4)
+      button(dialog, '✕').click()
+      await fixture.whenStable()
+      queue.enqueue('hidden', async () => {})
+      await fixture.whenStable()
+      expect(calls('cache_size')).toBe(4)
+      reply({ size: 3200 })
+      fixture.nativeElement.querySelector('header [aria-label=Settings]').click()
+      await expect.poll(() => dialog.textContent).toContain('3 KB')
+      late.resolve(0)
+      await fixture.whenStable()
+      expect(dialog.textContent).toContain('3 KB')
+      reply({ size: 0 })
+      clear.click()
+      await expect.poll(() => dialog.textContent).toContain('0 B')
+      expect(calls('clear_cache')).toBe(2)
+    })
+
+    it('drops a pending clear and read notifications when the session changes', async () => {
+      const { fixture, calls, clear, reply, queue, session } = await setup()
+      const clearing = pending<void>()
+      const read = pending<void>()
+      const reload = vi.spyOn(DeviceControls.prototype, 'reload')
+      queue.enqueue('old', () => read.promise)
+      reply({ clear: clearing.promise })
+      clear.click()
+      auth.session.set({ ...session, id: session.id + 1 })
+      await fixture.whenStable()
+      clearing.resolve()
+      read.resolve()
+      await fixture.whenStable()
+      expect(calls('clear_cache')).toBe(1)
+      expect(calls('cache_size')).toBe(1)
+      expect(reload).not.toHaveBeenCalled()
     })
 
     it('offers Auto and LAN only on the desktop, applied only after the backend agrees', async () => {
@@ -2304,14 +2382,21 @@ describe('desktop sign-in and devices', () => {
     })
 
     it('never shows a failed clear or an unreadable size as empty', async () => {
-      const { fixture, dialog, clear, reply } = await setup()
+      const { fixture, dialog, clear, reply, queue, calls } = await setup()
       await expect.poll(() => dialog.textContent).toContain('2.3 MB')
       reply({ clear: Promise.reject({ kind: 'RequestFailed' }), size: 1_200 })
       clear.click()
       await expect.poll(() => dialog.textContent).toContain('Could not clear the cache')
       expect(dialog.textContent).toContain('1 KB')
-      reply({ size: Promise.reject({ kind: 'RequestFailed' }), clear: undefined })
+      reply({ size: 4000 })
+      queue.enqueue('partial', async () => {})
+      await expect.poll(() => dialog.textContent).toContain('4 KB')
+      expect(dialog.textContent).toContain('Could not clear the cache')
+      const size = pending<number>()
+      reply({ size: size.promise, clear: undefined })
       clear.click()
+      await expect.poll(() => calls('cache_size')).toBe(4)
+      size.reject({ kind: 'RequestFailed' })
       await expect.poll(() => dialog.textContent).toContain('Size unavailable')
       await fixture.whenStable()
       expect(dialog.textContent).not.toContain('Could not clear')

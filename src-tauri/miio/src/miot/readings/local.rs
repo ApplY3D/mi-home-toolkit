@@ -355,7 +355,7 @@ impl View {
             && self.snapshot.fresh(catalog)
             && self
                 .snapshot
-                .selection()
+                .selection(catalog)
                 .is_some_and(|s| s.local_eligible(catalog, target))
     }
 
@@ -403,7 +403,7 @@ impl View {
         if grant.ticket != change.ticket || !self.current(catalog, &change.target) {
             return Err(Stale);
         }
-        let selection = self.snapshot.selection().ok_or(Stale)?;
+        let selection = self.snapshot.selection(catalog).ok_or(Stale)?;
         let domain = policy::domain(
             &selection.record.data.spec,
             &change.target,
