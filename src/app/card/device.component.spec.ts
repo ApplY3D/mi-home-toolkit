@@ -166,6 +166,44 @@ describe('device cards', () => {
     }
   }
 
+  it('keeps More readings open across a row refresh with only the new values', async () => {
+    const report = (hours: number) => ({
+      ...available,
+      services: [
+        light,
+        {
+          siid: 71,
+          label: 'Station',
+          properties: [
+            { piid: 8, detail: 'ReadOnly', label: 'Time', state: value(hours), unit: 'hours' },
+          ],
+        },
+      ],
+    })
+    mi.getReadings.mockResolvedValue(report(23))
+    const { open, replace, settle } = await render()
+    const panel = await open()
+    const details = () => panel.querySelector<HTMLDetailsElement>('details.device-report')!
+    expect(details().querySelector('summary')!.textContent).toContain('More readings')
+    details().open = true
+    details().dispatchEvent(new Event('toggle'))
+    await settle()
+    const status = pending()
+    mi.getReadings.mockReturnValueOnce(status.promise)
+    const next = { ...bulb, rowRef: 'new' }
+    await replace(next)
+    expect(panel.textContent).not.toContain('23')
+    status.resolve(report(12))
+    await settle()
+    await expect.poll(() => details()?.textContent).toContain('12')
+    expect(details().open).toBe(true)
+    await replace({ ...bulb, model: 'different' })
+    expect(panel.open).toBe(false)
+    expect((await open()).querySelector<HTMLDetailsElement>('details.device-report')!.open).toBe(
+      false
+    )
+  })
+
   it('keeps extra readings in the panel, grouped by service and separate from shortcuts', async () => {
     const reading = { piid: 8, detail: 'ReadOnly', label: '余量', state: value(0), unit: 'hours' }
     mi.getReadings.mockResolvedValue({
@@ -448,6 +486,37 @@ describe('device cards', () => {
     expect(host.textContent).not.toContain('Sending…')
     expect(mi.setLight).toHaveBeenCalledOnce()
   })
+
+  it.each([
+    ['Unsent', false],
+    ['Unsent', true],
+    ['Unknown', false],
+  ] as const)(
+    'refines an interrupted send only for a definite Unsent, result=%s renewal=%s',
+    async (kind, renewed) => {
+      const first = pending()
+      mi.setProperty.mockReturnValueOnce(first.promise)
+      const { host, replace, settle } = await render()
+      const slider = host.querySelector<HTMLInputElement>('article input[type=range]')!
+      press(slider)
+      change(slider, '60')
+      await settle()
+      if (renewed) session.set({ id: 1, revision: 1 })
+      const next = { ...bulb, rowRef: 'renewed' }
+      await replace(next)
+      expect(host.textContent).toContain('Change unconfirmed')
+      first.resolve({ kind })
+      await settle()
+      if (kind === 'Unsent') {
+        await expect.poll(() => host.textContent).toContain('Nothing sent')
+        expect(host.textContent).not.toContain('unconfirmed')
+      } else {
+        expect(host.textContent).toContain('Change unconfirmed')
+        expect(host.textContent).not.toContain('Nothing sent')
+      }
+      expect(mi.setProperty).toHaveBeenCalledOnce()
+    }
+  )
 
   for (const phase of ['sending', 'confirming', 'revision only']) {
     it('reports interrupted and unsent choices on sibling renewal while ' + phase, async () => {
@@ -3927,6 +3996,88 @@ describe('device cards', () => {
     }
   })
 
+  it.each([
+    ['failed', null],
+    ['offline', { kind: 'Offline' }],
+    ['partial', { ...snapshot, batchFailed: true }],
+    [
+      'mixed',
+      {
+        ...snapshot,
+        services: [
+          { ...light, properties: [{ ...power, state: { kind: 'Offline' } }, brightness] },
+        ],
+      },
+    ],
+    ['truncated', { ...snapshot, truncated: true }],
+    ['unverified', { ...snapshot, verifySpec: true }],
+    ['empty', { ...available, services: [] }],
+    ['renewed', { kind: 'Renewed' }],
+    ['hidden', snapshot],
+    ['new notice', snapshot],
+    ['complete', snapshot],
+  ] as const)(
+    'waits for explicit status before clearing uncertain delivery after card refresh (%s)',
+    async (outcome, result) => {
+      const { fixture, settle, show } = await render()
+      const component = fixture.componentInstance
+      const message = component.controls()!.message
+      const notice = 'Delivery uncertain. Check the device before trying again.'
+      message.set(notice)
+      const status = pending()
+      mi.getDevice.mockResolvedValueOnce({ ...bulb, rowRef: 'new' })
+      mi.getReadings.mockReturnValueOnce(status.promise)
+      await component.refreshDevice()
+      await settle()
+      expect(mi.getReadings).toHaveBeenCalledTimes(2)
+      expect(message()).toBe(notice)
+      if (outcome === 'new notice') message.set('New notice')
+      if (outcome === 'hidden') show(false)
+      status.resolve(result ?? Promise.reject(Error()))
+      await settle()
+      if (outcome === 'hidden') show()
+      await settle()
+      const expected =
+        outcome === 'complete' ? '' : outcome === 'new notice' ? 'New notice' : notice
+      expect(message()).toBe(expected)
+      component.controls()!.reload()
+      await settle()
+      expect(message()).toBe(expected)
+    }
+  )
+
+  it('clears an old notice only on a successful explicit card refresh', async () => {
+    const { fixture, settle } = await render()
+    const component = fixture.componentInstance
+    const message = component.controls()!.message
+    const notice = 'Settings changed. Nothing sent.'
+    message.set(notice)
+    mi.getDevice.mockRejectedValueOnce(Error())
+    await component.refreshDevice()
+    expect(message()).toBe(notice)
+    mi.getDevice.mockResolvedValueOnce({ ...bulb, rowRef: 'after-command' })
+    await component.refreshDevice(true)
+    await settle()
+    expect(message()).toBe(notice)
+    mi.getDevice.mockResolvedValueOnce({ ...bulb, rowRef: 'current' })
+    await component.refreshDevice()
+    await settle()
+    expect(message()).toBe('')
+  })
+
+  it('keeps a notice through a failed manual read and clears it after recovery', async () => {
+    const { fixture, settle } = await render()
+    const card = fixture.componentInstance.controls()!
+    card.message.set('Delivery uncertain.')
+    mi.getReadings.mockRejectedValueOnce(Error())
+    card.refresh('manual')
+    await settle()
+    expect(card.message()).toBe('Delivery uncertain.')
+    card.refresh('manual')
+    await settle()
+    expect(card.message()).toBe('')
+  })
+
   it('never calls a candidate online before a reply or after a failed local read', async () => {
     const reply = pending()
     mi.getReadings.mockReturnValueOnce(reply.promise)
@@ -5072,6 +5223,43 @@ describe('device cards', () => {
         } finally {
           mi.auth.lanOnly.set(false)
         }
+      }
+    )
+
+    it.each(['Day', 'Color'])(
+      'explains a rapid return to the stored cloud mode %s',
+      async (start) => {
+        const white = start === 'Day'
+        const view = (fresh: boolean) => ({
+          ...lightReport(
+            fresh ? (white ? 'Color' : 'Day') : start,
+            !white && fresh ? 2700 : 4000,
+            fresh ? 'new' : 'old'
+          ),
+          lights: [
+            { field: 'Rgb', state: value(!white || fresh ? 0xffac44 : 0xff8000), control: rgb },
+          ],
+        })
+        mi.getReadings.mockResolvedValueOnce(view(false)).mockResolvedValue(view(true))
+        const first = pending()
+        const [send, other] = white ? [mi.setLight, mi.setProperty] : [mi.setProperty, mi.setLight]
+        send.mockReturnValueOnce(first.promise)
+        const { host, open, button, settle } = await render()
+        const panel = await open()
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+        const color = () => host.querySelector<HTMLElement>('dialog [aria-label*="Amber"]')!.click()
+        if (white) color()
+        else button('2700 K').click()
+        await settle()
+        await vi.advanceTimersByTimeAsync(300)
+        if (white) button('4000 K').click()
+        else color()
+        first.resolve(matched(white ? 0xffac44 : 2700, ''))
+        await vi.advanceTimersByTimeAsync(5000)
+        await settle()
+        expect(send).toHaveBeenCalledTimes(1)
+        expect(other).not.toHaveBeenCalled()
+        expect(panel.textContent).toMatch(/not sent|Already stored/)
       }
     )
 

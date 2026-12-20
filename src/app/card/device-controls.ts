@@ -274,10 +274,16 @@ function offlineRow(data: Snapshot) {
   return data.services.some((s) => s.properties.some((p) => p.state.kind === 'Offline'))
 }
 
+export type DeviceNotice = {
+  message: WritableSignal<string>
+  target?: { text: string; key: string }
+}
+
 export type OfflineCheck = { reason?: 'Standby' | 'Cooldown'; retries: number; retryAt?: number }
 const localRetryDelay = 90_000
 
 export class DeviceControls {
+  readonly message = this.notice.message
   readings = signal<Readings | null | undefined>(undefined)
   lan = signal<LanControl | null>(null)
   refreshingDevice = signal(false)
@@ -485,6 +491,8 @@ export class DeviceControls {
   private info = false
   // A finished read waits here for the end of a gesture.
   private held?: () => void
+  // Keep a refused follow-up visible while an earlier choice settles.
+  private droppedNotice = ''
   private waits: number[] = []
   private timer?: ReturnType<typeof setTimeout>
   private limit?: ReturnType<typeof setTimeout>
@@ -497,7 +505,7 @@ export class DeviceControls {
     private queue: ReadQueue,
     readonly order: () => Layout | null,
     private manual: () => boolean,
-    readonly message: WritableSignal<string>,
+    private notice: DeviceNotice,
     private offlineCheck: WritableSignal<OfflineCheck | undefined>,
     private current: () => boolean
   ) {}
@@ -626,8 +634,9 @@ export class DeviceControls {
     return this.shown && !document.hidden && this.current()
   }
 
-  visible() {
+  visible(manual = false) {
     this.shown = true
+    if (manual) return this.refresh('manual')
     if (!this.pending() && (this.unread || this.remaining() <= 0)) this.refresh()
     else this.advance()
   }
@@ -639,8 +648,17 @@ export class DeviceControls {
     if (this.checking()) this.giveUp(true)
     const unsent = [...this.choices().values()].filter((c) => c.value !== c.sent)
     if (unsent.length) this.message.set(this.unsent(unsent))
+    if (this.pending() && this.operating())
+      this.interrupted = { notice: this.message(), later: !!unsent.length, hidden: true }
     this.shown = false
     this.stop()
+  }
+
+  private reportChange(text: string, key?: string) {
+    const notice = [text, this.droppedNotice].filter(Boolean).join(' ')
+    this.notice.target = key ? { text: notice, key } : undefined
+    this.message.set(notice)
+    return notice
   }
 
   private unsent(choices: Choice[]) {
@@ -737,7 +755,7 @@ export class DeviceControls {
         previous?.kind === 'SpecUnavailable' ||
         previous?.kind === 'LanOnly' ||
         (previous?.kind === 'Available' && previous.verifySpec))
-    if (manual) this.message.set('')
+    const notice = manual && this.message()
     // Failed LAN checks wait for Retry status. Nothing polls them.
     if (manual || (mode === 'auto' && this.lan()?.kind !== 'Available')) this.lanWanted = true
     // Keep fresh controls interactive while a pre-expiry read waits for a slot.
@@ -775,7 +793,7 @@ export class DeviceControls {
         this.unread = false
         this.retire()
         try {
-          await this.read(force, generation)
+          await this.read(force, generation, notice)
         } finally {
           settle()
           this.operating.set(false)
@@ -795,8 +813,17 @@ export class DeviceControls {
     }
   }
 
+  // A bounded plan can omit unrelated fields. Check the affected setting itself.
+  private coversNotice(result: Snapshot, notice: string) {
+    const target = this.notice.target
+    if (target?.text !== notice) return !result.truncated
+    return rows(this.device, result).some(
+      ([key, row]) => key === target.key && row.state.kind === 'Value'
+    )
+  }
+
   // Reacquire after one renewal. Never mix grants from both sides of it.
-  private async read(force: boolean, generation: number) {
+  private async read(force: boolean, generation: number, notice: string | false) {
     const live = () => this.inView() && generation === this.generation
     for (let attempt = 0; attempt < 2; attempt++) {
       const stamp = new GrantStamp(this.mi)
@@ -805,7 +832,21 @@ export class DeviceControls {
         .catch(() => null)
       if (!live()) return
       if (result?.kind === 'Renewed' || !stamp.current()) continue
-      return this.install(result, stamp, live)
+      this.install(result, stamp, live)
+      // Only a complete first-attempt manual read retires the original notice.
+      if (
+        notice &&
+        !attempt &&
+        this.stamp === stamp &&
+        this.message() === notice &&
+        result?.kind === 'Available' &&
+        !result.verifySpec &&
+        this.answered() &&
+        !this.incomplete() &&
+        this.coversNotice(result, notice)
+      )
+        this.message.set('')
+      return
     }
     this.expired()
   }
@@ -1000,9 +1041,24 @@ export class DeviceControls {
     for (const [key, choice] of next) {
       const field = fields.get(key)
       const state = field?.reported.state
+      // A quick return needs a fresh local report showing the intervening
+      // choice, with the requested value now stored in the opposite mode.
+      const prior = choice.recall === 'preset' ? choice.requires[0] : undefined
+      const peer = prior && fields.get(prior.key)
+      const confirmed =
+        !prior ||
+        (previous?.kind === 'Available' &&
+          previous.local === 'Active' &&
+          peer &&
+          !unshown(peer) &&
+          peer.reported.state.kind === 'Value' &&
+          peer.reported.state.value === prior.value &&
+          field &&
+          remembered(field) &&
+          sameLightSetting(previous, field, fields.get('Power')))
       const lostRecall =
         choice.recall === 'button' ||
-        (choice.recall === 'preset' && view.snapshot.local !== 'Active')
+        (choice.recall === 'preset' && (view.snapshot.local !== 'Active' || !confirmed))
       if (!field || state?.kind !== 'Value' || (lostRecall && choice.sent === undefined)) {
         next.delete(key)
         dropped.push(choice)
@@ -1014,7 +1070,7 @@ export class DeviceControls {
       const sent = shown ? undefined : choice.sent
       if (sent === undefined && state.value === choice.value && !stored) {
         next.delete(key)
-        if (choice.checking) this.message.set(choice.checking.later ? droppedLater : '')
+        if (choice.checking) this.reportChange(choice.checking.later ? droppedLater : '')
       } else if (
         sent !== choice.value &&
         (field.passive || !this.grants.has(key) || !stillApplies(field))
@@ -1028,7 +1084,10 @@ export class DeviceControls {
     this.choices.set(next)
     if (!Array.from(next.values()).some((choice) => choice.sent !== undefined))
       clearTimeout(this.limit)
-    if (dropped.length) this.message.set(this.outcome(dropped))
+    if (dropped.length) {
+      this.droppedNotice = this.outcome(dropped)
+      this.message.set(this.droppedNotice)
+    }
   }
 
   private outcome(choices: Choice[], timeout = false) {
@@ -1061,13 +1120,21 @@ export class DeviceControls {
     return [...sent, ...(unsent.length ? [this.unsent(unsent)] : [])].join(' ')
   }
 
+  // A late result can refine only the notice left by this interrupted operation.
+  private interrupted?: { notice: string; later: boolean; hidden?: boolean }
+
   // Stop showing choices that the device did not confirm in time.
   private giveUp(timeout = false) {
     clearTimeout(this.limit)
     if (!this.pending()) return
     const choices = [...this.choices().values()]
     this.choices.set(new Map())
-    this.message.set(this.outcome(choices, timeout))
+    const notice = this.reportChange(
+      this.outcome(choices, timeout),
+      choices.length === 1 ? choices[0].key : undefined
+    )
+    if (timeout && this.operating())
+      this.interrupted = { notice, later: choices.some((c) => c.value !== c.sent) }
   }
 
   // Runs whenever this device is free or a choice was made. Send the next
@@ -1082,7 +1149,8 @@ export class DeviceControls {
     if (late.length) {
       for (const choice of late) this.withdraw(choices, choice)
       this.choices.set(choices)
-      this.message.set(this.unsent(late))
+      this.droppedNotice = this.unsent(late)
+      this.message.set(this.droppedNotice)
       return this.advance()
     }
     // A fresh ticket can still describe the old mode. Only ready choices
@@ -1147,6 +1215,7 @@ export class DeviceControls {
 
   private dispatch(choice: Choice, grant: Grant) {
     const { key, value, label } = choice
+    this.interrupted = undefined
     const generation = this.generation
     const live = () => generation === this.generation
     const started = this.queue.run(
@@ -1165,7 +1234,7 @@ export class DeviceControls {
           if (id === key || !this.published(key) || !this.independent(id)) this.grants.delete(id)
         const progress = label + ' · Still sending…'
         const notice = setTimeout(() => {
-          if (live()) this.message.set(progress)
+          if (live() && !this.message()) this.message.set(progress)
         }, slow)
         const wanted = () => live() && this.choices().get(key)?.value === value
         const stamp = new GrantStamp(this.mi)
@@ -1174,27 +1243,43 @@ export class DeviceControls {
         )
         clearTimeout(notice)
         this.operating.set(false)
+        const interrupted = this.interrupted
+        this.interrupted = undefined
+        if (
+          interrupted?.notice === this.message() &&
+          (result?.kind === 'Unsent' || (interrupted.hidden && result?.kind === 'Unknown'))
+        ) {
+          this.retire()
+          const text =
+            interrupted.hidden && result.kind === 'Unsent'
+              ? this.unsent([choice])
+              : label + ' · ' + writeMessage(result)
+          this.reportChange(text + (interrupted.later ? ' ' + droppedLater : ''), key)
+          return
+        }
         if (!this.current()) return
         if (!live()) {
           if (this.message() === progress) this.message.set('')
-          if (result?.kind === 'Unsent') this.message.set(this.unsent([choice]))
+          if (!interrupted && result?.kind === 'Unsent') this.reportChange(this.unsent([choice]))
           this.retire()
           this.unread = true
           return
         }
         // A sibling may have renewed before the next render. Never let a
         // late success or local fallback move a choice to the new client.
+        if (!stamp.current() && result?.kind === 'Unsent')
+          return this.settle(choice, value, result, stamp)
         if (
           !stamp.current() &&
-          (result?.kind === 'Unsent' ||
-            (result?.kind === 'Acknowledged' && result.check.kind !== 'Renewed'))
+          result?.kind === 'Acknowledged' &&
+          result.check.kind !== 'Renewed'
         ) {
           this.giveUp(true)
           this.retire()
           this.unread = true
           return
         }
-        this.message.set('')
+        if (this.message() === progress) this.message.set('')
         if (result?.kind === 'Unsent') {
           const now = this.choices().get(key)
           if (now?.superseded) {
@@ -1224,7 +1309,7 @@ export class DeviceControls {
     // This card's own LAN check can hold the device. The choice goes next.
     if (started || this.checkingLan()) return
     this.choices.set(new Map())
-    this.message.set(label + ' · ' + writeMessage({ kind: 'Busy' }))
+    this.reportChange(label + ' · ' + writeMessage({ kind: 'Busy' }))
   }
 
   private resume() {
@@ -1254,7 +1339,10 @@ export class DeviceControls {
       this.choices.set(new Map())
       this.retire()
       this.unread = true
-      this.message.set(label + ' · ' + writeMessage(result) + (later ? ' ' + droppedLater : ''))
+      this.reportChange(
+        label + ' · ' + writeMessage(result) + (later ? ' ' + droppedLater : ''),
+        key
+      )
       return
     }
     const uncertain = result.pending || result.check.kind === 'Unavailable'
@@ -1267,7 +1355,10 @@ export class DeviceControls {
       for (const choice of sent.values()) this.withdraw(sent, choice)
       sent.set(key, { ...sent.get(key)!, checking: { later } })
       this.choices.set(sent)
-      this.message.set(label + ' · ' + writeMessage(result) + (later ? ' ' + droppedLater : ''))
+      this.reportChange(
+        label + ' · ' + writeMessage(result) + (later ? ' ' + droppedLater : ''),
+        key
+      )
     } else if (result.view && stamp.current()) {
       // The bulb answered with its whole state. Nothing is left to confirm.
       const generation = this.generation
@@ -1362,6 +1453,19 @@ export class DeviceControls {
     )
   }
 
+  // Look at the queue even before the next paint. Only the main light's
+  // paired settings can make an otherwise identical value a mode change.
+  pendingMode(field: Field) {
+    const key =
+      field.key === 'Temperature' ? 'Rgb' : field.key === 'Rgb' ? 'Temperature' : undefined
+    const other = key && this.choices().get(key)
+    if (!other || (other.superseded && !this.choices().has(field.key))) return
+    const section = this.reported()?.sections.find((s) =>
+      s.fields.some((f) => f.reported === field.reported)
+    )
+    return section?.fields.some((f) => f.key === key) ? other : undefined
+  }
+
   // Show the choice at once and send it when this device is free. A newer
   // value for the same field replaces one that was not sent.
   write(field: Field, value: Value, intent: 'set' | 'recall' = 'set') {
@@ -1369,6 +1473,8 @@ export class DeviceControls {
     const recall = intent === 'recall'
     const { key, hint } = field
     const { state } = field.row
+    const current = this.choices().get(key)
+    const otherMode = this.pendingMode(field)
     if (
       this.locked() ||
       (recall &&
@@ -1379,9 +1485,9 @@ export class DeviceControls {
       field.passive ||
       !granted(field) ||
       state.kind !== 'Value' ||
-      (this.choices().has(key)
-        ? this.choices().get(key)?.value === value
-        : state.value === value && !remembered(field))
+      (current
+        ? current.value === value && !(otherMode && current.superseded)
+        : state.value === value && !remembered(field) && !otherMode)
     )
       return
     if (!this.busy() && !this.held && this.remaining() <= 0) {
@@ -1401,30 +1507,33 @@ export class DeviceControls {
     // The latest choice goes last, which also decides what the light shows.
     next.delete(key)
     const { reported } = field
-    if (
-      sent !== undefined ||
-      reported.state.kind !== 'Value' ||
-      reported.state.value !== value ||
-      unshown(field)
-    )
+    const sameValue = reported.state.kind === 'Value' && reported.state.value === value
+    const returning =
+      sameValue && sent === undefined && otherMode?.sent !== undefined
+        ? { key: otherMode.key, value: otherMode.sent }
+        : undefined
+    if (returning || sent !== undefined || !sameValue || unshown(field))
       next.set(key, {
         key,
         label: shortcutLabel(field),
-        requires: (section?.fields ?? []).flatMap((peer) => {
-          const state = peer.row.state
-          return dependsOn(hint, peer.hint) && state.kind === 'Value'
-            ? [{ key: peer.key, value: state.value }]
-            : []
-        }),
+        requires: returning
+          ? [returning]
+          : (section?.fields ?? []).flatMap((peer) => {
+              const state = peer.row.state
+              return dependsOn(hint, peer.hint) && state.kind === 'Value'
+                ? [{ key: peer.key, value: state.value }]
+                : []
+            }),
         recall: recall
           ? 'button'
-          : remembered(field) && reported.state.kind === 'Value' && reported.state.value === value
+          : returning || (remembered(field) && sameValue)
             ? 'preset'
             : undefined,
         value,
         sent,
         stamp: new GrantStamp(this.mi),
       })
+    this.droppedNotice = ''
     this.message.set('')
     this.choices.set(next)
     this.advance()

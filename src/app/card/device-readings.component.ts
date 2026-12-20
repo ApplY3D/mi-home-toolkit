@@ -112,7 +112,12 @@ import { PropertyControlComponent } from './property-control.component'
         <p>Read-only. Refresh to verify controls.</p>
       }
       @if (expanded() && extra().length) {
-        <details class="device-report">
+        <details
+          #report
+          class="device-report"
+          [open]="extraOpen"
+          (toggle)="extraOpen = report.open"
+        >
           <summary class="disclosure">
             {{ view.sections.length ? 'More readings' : 'Readings' }}
             <app-chevron />
@@ -181,6 +186,7 @@ import { PropertyControlComponent } from './property-control.component'
 export class DeviceReadingsComponent {
   controls = input.required<DeviceControls>()
   expanded = input(false)
+  extraOpen = false
   extra = computed(() => {
     const card = this.controls()
     const data = card.readings()

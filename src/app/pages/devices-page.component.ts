@@ -161,7 +161,10 @@ import { supportsLan } from '../card/device-view'
           <app-device
             #card
             class="min-w-0"
-            [hidden]="results && !results.has(card) && !card.panel() && !card.controls()?.pending()"
+            [hidden]="
+              results && !results.has(card) && !card.panel() &&
+              !card.controls()?.pending() && !card.controls()?.message()
+            "
             [inert]="devicesQuery.isFetching() || lanOpen()"
             [device]="entry.device"
             [manual]="lanOpen() || commands.pendingDevices().includes(entry.did)"
@@ -226,7 +229,8 @@ class DeviceListComponent {
   deviceComponents = viewChildren(DeviceComponent)
   query = signal('')
   // Filter the live cards in place. Setup still needs the complete inventory,
-  // and hiding a card before a pending change settles can cancel that change.
+  // and a change (including an action's Sending… message) stays visible
+  // through its outcome without inflating the match count.
   matches = computed(() => {
     const term = this.query().trim().toLowerCase()
     if (!term) return null
