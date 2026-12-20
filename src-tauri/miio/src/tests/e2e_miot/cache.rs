@@ -1,4 +1,5 @@
 // Replay the public HTTP examples in the parent module over multiple launches.
+mod packaged;
 use super::*;
 use crate::miot::{FileStore, Slot, Store};
 use std::{

@@ -12,6 +12,8 @@ const BACKOFF: u64 = 60;
 
 #[derive(Default)]
 pub(super) struct SpecEntry {
+    pub packaged: OnceCell<Published>,
+    pub retired: std::sync::atomic::AtomicBool,
     pub record: Entry<Record<Published>>,
     // A pin can still select this exact release when a newer version
     // becomes the default. The last pinned reader drops its handle on
@@ -48,6 +50,14 @@ impl<const N: usize> Specs<N> {
                 if Arc::strong_count(entry) != 1 {
                     continue;
                 }
+                if let Some(data) = entry
+                    .packaged
+                    .get()
+                    .filter(|_| !entry.record.initialized() && Arc::weak_count(entry) > 0)
+                {
+                    bound.push((i, data.source_bytes.max(SPEC_LIMIT.div_ceil(N))));
+                    continue;
+                }
                 let Some(record) = entry.record.ready().filter(|r| {
                     r.verified && !r.retry && r.fresh(now, SPEC_TTL) && Arc::weak_count(r) > 0
                 }) else {
@@ -69,6 +79,36 @@ impl<const N: usize> Specs<N> {
         let entry = Arc::new(SpecEntry::default());
         entries.push((release.clone(), entry.clone()));
         Ok(entry)
+    }
+
+    pub fn contains(&self, entry: &Arc<SpecEntry>) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, e)| Arc::ptr_eq(e, entry))
+    }
+
+    pub fn retire_conflicts(&self, index: &super::Index) {
+        for (release, entry) in self.0.lock().unwrap().iter() {
+            if !entry.record.initialized()
+                && index.resolve(&release.model, None).ok().flatten() != Some(release)
+            {
+                entry
+                    .retired
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+    }
+
+    pub fn retire_package(&self, model: &str, pin: Option<&str>) {
+        for (release, entry) in self.0.lock().unwrap().iter() {
+            if release.model == model && pin.is_none_or(|urn| urn == release.urn) {
+                entry
+                    .retired
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
     }
 
     // Active entries still count against the limit, but lose their record.
@@ -195,6 +235,10 @@ impl<T> Entry<T> {
         state.failure = None;
     }
 
+    pub(super) fn initialized(&self) -> bool {
+        self.loaded.initialized()
+    }
+
     pub fn current(&self) -> Option<Arc<T>> {
         self.state.lock().unwrap().value.clone()
     }
@@ -222,6 +266,20 @@ impl<T> Entry<T> {
             return None;
         }
         state.value.clone()
+    }
+}
+
+impl Entry<Record<super::Index>> {
+    // A passive refresh may overlap a packaged read. A manual check or an
+    // observed conflict takes precedence, even if the stored record expired.
+    pub fn permits_package(&self, release: &Release) -> bool {
+        let state = self.state.lock().unwrap();
+        state.retry == Retry::None
+            && (state.flight.upgrade().is_none() || state.pending == Retry::None)
+            && !matches!(state.failure, Some(Failure::Invalid))
+            && state.value.as_ref().is_none_or(|old| {
+                !old.retry && old.data.resolve(&release.model, None).ok().flatten() == Some(release)
+            })
     }
 }
 

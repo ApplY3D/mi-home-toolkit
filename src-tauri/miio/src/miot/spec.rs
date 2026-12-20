@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Number, Value};
 use std::collections::HashSet;
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Specification {
     /// Last-known-good metadata for read-only inspection after a failed refresh.
     #[serde(skip_deserializing)]
@@ -15,7 +15,7 @@ pub struct Specification {
     pub services: Vec<Service>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Service {
     // Require named fields for control metadata. Serde otherwise accepts
     // positional arrays, including arrays in place of action definitions.
@@ -32,7 +32,7 @@ pub struct Service {
     pub actions: Vec<Action>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Property {
     #[serde(flatten, skip_serializing)]
     _extra: serde::de::IgnoredAny,
@@ -57,7 +57,7 @@ pub struct Property {
     pub values: Vec<Choice>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Choice {
     #[serde(serialize_with = "serialize_choice")]
     pub value: Value,
@@ -100,7 +100,7 @@ pub(super) fn serialize_choice<S: Serializer>(
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Action {
     #[serde(flatten, skip_serializing)]
     _extra: serde::de::IgnoredAny,

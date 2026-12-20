@@ -329,11 +329,27 @@ pub enum ReadingState {
 
 impl Selection {
     fn verified(&self) -> bool {
-        !self.stale && self.index.verified && self.record.verified
+        match self {
+            Self::Packaged(_) => true,
+            Self::Downloaded(s) => s.verified(),
+        }
     }
 
-    fn eligible<S: Store>(&self, catalog: &Catalog<S>, target: &ReadTarget) -> bool {
-        self.verified() && self.current(catalog, target)
+    fn eligible(&self, catalog: &Catalog<impl Store>, target: &ReadTarget) -> bool {
+        self.verified() && self.readable(catalog, target)
+    }
+
+    fn readable(&self, catalog: &Catalog<impl Store>, target: &ReadTarget) -> bool {
+        match self {
+            Self::Packaged(entry) => catalog.package_current(entry, target),
+            Self::Downloaded(s) => s.readable(catalog, target),
+        }
+    }
+}
+
+impl super::Downloaded {
+    fn verified(&self) -> bool {
+        !self.stale && self.index.verified && self.record.verified
     }
 
     // A fresh mapping can still support signed reads during a catalog outage.
@@ -569,7 +585,7 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
         if !valid() {
             return Ok(Readings::Stale);
         }
-        let spec = selection.as_ref().map(|s| &s.record.data.spec);
+        let spec = selection.as_ref().map(Selection::spec);
         let fields = if group {
             Vec::new()
         } else {
@@ -794,7 +810,7 @@ fn append_batch(
     batch: &[(&super::Service, &Property)],
     rows: Vec<Item>,
 ) -> bool {
-    let spec = &selection.record.data.spec;
+    let spec = selection.spec();
     let pinned = selection.verified() && target.spec_type.as_ref() == Some(&spec.urn);
     // A complete cloud batch can contain explicit property errors. Every
     // planned key still needs exactly one well-formed, matching reply.

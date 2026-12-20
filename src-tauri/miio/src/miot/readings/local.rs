@@ -32,6 +32,15 @@ impl Rows {
 
 impl Selection {
     fn local_eligible(&self, catalog: &Catalog<impl Store>, target: &ReadTarget) -> bool {
+        match self {
+            Self::Packaged(entry) => catalog.package_current(entry, target),
+            Self::Downloaded(view) => view.local_eligible(catalog, target),
+        }
+    }
+}
+
+impl crate::miot::Downloaded {
+    fn local_eligible(&self, catalog: &Catalog<impl Store>, target: &ReadTarget) -> bool {
         self.index.verified
             && self.record.verified
             && (!self.stale || self.registry_stale)
@@ -180,7 +189,7 @@ impl<S: Store> Catalog<S> {
             .await
             .map_err(|_| Skip::SpecUnavailable)?
             .ok_or(Skip::NoSpec)?;
-        let spec = &selection.record.data.spec;
+        let spec = selection.spec();
         // Stay on the cloud when switching would lose an action or a
         // separately mapped Yeelight control.
         if !selection.local_eligible(self, target) {
@@ -225,7 +234,7 @@ impl Plan {
     }
 
     pub fn decode(&self, target: &ReadTarget, replies: Vec<Rows>) -> Option<Vec<ReadingService>> {
-        let spec = &self.selection.record.data.spec;
+        let spec = self.selection.spec();
         let batches = self.fields.keys.chunks(BATCH_SIZE);
         if *target != self.fields.target || replies.len() > batches.len() || replies.is_empty() {
             return None;
@@ -297,7 +306,7 @@ impl Plan {
                 omitted: self.fields.omitted,
                 omitted_text: self.fields.text,
                 batch_failed,
-                unavailable_actions: action_count(&self.selection.record.data.spec),
+                unavailable_actions: action_count(self.selection.spec()),
                 verify_spec: false,
             },
             view,
@@ -404,14 +413,9 @@ impl View {
             return Err(Stale);
         }
         let selection = self.snapshot.selection(catalog).ok_or(Stale)?;
-        let domain = policy::domain(
-            &selection.record.data.spec,
-            &change.target,
-            change.siid,
-            change.piid,
-        )
-        .ok_or(Stale)?
-        .domain;
+        let domain = policy::domain(selection.spec(), &change.target, change.siid, change.piid)
+            .ok_or(Stale)?
+            .domain;
         if !matches!(grant.preflight.last(), Some((piid, value)) if *piid == change.piid && *value == grant.reported)
         {
             return Err(Stale);

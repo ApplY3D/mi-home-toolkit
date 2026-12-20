@@ -97,3 +97,28 @@ export function clearRecords() {
     finish: () => true,
   })
 }
+
+// Fetch only the local build asset, without the cloud proxy or account data.
+// Rust checks the exact compressed digest and expanded size before parsing.
+export async function readShard(number) {
+  const name = String(number).padStart(2, '0') + '.br'
+  const url = new URL('assets/miot/' + name, document.baseURI)
+  const response = await fetch(url, {
+    credentials: 'omit', redirect: 'error', mode: 'same-origin',
+    signal: AbortSignal.timeout(3000),
+  })
+  if (!response.ok) throw new Error()
+  const reader = response.body.getReader()
+  const bytes = new Uint8Array(512 * 1024)
+  let length = 0
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) return bytes.subarray(0, length)
+      bytes.set(value, length)
+      length += value.length
+    }
+  } finally {
+    await reader.cancel()
+  }
+}

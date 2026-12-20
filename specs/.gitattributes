@@ -1,0 +1,4 @@
+# Preserve catalog checksums on every checkout.
+miot/*.br binary
+miot/routes.json text eol=lf
+miot/manifest.* text eol=lf

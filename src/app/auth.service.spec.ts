@@ -2144,6 +2144,31 @@ describe('desktop sign-in and devices', () => {
     expect(calls).toContain('get_spec')
   })
 
+  it('checks for catalog updates only during an active visible session outside LAN only', async () => {
+    vi.useFakeTimers()
+    try {
+      const service = TestBed.runInInjectionContext(() => new AuthService())
+      const hour = 60 * 60_000
+      const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+      await vi.advanceTimersByTimeAsync(hour)
+      service.session.set({ ...first, account: null, warning: false })
+      service.lanOnly.set(true)
+      await vi.advanceTimersByTimeAsync(hour)
+      service.lanOnly.set(false)
+      hidden.mockReturnValue(true)
+      await vi.advanceTimersByTimeAsync(hour)
+      expect(prepare).not.toHaveBeenCalled()
+      hidden.mockReturnValue(false)
+      await vi.advanceTimersByTimeAsync(hour)
+      expect(prepare).toHaveBeenCalledTimes(1)
+      TestBed.resetTestingModule()
+      await vi.advanceTimersByTimeAsync(hour)
+      expect(prepare).toHaveBeenCalledTimes(1)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('prepares the catalog only once for a successful automatic restore', async () => {
     ipc.mockReturnValueOnce(verified)
     await boot()

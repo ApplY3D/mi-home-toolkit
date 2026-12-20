@@ -11,6 +11,7 @@ const SPECS: u8 = 64;
 
 impl Slot {
     pub(super) const INDEX: Self = Self(0);
+    pub(super) const RETIRED: Self = Self(255);
 
     // Direct mapping bounds persistent storage without a second index or
     // multi-record updates. A collision is a miss, never an identity match.
@@ -21,7 +22,7 @@ impl Slot {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn all() -> impl Iterator<Item = Self> {
-        (0..=SPECS).map(Self)
+        std::iter::once(Self::RETIRED).chain((0..=SPECS).map(Self))
     }
 
     pub fn number(self) -> u8 {
@@ -40,6 +41,10 @@ impl Slot {
 /// Best-effort public cache. Bound reads before handing data to Rust and
 /// atomically replace only the value seen before a network request.
 pub trait Store: MaybeSend + MaybeSync {
+    #[cfg(target_arch = "wasm32")]
+    fn shard(&self, _number: usize) -> impl Future<Output = Option<Vec<u8>>> + MaybeSend {
+        std::future::ready(None)
+    }
     fn read(&self, slot: Slot) -> impl Future<Output = Option<String>> + MaybeSend;
     fn replace(
         &self,
