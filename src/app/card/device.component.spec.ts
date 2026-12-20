@@ -502,6 +502,26 @@ describe('device cards', () => {
     expect(mi.setProperty).toHaveBeenCalledExactlyOnceWith(station, 5, 1, 'ticket-1', true)
   })
 
+  it('spaces machine names only in setting captions and keeps the published labels', async () => {
+    const report = stationReport('Active', 'list')
+    const service = report.services[0]
+    service.label = 'custom-router'
+    service.properties[0].label = 'router-led-status'
+    service.properties[1].label = 'Wi-Fi Mode'
+    service.properties[2].label = 'level-2'
+    mi.getReadings.mockResolvedValue(report)
+    const { open, fixture } = await render(station)
+    const panel = await open()
+    const name = 'Custom router · Router led status #71.4'
+    expect(panel.querySelector('[role=switch]')?.getAttribute('aria-label')).toBe(name)
+    expect(panel.textContent).toContain(name)
+    expect(panel.textContent).toContain('Wi-Fi Mode #71.29')
+    expect(panel.textContent).toContain('level-2 #71.37')
+    const original = fixture.componentInstance.controls()!.reported()!.snapshot.services[0]
+    expect(original.label).toBe('custom-router')
+    expect(original.properties[0].label).toBe('router-led-status')
+  })
+
   it.each(['toggle', 'choice', 'number'])(
     'commits a vendor %s via the common editor once',
     async (kind) => {
@@ -551,9 +571,8 @@ describe('device cards', () => {
       const { host, open, fixture, settle } = await render(device)
       expect(host.querySelector('article [role=switch],article select,article input')).toBeNull()
       const panel = await open()
-      expect(panel.textContent).toContain(
-        'Vendor · ' + service + ' · ' + label + ' #' + siid + '.' + piid
-      )
+      const caption = choice ? 'Break point restart' : label
+      expect(panel.textContent).toContain(`Vendor · ${service} · ${caption} #${siid}.${piid}`)
       expect(panel.textContent).not.toContain('Apply')
       const editor = () =>
         panel.querySelector<HTMLInputElement>(
@@ -656,6 +675,16 @@ describe('device cards', () => {
       expect(mi.setProperty).not.toHaveBeenCalled()
     }
   )
+
+  it.each(['ms', 'weeks'])('sends the displayed %s value without scaling', async (unit) => {
+    const { input, panel, key, type, settle } = await dense(1003, 3, 1, unit)
+    expect(panel.textContent).toContain('1003 ' + unit)
+    input.focus()
+    type('25')
+    key('Enter')
+    await settle()
+    expect(mi.setProperty).toHaveBeenCalledExactlyOnceWith(station, 71, 41, 'exact', 25)
+  })
 
   it('keeps an explicit seconds scale even at the uint32 maximum', async () => {
     const { input, panel } = await dense(4_294_967_295, 0, 1, 'seconds')
@@ -3101,6 +3130,7 @@ describe('device cards', () => {
         ])
       )
     const preview = groups(panel)
+    expect(panel.querySelector('.choice-row > span')?.textContent?.trim()).toBe('Speed')
     expect(preview.map((row) => row.map(([label]) => label))).toEqual([
       ['1', '2', '3', '4'],
       ['Natural Wind', 'Straight Wind'],
@@ -3112,7 +3142,36 @@ describe('device cards', () => {
     button('Done').click()
     await settle()
     expect(groups(host.querySelector('article')!)).toEqual(preview)
+    const title = host.querySelector('article [role=group][aria-label^="Speed"] > span')
+    expect(title?.textContent?.trim()).toBe('Speed')
+    expect(title?.classList.contains('sr-only')).toBe(false)
     expect(mi.setProperty).not.toHaveBeenCalled()
+  })
+
+  it('keeps localized speed labels paired with their nonsequential codes', async () => {
+    const { fan, speed, view } = fanFixture()
+    mi.getReadings.mockResolvedValue(
+      view({
+        ...speed,
+        piid: 9,
+        state: value(17, '静音'),
+        control: {
+          ticket: 'localized',
+          domain: {
+            kind: 'Choice',
+            options: [
+              { value: 17, label: '静音' },
+              { value: 0, label: '強風' },
+            ],
+          },
+        },
+      })
+    )
+    const { button, settle } = await render(fan)
+    expect(button('静音').getAttribute('aria-pressed')).toBe('true')
+    button('強風').click()
+    await settle()
+    expect(mi.setProperty).toHaveBeenCalledExactlyOnceWith(fan, 2, 9, 'localized', 0)
   })
 
   it('uses only granted fan levels and sends numeric mode zero directly', async () => {
@@ -4425,6 +4484,32 @@ describe('device cards', () => {
     await settle()
     expect(controls()[1].textContent).toContain('Center')
     expect(document.activeElement).toBe(second)
+  })
+
+  it('separates reported choice codes from units even without a control grant', async () => {
+    const properties = [
+      { piid: 1, label: 'Delay', unit: 'ms', state: value(1, '100') },
+      { piid: 2, label: 'Timer', unit: 'minutes', state: value(0, '30 Seconds') },
+      { piid: 3, label: 'Level', detail: 'Choice', unit: 'ms', state: value(7) },
+      { piid: 4, label: 'Interval', detail: 'Range', unit: 'ms', state: value(25) },
+      { piid: 5, label: 'Water', unit: 'celsius', state: value(19) },
+    ]
+    mi.getReadings.mockResolvedValue({
+      ...available,
+      services: [{ siid: 3, label: 'Settings', properties }],
+    })
+    const { open, button, settle } = await render()
+    const panel = await open()
+    button('Device info').click()
+    await settle()
+    const values = panel.querySelectorAll('details section > div > span:last-child')
+    expect(Array.from(values, (el) => el.textContent?.trim())).toEqual([
+      '100 (code 1)',
+      '30 Seconds (code 0)',
+      'Code 7',
+      '25 ms',
+      '19 °C',
+    ])
   })
 
   it('reports only populated sections for mixed light and service readings', async () => {
@@ -6167,7 +6252,7 @@ describe('device cards', () => {
       expect(panel.textContent).toMatch(/Mode\s*White/)
       button('Device info').click()
       await settle()
-      expect(panel.textContent).toContain('Day (2)')
+      expect(panel.textContent).toContain('Day (code 2)')
     })
 
     it('keeps Night, and Day on any other model or layout, exactly as reported', async () => {

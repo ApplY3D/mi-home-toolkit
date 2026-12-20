@@ -94,6 +94,11 @@ export function format(row: Reading | LightReading, raw = false) {
   const { state } = row
   if (state.kind !== 'Value') return state.kind
   const { value, choice } = state
+  // A choice code is not a quantity. Capabilities shows the declared unit.
+  if (raw && typeof value === 'number' && !('field' in row)) {
+    if (choice?.trim()) return `${choice} (code ${value})`
+    if (row.detail === 'Choice' || row.control?.domain.kind === 'Choice') return `Code ${value}`
+  }
   // Some vendors call a 1..65535 integer a percentage. Only attach a %
   // to fields whose scale is understood, even in the diagnostic list.
   const unit =
@@ -286,6 +291,14 @@ function channelName(snapshot: Snapshot, service: Snapshot['services'][number]) 
   return name
 }
 
+// Match the parser's word breaks for machine names. Keep the original
+// snapshot for Device info, comparisons and writes.
+function settingCaption(label: string) {
+  return /^[a-z]+(?:-[a-z]+)+$/.test(label)
+    ? label[0].toUpperCase() + label.slice(1).replaceAll('-', ' ')
+    : label
+}
+
 function switchSummary(switches: Field[]) {
   return switches
     .map((field) => {
@@ -347,7 +360,9 @@ function sectionsFor(device: Device, snapshot: Snapshot, painted: Painted) {
       fields.push({
         key,
         ...(key !== published && { published }),
-        label: setting ? `${origin}${label} · ${row.label} #${service.siid}.${row.piid}` : caption,
+        label: setting
+          ? `${origin}${settingCaption(label)} · ${settingCaption(row.label)} #${service.siid}.${row.piid}`
+          : caption,
         ...(setting && { panelOnly: true }),
         ...(setting &&
           hint &&
