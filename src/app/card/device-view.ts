@@ -96,10 +96,11 @@ export function format(row: Reading | LightReading, raw = false) {
   const { state } = row
   if (state.kind !== 'Value') return state.kind
   const { value, choice } = state
+  const domain = row.control?.domain ?? ('piid' in row ? row.sleepDomain : undefined)
   // A choice code is not a quantity. Capabilities shows the declared unit.
   if (raw && typeof value === 'number' && !('field' in row)) {
     if (choice?.trim()) return `${choice} (code ${value})`
-    if (row.detail === 'Choice' || row.control?.domain.kind === 'Choice') return `Code ${value}`
+    if (row.detail === 'Choice' || domain?.kind === 'Choice') return `Code ${value}`
   }
   // Some vendors call a 1..65535 integer a percentage. Only attach a %
   // to fields whose scale is understood, even in the diagnostic list.
@@ -111,6 +112,11 @@ export function format(row: Reading | LightReading, raw = false) {
         : suffix(row.unit)
   if (!raw && ('field' in row ? lights[row.field] === 'Rgb' : row.hint === 'Rgb'))
     return rgbHex(value) || 'Unavailable'
+  if (!raw && domain?.kind === 'Rgb') return rgbHex(value) || 'Unavailable'
+  if (!raw && domain?.kind === 'Choice') {
+    const option = domain.options.find((option) => option.value === value)
+    if (option) return option.label
+  }
   if (choice?.trim() && !raw) return choice
   if (!raw && 'detail' in row && row.detail && typeof value === 'boolean') return String(value)
   const text = typeof value === 'boolean' ? (value ? 'On' : 'Off') : value === '' ? '“”' : value

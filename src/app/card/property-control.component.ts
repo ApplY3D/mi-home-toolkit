@@ -199,6 +199,7 @@ import {
           }
         }
         @case ('Rgb') {
+          @if (control.setting) { <span class="secondary">{{ title }}</span> }
           <div role="group" [attr.aria-label]="label()" class="color-row">
             @if (shortcut() && property.channel) {
               <span>{{ property.channel }}</span>
@@ -238,7 +239,7 @@ import {
               </button>
             }
           </div>
-          @if (draft() === 0) {
+          @if (!domain.allowBlack && draft() === 0) {
             <p role="alert">Choose a color other than black, or switch the light off.</p>
           }
         }
@@ -721,7 +722,8 @@ export class PropertyControlComponent {
     const accepted = same && this.commit(value)
     this.card().endEdit(this.cancel)
     // A rejected black color keeps its draft for the alert.
-    const black = this.field().row.control?.domain.kind === 'Rgb' && this.draft() === 0
+    const domain = this.field().row.control?.domain
+    const black = domain?.kind === 'Rgb' && !domain.allowBlack && this.draft() === 0
     if (!accepted && !(same && black)) this.reset(slider)
   }
 
@@ -793,7 +795,7 @@ export class PropertyControlComponent {
         if (rangeValue(domain, String(value)) !== value) return false
       } else if (!Number.isSafeInteger(value)) return false
       if (domain.kind === 'Choice' && !domain.options.some((o) => o.value === value)) return false
-      if (domain.kind === 'Rgb' && (value < 1 || value > 0xffffff)) return false
+      if (domain.kind === 'Rgb' && (value < (domain.allowBlack ? 0 : 1) || value > 0xffffff)) return false
     }
     this.apply.emit(value)
     if (this.card().choices().get(this.field().key)?.value === value) return true

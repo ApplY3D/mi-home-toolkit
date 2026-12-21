@@ -13,7 +13,10 @@ use std::{collections::HashSet, sync::LazyLock};
 #[serde(tag = "kind")]
 pub enum Domain {
     Toggle,
-    Rgb,
+    Rgb {
+        #[serde(skip_serializing_if = "std::ops::Not::not", rename = "allowBlack")]
+        allow_black: bool,
+    },
     Range {
         min: u32,
         max: u32,
@@ -36,7 +39,9 @@ impl Domain {
     pub fn contains(&self, value: &Value) -> bool {
         match self {
             Self::Toggle => value.is_boolean(),
-            Self::Rgb => matches!(value.as_u64(), Some(1..=0xffffff)),
+            Self::Rgb { allow_black } => value
+                .as_u64()
+                .is_some_and(|n| n <= 0xffffff && (n != 0 || *allow_black)),
             Self::Range { min, max, step } => value
                 .as_u64()
                 .and_then(|v| u32::try_from(v).ok())
@@ -729,6 +734,7 @@ pub(super) fn detail(
         return None;
     };
     if pinned
+        && p.values.is_empty()
         && matches!(
             p.format.as_str(),
             "int8" | "int16" | "int32" | "int64" | "float"
@@ -749,7 +755,7 @@ pub(super) fn detail(
             Domain::Toggle => "Toggle",
             Domain::Choice { .. } => "Choice",
             Domain::Range { .. } | Domain::Decimal { .. } => "Range",
-            Domain::Rgb => return None,
+            Domain::Rgb { .. } => return None,
         }
     })
 }
@@ -822,6 +828,31 @@ fn typed_domain(
     let unit = p.unit.as_deref().unwrap_or("none");
     let domain = match p.format.as_str() {
         "bool" if unit == "none" && p.range.is_none() && p.values.is_empty() => Domain::Toggle,
+        "uint32" if unit == "rgb" && p.values.is_empty() && matches!(purpose, Panel::Setting) => {
+            let [min, max, step] = p.range.as_ref()?;
+            if !matches!(min.as_u64(), Some(0 | 1))
+                || max.as_u64() != Some(0xffffff)
+                || step.as_u64() != Some(1)
+            {
+                return None;
+            }
+            Domain::Rgb {
+                allow_black: min.as_u64() == Some(0),
+            }
+        }
+        "int8" | "int16" | "int32" | "int64"
+            if !p.values.is_empty() && (unit == "none" || known_unit(unit)) =>
+        {
+            let min = if matches!(purpose, Panel::Peer)
+                && property_key == ("mode", "00000008")
+                && unit == "none"
+            {
+                1
+            } else {
+                2
+            };
+            choices(p, 0, u32::MAX, min, option_label)?
+        }
         "int8" | "int16" | "int32" | "int64" | "float" if matches!(purpose, Panel::Setting) => {
             decimal_range(p)?
         }
@@ -871,8 +902,10 @@ fn thousandths(n: &Number) -> Option<i64> {
 }
 
 pub(super) fn decimal_range(p: &Property) -> Option<Domain> {
-    let unit = p.unit.as_deref()?;
-    if !known_unit(unit) || !p.values.is_empty() {
+    let unit = p.unit.as_deref().unwrap_or("none");
+    let unitless =
+        unit == "none" && matches!(p.format.as_str(), "int8" | "int16" | "int32" | "int64");
+    if !(known_unit(unit) || unitless) || !p.values.is_empty() {
         return None;
     }
     // Action inputs need not have independent property write access.
@@ -883,6 +916,7 @@ pub(super) fn decimal_range(p: &Property) -> Option<Domain> {
     let [min, max, step] = range;
     let (lo, hi, stride) = (thousandths(min)?, thousandths(max)?, thousandths(step)?);
     if lo >= hi
+        || (unitless && (lo < -65_535_000 || hi > 65_535_000))
         || stride <= 0
         || (hi - lo) % stride != 0
         || (matches!(unit, "percentage" | "%") && (lo < 0 || hi > 100_000))
@@ -901,6 +935,33 @@ pub(super) fn decimal_range(p: &Property) -> Option<Domain> {
 // writable decimal grids need a canonical representation for comparisons.
 pub(super) fn normalize_decimal(p: &Property, value: Value) -> Value {
     if value.is_f64() && p.access.iter().any(|a| a == "write") {
+        // Recover only an exact widening of one unique binary32 grid value.
+        // An arbitrary near miss or finer telemetry is not a command value.
+        if p.format == "float" {
+            let x = value.as_f64().unwrap();
+            if x == f64::from(x as f32) {
+                if let Some(Domain::Decimal {
+                    ticks: [lo, hi, step],
+                    ..
+                }) = decimal_range(p)
+                {
+                    let index = ((x * 1000. - lo as f64) / step as f64).round();
+                    if index >= 0. && index <= ((hi - lo) / step) as f64 {
+                        let tick = lo + index as i64 * step;
+                        let same = |t: i64| {
+                            (lo..=hi).contains(&t) && f64::from((t as f64 / 1000.) as f32) == x
+                        };
+                        if same(tick) && !same(tick - step) && !same(tick + step) {
+                            return if tick % 1000 == 0 {
+                                Value::from(tick / 1000)
+                            } else {
+                                Value::from(tick as f64 / 1000.)
+                            };
+                        }
+                    }
+                }
+            }
+        }
         if let Some(n) = value
             .as_number()
             .and_then(thousandths)
@@ -1017,6 +1078,11 @@ fn known_unit(unit: &str) -> bool {
         "m",
         "cm",
         "arcdegrees",
+        "arcdegress",
+        "mm",
+        "gram",
+        "mL",
+        "times",
         "mA",
         "V",
         "L",
@@ -1108,20 +1174,48 @@ fn choices(
     }
     let mut labels = HashSet::new();
     let mut values = HashSet::new();
-    for choice in &p.values {
-        let name = label(&choice.label)?;
-        let value = u32::try_from(choice.value.as_u64()?).ok()?;
-        if !(lower..=upper).contains(&value)
-            || !allowed(&name)
-            || !labels.insert(name)
+    let mut options = p.values.clone();
+    let mut qualify = false;
+    for choice in &mut options {
+        let number = choice.value.as_number()?;
+        if p.format == "float" || !super::spec::number_fits(&p.format, number) {
+            return None;
+        }
+        let value = number
+            .as_i64()
+            .or_else(|| number.as_f64().map(|v| v as i64))?;
+        if value.unsigned_abs() > super::spec::MAX_SAFE_INTEGER
+            || (!p.format.starts_with("int") && !((lower as i64)..=(upper as i64)).contains(&value))
             || !values.insert(value)
         {
             return None;
         }
+        choice.value = Value::from(value);
+        if choice.label.trim_matches(' ').is_empty() {
+            qualify = true;
+        } else {
+            let name = label(&choice.label)?;
+            if !allowed(&name) {
+                return None;
+            }
+            qualify |= !labels.insert(name);
+        }
     }
-    Some(Domain::Choice {
-        options: p.values.clone(),
-    })
+    if qualify {
+        if !p.access.iter().any(|a| a == "write") || options.len() == 1 {
+            return None;
+        }
+        for option in &mut options {
+            let description = option.label.trim();
+            option.label = if description.is_empty() {
+                format!("Code {}", option.value)
+            } else {
+                format!("{} ({})", description, option.value)
+            };
+            label(&option.label)?;
+        }
+    }
+    Some(Domain::Choice { options })
 }
 
 pub(super) fn range(p: &Property, lower: u32, upper: u32) -> Option<Domain> {

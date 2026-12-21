@@ -67,7 +67,7 @@ export type Control = {
   ticket: string
   domain:
     | { kind: 'Toggle' }
-    | { kind: 'Rgb' }
+    | { kind: 'Rgb'; allowBlack?: boolean }
     | { kind: 'Range'; min: number; max: number; step: number }
     | { kind: 'Choice'; options: { value: number; label: string }[] }
 }

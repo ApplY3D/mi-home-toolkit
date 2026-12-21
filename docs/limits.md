@@ -133,7 +133,10 @@ settings. A failed specialized check cannot fall back to a generic editor.
 Ordinary selectors offer 2–64 choices. Fan and purifier modes keep
 published codes and labels. A single mode can supply evidence for another
 setting. Repeated generic captions are distinguished by service and
-property IDs. Options still need distinct labels and values. [Snapshot::properties and set_property](../src-tauri/miio/src/miot/readings/controls.rs)
+property IDs. Options need distinct codes. Writable lists with blank
+or repeated labels show each option’s code. A generic RGB picker requires
+a published uint32 RGB range from zero or one to 16,777,215 in steps of one.
+Only a zero minimum permits black. [Snapshot::properties and set_property](../src-tauri/miio/src/miot/readings/controls.rs)
 check the current value and required peers. A [saved shortcut](../src/app/card/device-view.ts)
 selects a live field by address and grants no permissions.
 
@@ -170,7 +173,9 @@ of 256 step intervals for nonnegative integer sliders. Denser grids,
 negative ranges and fractional steps use direct entry.
 
 [decimal_range and thousandths](../src-tauri/miio/src/miot/readings/policy.rs)
-require a known unit for signed and floating-point settings.
+require known units for floating-point ranges. Unitless signed integer
+ranges must fit between −65,535 and 65,535. An exact binary32 value widened
+by a device can confirm a decimal setting only if it identifies one grid point.
 [rangeValue](../src/app/card/device-controls.ts) checks steps from the
 published minimum. Both sides use integer thousandths to handle increments
 such as 0.012 without rounding a draft onto the grid. A magnitude limit

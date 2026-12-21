@@ -444,8 +444,8 @@ async fn fan_mode_zero_and_ranges_are_distinct_from_private_or_ambiguous_choices
     let spec = fan(SPEC);
     for (text, enabled) in [
         (spec.clone(), true),
-        (spec.replace("Natural Wind", "  STRAIGHT  Wind "), false),
-        (spec.replace("Natural Wind", " "), false),
+        (spec.replace("Natural Wind", "  STRAIGHT  Wind "), true),
+        (spec.replace("Natural Wind", " "), true),
         (spec.replace("Natural Wind", "Token"), true),
         (spec.replace("\"value\":0", "\"value\":2"), false),
         (spec.replace("\"value\":0", "\"value\":256"), false),
@@ -485,14 +485,16 @@ async fn fan_mode_zero_and_ranges_are_distinct_from_private_or_ambiguous_choices
                 &ON.replace("\"piid\":1", "\"piid\":4").replace("true", "0"),
             ));
             let result = write(&mi, &catalog, &change(&view, 2, json!(0))).await;
-            assert_eq!(
-                result["check"]["state"]["choice"],
-                if text.contains("Token") {
-                    "Token"
-                } else {
-                    "Natural Wind"
-                }
-            );
+            assert_eq!(result["check"]["state"]["value"], 0);
+            let label =
+                &view["services"][0]["properties"][2]["control"]["domain"]["options"][0]["label"];
+            if text.contains("STRAIGHT") {
+                assert_eq!(label, "STRAIGHT  Wind (0)");
+            } else if text.contains("Natural Wind") || text.contains("Token") {
+                assert_eq!(label, &result["check"]["state"]["choice"]);
+            } else {
+                assert_eq!(label, "Code 0");
+            }
             assert_request(
                 &mi,
                 &mi.transport.finish()[5],

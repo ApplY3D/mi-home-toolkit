@@ -207,7 +207,7 @@ impl LightField {
                 max: 6500,
                 step: 1,
             },
-            Rgb | BackgroundRgb => Domain::Rgb,
+            Rgb | BackgroundRgb => Domain::Rgb { allow_black: false },
         }
     }
 

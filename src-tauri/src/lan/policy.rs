@@ -19,7 +19,7 @@ pub fn domain(field: LightField) -> Option<Domain> {
         LightField::Power => Domain::Toggle,
         LightField::Brightness => range((1, 100)),
         LightField::Temperature => range(WARMTH),
-        LightField::Rgb => Domain::Rgb,
+        LightField::Rgb => Domain::Rgb { allow_black: false },
         _ => return None,
     })
 }
