@@ -14,7 +14,6 @@ tauri-build = {version = "2.8.1", features = [] }
 [dependencies]
 anyhow = "1.0.82"
 keyring = { version = "3.6.3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-openssl"] }
-lazy_static = "1.4.0"
 miio = {path = "./miio/"}
 serde = {version = "1.0.198", features = ["derive"] }
 serde_json = "1.0.116"
@@ -24,11 +23,9 @@ md-5 = "0.10"
 subtle = "2.6"
 if-addrs = "0.16"
 tauri = {version = "2.13.1", features = [] }
-tauri-plugin-http = "2.5.8"
 tauri-plugin-log = "2.8.0"
 tauri-plugin-shell = "2.3.5"
 tokio = {version = "1.37.0", features = ["full"] }
-trace = "0.1.7"
 uuid = { version = "1.17.0", features = ["v4", "serde"] }
 
 [dev-dependencies]

@@ -314,7 +314,6 @@ fn main() -> anyhow::Result<()> {
                 ])
                 .build(),
         )
-        .plugin(tauri_plugin_http::init())
         .plugin(tauri_plugin_shell::init())
         .invoke_handler(tauri::generate_handler![
             frontend_ready,
