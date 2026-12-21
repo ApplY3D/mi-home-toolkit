@@ -322,7 +322,11 @@ export class AuthService {
       const accountId = this.restoring()
       const qr = this.qr()
       this.resetAttempt()
-      if (!(error instanceof CommandError) || error.kind === 'Cancelled') return
+      if (!(error instanceof CommandError)) return
+      if (error.kind === 'Cancelled') {
+        if (qr) this.notice.set('QR sign-in was interrupted. Request a new code to try again.')
+        return
+      }
       if (qr) this.qr.set({ kind: 'Stopped' })
       this.notice.set(
         qr && error.kind === 'LoginFailed'
@@ -484,7 +488,8 @@ export class AuthService {
   }
 
   async setCountry(sessionId: number, country: string) {
-    if (this.qr() && this.session()?.id === sessionId) void this.cancel()
+    const current = this.session()
+    if (current?.id !== sessionId || current.country === country || this.qr()) return
     const session = await command<Session>('set_country', { sessionId, country })
     if (this.session()?.id !== sessionId) return
     await this.switchSession(session, false, true)

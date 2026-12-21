@@ -520,7 +520,10 @@ it.each(['never', 'during retry', 'after retry', 'after Back', 'after dismissal'
       expect(dialog.textContent).toContain('Sending…')
       submit()
       if (late === 'after Back') dialog.querySelector<HTMLButtonElement>('[title=Back]')!.click()
-      if (late === 'after dismissal') dialog.dispatchEvent(new Event('click'))
+      if (late === 'after dismissal') {
+        dialog.dispatchEvent(new Event('pointerdown'))
+        dialog.dispatchEvent(new Event('click'))
+      }
       fixture.detectChanges()
       await vi.advanceTimersByTimeAsync(35_000)
       fixture.detectChanges()
