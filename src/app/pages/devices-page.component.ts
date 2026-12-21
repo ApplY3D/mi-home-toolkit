@@ -163,7 +163,8 @@ import { supportsLan } from '../card/device-view'
             class="min-w-0"
             [hidden]="
               results && !results.has(card) && !card.panel() &&
-              !card.controls()?.pending() && !card.controls()?.message()
+              !card.controls()?.pending() && !card.controls()?.message() &&
+              !card.controls()?.commandUnconfirmed() && !card.refreshFailed() && !card.commandPending()
             "
             [inert]="devicesQuery.isFetching() || lanOpen()"
             [device]="entry.device"
@@ -218,6 +219,7 @@ import { supportsLan } from '../card/device-view'
       (returned)="commandCard()?.returnToInfo()"
       [route]="commandCard()?.controls()?.rawRoute() ?? null"
       (started)="commandCard()?.controls()?.startCommand($event)"
+      (retryStatus)="commandCard()?.retryCommandStatus()"
       (unavailable)="commandCard()?.controls()?.localUnavailable()"
       [unconfirmed]="!!commandCard()?.controls()?.commandUnconfirmed()"
       (settled)="commandSettled($event)"
@@ -383,10 +385,9 @@ class DeviceListComponent {
     return this.authService.countryName(country ?? '')
   })
 
-  commandSettled({ device, timedOut }: { device: Device; timedOut: boolean }) {
+  commandSettled(device: Device) {
     const card = this.deviceComponents().find((item) => item.currentDevice() === device)
-    if (timedOut) card?.controls()?.commandUnconfirmed.set(true)
-    else if (this.commandCard() !== card) card?.resume()
+    if (this.commandCard() !== card) card?.resume()
   }
 
   // The dialog checks the identity and exact opening row before dispatch.

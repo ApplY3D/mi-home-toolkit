@@ -62,6 +62,7 @@ export class DeviceComponent {
   private refreshPanel = viewChild<ElementRef<HTMLButtonElement>>('refreshPanel')
   focused: EventTarget | null = null
   private visible = false
+  private retryAfterCommand?: DeviceControls
   executeCommand = output<Device>()
   // The list can observe a newly inserted card before its device is bound.
   device = input<Device | null>(null)
@@ -245,6 +246,12 @@ export class DeviceComponent {
         (!this.focused.isConnected || this.focused.matches(':disabled')) &&
         document.activeElement === document.body
       ) {
+        if (this.details() && this.focused.matches('[aria-haspopup="dialog"]')) {
+          const raw = this.dialog()?.nativeElement.querySelector<HTMLButtonElement>(
+            'app-device-details [aria-haspopup="dialog"]'
+          )
+          if (raw) return raw.focus()
+        }
         const button = this.panel() ? (this.refreshPanel() ?? this.title()) : this.refreshCard()
         button?.nativeElement.focus()
       }
@@ -255,7 +262,14 @@ export class DeviceComponent {
     afterRenderEffect(() => {
       const card = this.controls()
       if (this.manual()) untracked(() => card?.hidden())
-      else queueMicrotask(() => this.resume())
+      else {
+        const retry = this.retryAfterCommand
+        this.retryAfterCommand = undefined
+        queueMicrotask(() => {
+          if (retry && retry === this.controls()) this.readStatus()
+          else this.resume()
+        })
+      }
     })
     afterRenderEffect((cleanup) => {
       const card = this.controls()
@@ -287,6 +301,20 @@ export class DeviceComponent {
     if (event.relatedTarget) this.focused = null
   }
 
+  // The dialog clears reviewing in the same click. Wait for the input to
+  // reach this card before asking for a manual read after a lost reply.
+  retryCommandStatus() {
+    if (this.reviewing()) this.retryAfterCommand = this.controls() ?? undefined
+    else this.readStatus()
+  }
+
+  // The dialog covers the list, so its request also reads an offscreen card.
+  private readStatus() {
+    if (this.destroy.destroyed || document.hidden || this.manual() || this.visible || this.panel())
+      this.resume(true)
+    else this.controls()?.readOnce()
+  }
+
   resume(manual = false) {
     if (this.destroy.destroyed) return
     if (document.hidden || this.manual()) this.controls()?.hidden()
@@ -313,7 +341,7 @@ export class DeviceComponent {
 
   // Rebuild Device info from the current row. Never retain a token reveal or a draft.
   returnToInfo() {
-    if (this.destroy.destroyed || !this.controls()?.hasRaw || this.panel()) return
+    if (this.destroy.destroyed || !this.controls() || this.panel()) return
     this.returning = 'raw'
     this.open()
     this.details.set(true)

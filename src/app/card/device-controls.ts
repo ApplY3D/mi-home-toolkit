@@ -326,7 +326,7 @@ export class DeviceControls {
   private checking = computed(() => [...this.choices().values()].some((c) => c.checking))
   spinning = signal(false)
   busy = computed(() => this.working() || this.manual() || this.pending())
-  commandUnconfirmed = signal(false)
+  commandUnconfirmed = this.mi.auth.commandWarning(this.device)
   refreshBusy = computed(() => this.busy() && !this.commandPending() && !this.reviewing())
   // Property controls accept the next choice while an earlier one settles. A
   // replacement card shows the last view without grants until its own read.
@@ -354,7 +354,7 @@ export class DeviceControls {
   )
 
   startCommand(route: RawRoute) {
-    this.invalidate()
+    this.invalidate('')
     // Status grants expire on send. The route is only a hint for the next
     // command, which must authenticate the endpoint again.
     this.lastLocal.set(route !== 'Cloud')
@@ -424,8 +424,8 @@ export class DeviceControls {
     return data?.kind === 'Available' && hasValue(data)
   })
   status = computed(() => {
-    if (this.commandUnconfirmed()) return 'Command unconfirmed'
     if (this.commandPending()) return 'Sending command…'
+    if (this.commandUnconfirmed()) return 'Command unconfirmed'
     if (this.reviewing()) return 'Status paused'
     if (this.missedOffline()) return 'Offline'
     if (!this.canRead) return this.lanOnly ? 'Unavailable with LAN only' : 'Offline in list'
@@ -529,6 +529,8 @@ export class DeviceControls {
     )
   })
   private shown = false
+  // An explicit read of an offscreen card. Nothing else may run there.
+  private once = false
   private edit?: () => void
   // The tickets that can still be used, with the value the backend compares.
   private grants = new Map<string, Grant>()
@@ -611,8 +613,7 @@ export class DeviceControls {
     clearTimeout(this.limit)
   }
 
-  invalidate(notice = '') {
-    this.commandUnconfirmed.set(false)
+  invalidate(notice = this.message()) {
     this.lastLocal.set(false)
     this.localVerified = false
     this.stop()
@@ -640,7 +641,7 @@ export class DeviceControls {
     if (this.revision === undefined || this.revision === revision || !this.current()) return
     this.revision = undefined
     this.giveUp(true)
-    this.invalidate(this.message())
+    this.invalidate()
     this.reload()
   }
 
@@ -701,9 +702,18 @@ export class DeviceControls {
 
   visible(manual = false) {
     this.shown = true
+    this.once = false
     if (manual) return this.refresh('manual')
     if (!this.pending() && (this.unread || this.remaining() <= 0)) this.refresh()
     else this.advance()
+  }
+
+  // Hide the card again as soon as this read settles, before it can renew.
+  readOnce() {
+    if (this.working()) return
+    this.shown = this.once = true
+    this.refresh('manual')
+    if (!this.working()) this.hidden()
   }
 
   // Keep an uncertain outcome and name any dropped choices. The next
@@ -715,7 +725,7 @@ export class DeviceControls {
     if (unsent.length) this.message.set(this.unsent(unsent))
     if (this.pending() && this.operating())
       this.interrupted = { notice: this.message(), later: !!unsent.length, hidden: true }
-    this.shown = false
+    this.shown = this.once = false
     this.stop()
   }
 
@@ -901,7 +911,7 @@ export class DeviceControls {
       {
         priority: confirm || manual ? 'interactive' : background ? 'background' : 'visible',
         dropped: settle,
-        after: () => this.advance(),
+        after: () => (this.once ? this.hidden() : this.advance()),
       }
     )
     if (cancel) {
