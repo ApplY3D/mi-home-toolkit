@@ -587,11 +587,19 @@ impl<'a, T: HttpTransport> Login<'a, T> {
     }
 }
 
+#[derive(Debug)]
+struct UnavailableStatus(&'static str, u16);
+
+impl std::fmt::Display for UnavailableStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: HTTP {}", self.0, self.1)
+    }
+}
+
 // Preserve retryability when an intermediary or a rate limit interrupts STS.
-fn check_availability(response: &HttpResponse, stage: &str) -> Result<()> {
+fn check_availability(response: &HttpResponse, stage: &'static str) -> Result<()> {
     if matches!(response.status, 408 | 429 | 500..=599) {
-        return Err(TransportError::Response)
-            .with_context(|| format!("{stage}: HTTP {}", response.status));
+        return Err(TransportError::Response).context(UnavailableStatus(stage, response.status));
     }
     Ok(())
 }
@@ -650,8 +658,18 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
         check_availability(&response, "Renewal")?;
         // A proxy or captive portal may return HTML with HTTP 200. It tells
         // us nothing about whether the account credential was accepted.
-        ensure!(response.is_success(), "Renewal: HTTP {}", response.status);
+        if !response.is_success() {
+            return Err(TransportError::Response.into());
+        }
         let data = json(&response, "Renewal").map_err(|_| TransportError::Response)?;
+        if data.get("code").is_none_or(|code| code == 0)
+            && allows_silent_login(&data)
+            && ["userId", "location", "ssecurity"]
+                .iter()
+                .all(|key| data.get(key).is_none())
+        {
+            return Err(TransportError::Response.into());
+        }
         ensure!(
             data.get("code").is_none_or(|code| code == 0) && allows_silent_login(&data),
             "Interactive sign-in required"

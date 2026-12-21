@@ -11,7 +11,7 @@ import type { Answer, Attempt, Prompt, QrProgress } from './platform/types'
 export type { Prompt } from './platform/types'
 
 const saveWarning =
-  'Signed in, but saved accounts could not be updated. Check your system credential store.'
+  'Signed in, but saved accounts could not be updated. Check the saved account list and system credential store.'
 
 export type Session = {
   id: number
@@ -110,7 +110,7 @@ export class AuthService {
     if (startup.session) this.prepareCatalog()
     if (startup.warning) {
       this.notice.set(
-        'Could not load saved accounts. You can still sign in with a password.'
+        'Could not load saved accounts. Check the account list file and its permissions, then restart. You can still sign in without saving.'
       )
     }
     this.countries.set(await command<[string, string][]>('get_countries'))

@@ -209,7 +209,7 @@ test('direct login, scoped cookies, signed inventory, individual refresh and RPC
   assert.equal(exchange.overrides.Cookie, undefined)
 
   const [{rowRef, ...row}] = await invoke('get_devices', { sessionId: 1 })
-  const { bssid, rssi, ...expected } = bulb
+  const { bssid, ssid, rssi, ...expected } = bulb
   assert.deepEqual(row, expected)
   const [current] = await invoke('get_device', {sessionId: session.id, did: bulb.did})
   assert.notEqual(current.rowRef, rowRef)

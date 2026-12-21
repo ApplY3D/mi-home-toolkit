@@ -293,7 +293,10 @@ async fn failures_at_each_exchange_leave_old_credentials_untouched_and_never_rec
             vec![ok().set_cookie("deviceId=android_other; Path=/")],
             SignIn,
         ),
-        (vec![response(403, "")], SignIn),
+        (vec![response(403, "")], RetryLater),
+        (vec![response(302, "redirect")], RetryLater),
+        (vec![response(407, "intermediary")], RetryLater),
+        (vec![response(200, "{}")], RetryLater),
         (vec![ok(), response(200, "{}")], RetryLater),
         (
             vec![ok(), response(200, "<html>Network login</html>")],

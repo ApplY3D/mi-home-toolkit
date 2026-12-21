@@ -198,7 +198,13 @@ impl<T: HttpTransport> Login<'_, T> {
                 }
                 Err(e)
                     if retries < 2
-                        && matches!(e.downcast_ref(), Some(TransportError::Connection)) =>
+                        && (matches!(
+                            e.downcast_ref(),
+                            Some(TransportError::Connection | TransportError::Request)
+                        ) || matches!(
+                            e.downcast_ref(),
+                            Some(super::UnavailableStatus(_, 408 | 502..=504))
+                        )) =>
                 {
                     retries += 1;
                 }

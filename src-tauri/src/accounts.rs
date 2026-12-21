@@ -60,7 +60,7 @@ impl Backend for DesktopStore {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Index::default()),
             Err(_) => return Err(()),
         };
-        // Consume the startup choice once. Only a verified sign-in can rearm it.
+        // Consume the startup choice once. A completed transient failure can rearm it.
         let path = dir.join("auto-sign-in");
         let selected = match fs::read(&path) {
             Ok(bytes) => {
