@@ -21,6 +21,8 @@ pnpm build:browser
 ```
 
 The first command starts the web app. Neither command supplies the proxy.
+This project has no verified proxy distribution to recommend. Check the
+contract below with synthetic data before using a proxy you control.
 Sign-in and cloud requests require a trusted proxy at `http://localhost:1304`.
 It handles credentials, cookies and device data. Restrict access to the local
 machine and trusted app origin. Sessions stay in memory. The browser receives

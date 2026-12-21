@@ -25,10 +25,10 @@ not give a reading priority over a complete setting.
 In **LAN only**, expanding **Device info → Reported values** on a
 device with a verified local report requests the remaining readable non-text
 properties in sequence, up to six per request. These extra readings are
-retains the time and extra readings for the same device and property plan. Refresh with the list open to load
-them again. Automatic checks and write verification keep the same budget.
 read-only. The app skips a failed batch and stops after two consecutive
 failures or when you close the list. A regular status check
+retains the time and extra readings for the same device and property plan.
+Refresh with the list open to load them again. Automatic checks and write verification keep the same budget.
 
 [Plan::issue and Fields::complete](../src-tauri/miio/src/miot/readings/local.rs)
 can keep independent controls in **LAN only** when fields without a display hint
@@ -71,8 +71,12 @@ defaults to 15 per request.
 ## Cloud reads and concurrency
 
 - [read_properties and property_rows](../src-tauri/miio/src/miot/readings.rs)
-  take the first 70 eligible fields in specification order, up to five
-  sequential batches of 14 per device. The 256 KiB response cap and 56-row
+  select up to 70 eligible fields and request them in specification order,
+  in up to five sequential batches of 14 per device. On larger individual
+  devices the plan prioritizes controls together with their prerequisites.
+  An explicit property error can leave independent settings available.
+  Missing rows and malformed replies cannot grant generic controls.
+  The 256 KiB response cap and 56-row
   decoder guard bound untrusted input. They do not increase the request
   budget. A failed later batch leaves earlier values read-only.
 - [Homebridge MIoT](https://github.com/merdok/homebridge-miot/blob/e2be59240bb510b2a5341190a31f6781c2744a5e/lib/protocol/MiotDevice.js#L10-L11) also defaults to 14 and
@@ -147,8 +151,11 @@ on cloud reports and require [panel confirmation](../src/app/card/device-actions
 They do not change Auto routing. An empty input list alone cannot establish
 what a command does.
 
-[Raw commands](../src-tauri/src/state/local.rs) use the selected route
-and the exact online inventory row. A raw method can bypass the limits of
+[Raw commands](../src-tauri/src/state/local.rs) require the exact online
+inventory row. On desktop the app chooses the route from the last status
+check. An active local report selects LAN for an eligible device. Otherwise
+Auto uses Xiaomi Cloud and LAN only requires another local check. Check
+the route in the dialog before each send. A raw method can bypass the limits of
 the ordinary setting controls. A command invalidates their grants.
 On desktop a local command needs an owned, eligible device with a verified
 local report less than five minutes old. The [LAN exchange](../src-tauri/src/lan/miot.rs)
@@ -167,7 +174,7 @@ stop a pending command.
 [Xiaomi Home’s fallback](https://github.com/XiaoMi/ha_xiaomi_home/blob/75b3acb6325a3a8d295688b13904737d6738a6a5/custom_components/xiaomi_home/miot/miot_device.py#L686-L709) also maps unclaimed
 properties by type, including writable strings. The toolkit uses switches,
 lists and ranges. Like [Home Assistant Core](https://github.com/home-assistant/core/blob/9626cde196b681b4ec4a402eb81037d09a9c675d/homeassistant/components/select/entity.py#L86-L106),
-it checks membership before sending a selection. [PropertyControlComponent](../src/app/card/property-control.component.ts)
+it checks membership before sending a selection. [numberMode](../src/app/card/device-view.ts)
 uses [Home Assistant’s auto-mode cutoff](https://github.com/home-assistant/frontend/blob/5226d145023210d2ddc772f568b1e5b971123a32/src/data/number.ts#L8-L19)
 of 256 step intervals for nonnegative integer sliders. Denser grids,
 negative ranges and fractional steps use direct entry.
