@@ -43,9 +43,11 @@ test('the production browser bundle starts, signs in and signs out without persi
   // Checked in the background from the first sign-in on, so its place among
   // the signed requests is not fixed.
   let registryChecks = 0
+  let loads = 0
   window.fetch = async (input) => {
     const url = new URL(input, location.href)
     if (url.origin === location.origin) {
+      if (url.pathname.endsWith('.wasm') && ++loads === 1) throw new Error('Offline')
       const bytes = await readFile(new URL(url.pathname.slice(1), build))
       const type = url.pathname.endsWith('.wasm') ? 'application/wasm' : 'image/svg+xml'
       return new Response(bytes, { headers: { 'content-type': type } })
@@ -79,7 +81,12 @@ test('the production browser bundle starts, signs in and signs out without persi
   await import(new URL(entry, build))
   const ready = () =>
     location.pathname === '/login' && document.querySelector('select option[value="cn"]')
+  await waitFor(() => document.body.textContent.includes('Could not load the browser app'))
+  assert.equal(loads, 1)
+  assert.equal(requests.length, 0)
+  document.querySelector('app-root button').click()
   await waitFor(ready)
+  assert.equal(loads, 2)
   assert.equal(location.pathname, '/login')
   assert.equal(document.documentElement.dataset.theme, 'light')
   const setup = () => document.querySelector('input[aria-describedby="setup-tip"]')

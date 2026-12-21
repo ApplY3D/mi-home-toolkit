@@ -441,6 +441,7 @@ test('only explicit expiry clears the session and failed writes are never replay
   const write = (params) => invoke('call_device', { sessionId, raw, method: 'write', params })
   await rejects(write('{'), 'InvalidParams')
   await rejects(invoke('call_device', { sessionId, raw, method: '  ' }), 'InvalidParams')
+  await rejects(invoke('call_device', { sessionId, raw, method: 'write', commandId: '' }), 'InvalidParams')
   await rejects(write(), 'RawRejected')
   await rejects(write(), 'RequestFailed')
   await rejects(write(), 'RequestFailed')
