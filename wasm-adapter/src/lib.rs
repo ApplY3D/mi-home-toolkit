@@ -551,7 +551,10 @@ impl Browser {
                     .map(serde_json::from_str)
                     .transpose()
                     .map_err(|_| InvalidParams)?;
-                if method.trim().is_empty() || route.is_some_and(|name| name != "Cloud") {
+                if method.trim().is_empty()
+                    || command_id.as_deref() == Some("")
+                    || route.is_some_and(|name| name != "Cloud")
+                {
                     return Err(InvalidParams);
                 }
                 let operation = async {
