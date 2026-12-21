@@ -73,11 +73,14 @@ type Key<'a> = (&'a str, &'a str);
 
 // The light service and its target properties carry the device's 0000C802
 // suffix. Delta, duration and action URNs do not. No arbitrary extensions.
-fn component<'a>(urn: &'a str, owner: &str) -> Option<Key<'a>> {
+fn component<'a>(urn: &'a str, owner: &str, pinned: bool) -> Option<Key<'a>> {
     let mut parts = urn.strip_prefix("urn:miot-spec-v2:")?.split(':');
     parts.next()?;
     let key = (parts.next()?, parts.next()?);
-    (parts.next()? == owner && parts.next()? == "1" && parts.next().is_none()).then_some(key)
+    (parts.next()? == owner
+        && parts.next().is_some_and(|v| pinned || v == "1")
+        && parts.next().is_none())
+    .then_some(key)
 }
 
 fn signature(
@@ -99,8 +102,8 @@ fn signature(
         None => (s.urn.as_str(), ""),
         _ => return None,
     };
-    let service = component(service_urn, owner)?;
-    let action = component(&a.urn, owner)?;
+    let service = component(service_urn, owner, pinned)?;
+    let action = component(&a.urn, owner, pinned)?;
     let ids = a.inputs.as_deref()?;
     if !a.outputs.as_deref()?.is_empty() {
         return None;
@@ -116,7 +119,7 @@ fn signature(
             "color-temperature" => ("0000000F", "uint16", "kelvin", 2700, 5700, suffix),
             _ => return None,
         };
-        let key = component(p.urn.strip_suffix(extension)?, owner)?;
+        let key = component(p.urn.strip_suffix(extension)?, owner, pinned)?;
         if key != (name, code)
             || p.format != format
             || p.unit.as_deref()? != unit
@@ -165,7 +168,7 @@ fn signature(
         (("play-control", "0000781D"), ("seek", "0000280A"), &[id]) => {
             // xgimi2.g0095 publishes a signed seek offset in seconds.
             let p = s.properties.iter().find(|p| p.iid == id)?;
-            let key = component(&p.urn, owner)?;
+            let key = component(&p.urn, owner, pinned)?;
             let unit = p.unit.as_deref()?;
             if key != ("seek-time", "00000042")
                 || policy::distinct_property(s, p, key)? != "seek time"
@@ -239,7 +242,9 @@ fn signature(
         return None;
     }
     let label = policy::label(&a.label)?;
-    if policy::distinct_service(spec, s, service)? != service.0.replace('-', " ")
+    let name = policy::distinct_service(spec, s, service)?;
+    if (name != service.0.replace('-', " ")
+        && !(pinned && service.0 == "light" && name.starts_with("light ")))
         || label != action.0.replace('-', " ")
         || s.actions.iter().any(|other| {
             other.iid != a.iid

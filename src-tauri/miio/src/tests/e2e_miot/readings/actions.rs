@@ -796,6 +796,23 @@ async fn generic(spec: &Value, pinned: bool) -> (Client, Catalog, ReadTarget) {
 }
 
 #[tokio::test]
+async fn pinned_actions_accept_new_component_versions_with_the_same_signature() {
+    let mut spec: Value =
+        serde_json::from_str(&include_str!("generic-actions.json").replace(":1\"", ":2\""))
+            .unwrap();
+    spec["services"][1]["description"] = json!("Light Auxiliary");
+    let (mi, catalog, t) = generic(&spec, true).await;
+    let data = mi
+        .read_properties(&catalog, "ru", &t, false, || true)
+        .await
+        .unwrap();
+    let view = serde_json::to_value(data).unwrap();
+    assert_eq!(view["unavailableActions"], 1);
+    assert_eq!(view["services"][1]["label"], "Light Auxiliary");
+    mi.transport.finish();
+}
+
+#[tokio::test]
 async fn generic_actions_bind_the_service_and_ordered_inputs_of_the_pinned_release() {
     let spec: Value = serde_json::from_str(include_str!("generic-actions.json")).unwrap();
     for (siid, aiid, args, expected) in [
