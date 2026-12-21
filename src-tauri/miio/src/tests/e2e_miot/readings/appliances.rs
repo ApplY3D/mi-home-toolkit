@@ -547,7 +547,13 @@ async fn local_settings_keep_their_late_peers_and_existing_readings() {
     let mut spec = settings();
     let mut numbers: Value = serde_json::from_str(include_str!("numbers.json")).unwrap();
     // Compete with low-IID diagnostics, a measurement and a read-only detail.
-    let counters = (1..=18).map(|i| diagnostic(i, "uint8")).collect::<Vec<_>>();
+    let counters = (1..=18)
+        .map(|i| {
+            let mut counter = diagnostic(i, "uint8");
+            counter["value-range"] = json!([0, 100, 1]);
+            counter
+        })
+        .collect::<Vec<_>>();
     spec["services"].as_array_mut().unwrap().extend([
         numbers["services"][1].take(),
         numbers["services"][2].take(),
@@ -567,6 +573,11 @@ async fn local_settings_keep_their_late_peers_and_existing_readings() {
     let mut expected = None;
     for _ in 0..2 {
         let (mi, catalog, t) = fixture(&spec).await;
+        // Auto must keep the cloud route when the ranged counters would be omitted.
+        assert!(catalog
+            .local_plan(&mi.transport, &t, false, false)
+            .await
+            .is_none());
         let plan = catalog
             .local_plan(&mi.transport, &t, false, true)
             .await
@@ -711,6 +722,17 @@ async fn one_unsupported_local_peer_only_allows_independent_changes() {
         assert!(fresh(&bad).is_none(), "{case}");
         let (read, _) = plan.issue(&catalog, &t, decode(&bad)).unwrap();
         let read = serde_json::to_value(read).unwrap();
+        if case == "two" {
+            assert!(read.get("batchFailed").is_none());
+            assert_eq!(
+                read["services"][0]["properties"][0]["control"]["setting"],
+                true
+            );
+            assert!(read["services"][1]["properties"][0]
+                .get("control")
+                .is_none());
+            continue;
+        }
         assert_eq!(read["batchFailed"], true, "{case}");
         assert!(!read.to_string().contains("ticket"), "{case}");
         if case == "mixed" {
@@ -1749,6 +1771,10 @@ async fn only_a_keyed_property_error_can_leave_unrelated_settings_writable() {
         assert!(view[1]["properties"][0].get("control").is_none());
         assert_eq!(view[0]["properties"][0]["control"]["setting"], true);
     }
+    rows[0] = json!({"did":"d1","siid":71,"piid":29,"code":-4004});
+    let partial = report(&mi, &catalog, &t, &rows).await;
+    assert_eq!(partial[0]["properties"][0]["control"]["setting"], true);
+    assert_eq!(partial[1]["properties"][1]["state"]["kind"], "Unavailable");
     rows[0] = failed;
     let view = report(&mi, &catalog, &t, &rows).await;
     let props = &view[1]["properties"];

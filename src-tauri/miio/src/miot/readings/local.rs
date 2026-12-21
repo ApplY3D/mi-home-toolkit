@@ -65,19 +65,12 @@ struct Fields {
     keys: Vec<Key>,
     omitted: usize,
     text: usize,
-    unsupported: Option<Key>,
+    unsupported: BTreeSet<Key>,
 }
 
 impl Fields {
     fn select(spec: &Specification, target: &ReadTarget, only: bool) -> Result<Self, Skip> {
         const LIMIT: usize = MAX_BATCHES * BATCH_SIZE;
-        fn reserve(selected: &mut BTreeSet<Key>, mut group: Vec<Key>) {
-            group.retain(|key| !selected.contains(key));
-            if selected.len() + group.len() <= LIMIT {
-                selected.extend(group);
-            }
-        }
-
         let mut plan = read_plan(spec, false);
         let total = plan.len();
         if total == 0 {
@@ -94,88 +87,23 @@ impl Fields {
         }
 
         plan.sort_unstable_by_key(|(s, p)| (s.iid, p.iid));
-        let mut selected = BTreeSet::new();
-        if plan.len() > LIMIT {
-            let mut settings = Vec::new();
-            // Reserve a whole setting and its trusted evidence together.
-            // An incomplete group may still supply read-only values below.
-            for &(s, p) in &plan {
-                if selected.len() == LIMIT {
-                    break;
-                }
-                let Some(cap) = policy::domain(spec, target, s.iid, p.iid) else {
-                    continue;
-                };
-                let Some(peers) = cap.prerequisites(spec, s, true) else {
-                    continue;
-                };
-                let mut group = vec![(s.iid, p.iid)];
-                group.extend(peers.iter().map(|peer| (s.iid, peer.property.iid)));
-                if cap.role == policy::Role::Setting {
-                    settings.push(group);
-                    continue;
-                }
-                reserve(&mut selected, group);
-            }
-            // Stable sort retains the IID order within each priority.
-            plan.sort_by_cached_key(|(s, p)| match display_hint(spec, s, p) {
-                Some("AirTemperature" | "Humidity" | "Battery" | "Measurement") => 0,
-                Some(_) => 1,
-                None => 2,
-            });
-
-            // Keep existing hints, potential detail rows and complete settings.
-            // Only replace unclassified slots in the original bounded plan.
-            let mut original = selected.clone();
-            for &(s, p) in &plan {
-                if original.len() == LIMIT {
-                    break;
-                }
-                let key = (s.iid, p.iid);
-                original.insert(key);
-                if display_hint(spec, s, p).is_some()
-                    || p.format == "bool"
-                    || !p.values.is_empty()
-                    || p.unit.as_deref().is_some_and(|unit| unit != "none")
-                    || p.range.as_ref().is_some_and(|[min, max, step]| {
-                        // A unitless whole uint32 word supplies no scale
-                        // (see policy::setting). Keep narrower telemetry.
-                        !(p.format == "uint32"
-                            && matches!(min.as_u64(), Some(0 | 1))
-                            && max.as_u64() == Some(u32::MAX.into())
-                            && step.as_u64() == Some(1))
-                    })
-                {
-                    selected.insert(key);
-                }
-            }
-            settings.sort_by_key(|group| !group.iter().all(|key| original.contains(key)));
-            for group in settings {
-                reserve(&mut selected, group);
-            }
-        }
-        for (s, p) in plan {
-            if selected.len() == LIMIT {
-                break;
-            }
-            selected.insert((s.iid, p.iid));
-        }
+        let selected = bounded_keys(spec, target, &mut plan, LIMIT, true);
         Ok(Self {
             target: target.clone(),
             omitted: total - selected.len(),
             text,
-            unsupported: None,
+            unsupported: BTreeSet::new(),
             keys: selected.into_iter().collect(),
         })
     }
 
     // A fresh preflight and readback still require the full key set.
-    // Only the same explicitly unsupported field may remain unsupported.
+    // Only the same explicitly unsupported keys may remain unsupported.
     fn complete(&self, services: &[ReadingService]) -> bool {
         services.iter().all(|s| {
             s.properties.iter().all(|r| {
                 matches!(r.state, ReadingState::Value { .. })
-                    || (self.unsupported == Some((s.siid, r.piid))
+                    || (self.unsupported.contains(&(s.siid, r.piid))
                         && matches!(r.state, ReadingState::Unsupported))
             })
         })
@@ -355,18 +283,19 @@ impl Plan {
         }
         let wall = catalog.wall_time()?;
         let mut fields = self.fields.clone();
-        // Accept at most one explicit failure outside appliance state.
+        // Track explicit unsupported replies outside appliance state by exact key.
         // Every target and peer still needs a value, including unhinted
         // power, mode and mute. Retire the exception on a full readback.
         fields.unsupported = services
             .iter()
-            .find_map(|s| {
+            .flat_map(|s| {
                 s.properties
                     .iter()
-                    .find(|r| r.hint.is_none() && matches!(r.state, ReadingState::Unsupported))
+                    .filter(|r| r.hint.is_none() && matches!(r.state, ReadingState::Unsupported))
                     .map(|r| (s.siid, r.piid))
             })
-            .filter(|&key| self.allow_partial || self.fields.unsupported == Some(key));
+            .filter(|key| self.allow_partial || self.fields.unsupported.contains(key))
+            .collect();
         let batch_failed = !fields.complete(&services);
         let snapshot = if batch_failed {
             if !self.allow_partial {

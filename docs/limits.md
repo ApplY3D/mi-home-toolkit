@@ -19,7 +19,8 @@ properties. The last batch can be shorter.
 keeps **Auto** on cloud for omitted readings, specialized actions or
 supplemental light controls. **LAN only** can select a subset. It tries
 to fit settings together with their prerequisites, preserving typed
-readings ahead of raw diagnostics.
+readings ahead of raw diagnostics. A unitless numeric range alone does
+not give a reading priority over a complete setting.
 
 In **LAN only**, expanding **Device info → Reported values** on a
 device with a verified local report requests the remaining readable non-text
@@ -30,10 +31,10 @@ read-only. The app skips a failed batch and stops after two consecutive
 failures or when you close the list. A regular status check
 
 [Plan::issue and Fields::complete](../src-tauri/miio/src/miot/readings/local.rs)
-can keep independent controls in **LAN only** when exactly one field
-without a display hint explicitly returns Unsupported. All other requested
+can keep independent controls in **LAN only** when fields without a display hint
+explicitly return Unsupported. All other requested
 keys must return valid values. A missing row prevents grants. The failed
-field and controls that depend on it stay disabled. Only that same field
+field and controls that depend on it stay disabled. Only those same keys
 may still be unsupported at preflight. [Hub::write_property](../src-tauri/src/lan/miot.rs)
 reads the selected fields again before sending and checks them afterward.
 The [three-batch test](../src-tauri/src/state/tests/local/properties.rs)
