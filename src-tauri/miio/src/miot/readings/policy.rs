@@ -252,23 +252,30 @@ impl Capability<'_> {
             // unreadable declaration blocks the dependent adjustment.
             let on = ("on", "00000006");
             let mode = ("mode", "00000008");
+            // A power switch is itself a prerequisite, never an adjustment.
+            // Its own value is always part of the write preflight.
+            if standard(&self.property.urn, spec) == Some(on) {
+                return Some(peers);
+            }
             for key in [on, ("mute", "00000040"), mode] {
                 if collides(&self.property.urn, key) {
                     continue;
                 }
                 if let Some(p) = service.properties.iter().find(|p| collides(&p.urn, key)) {
-                    if standard(&p.urn, spec)? != key {
+                    let namespace = service.urn.split(':').nth(1)?;
+                    let identity = component(&p.urn, spec, namespace)?;
+                    if identity.0 != key.0 || (namespace == STANDARD && identity != key) {
                         return None;
                     }
-                    let domain = if owns(spec, service, p) {
+                    let domain = if namespace == STANDARD && owns(spec, service, p) {
                         // Specialized capabilities already require a unique, readable property.
-                        capability(spec, service, p)?.domain
+                        peer_capability(spec, service, p)?.domain
                     } else {
                         if !p.access.iter().any(|a| a == "read") {
                             return None;
                         }
-                        distinct_property(service, p, key)?;
-                        let (name, _) = standard(&service.urn, spec)?;
+                        distinct_property(service, p, identity)?;
+                        let (name, _) = component(&service.urn, spec, namespace)?;
                         typed_domain(service, p, name, key, Panel::Peer)?
                     };
                     if !matches!(
@@ -300,7 +307,7 @@ impl Capability<'_> {
             && !collides(&self.property.urn, mode)
         {
             if let Some(p) = find(mode) {
-                peers.push(capability(spec, service, p)?);
+                peers.push(peer_capability(spec, service, p)?);
             }
         }
         Some(peers)
@@ -367,6 +374,35 @@ pub(super) fn relay_reading(
         && p.values.is_empty()
         && distinct_property(s, p, on).is_some())
     .then_some("Relay")
+}
+
+// A single published mode can prove a prerequisite without becoming a selector.
+fn peer_capability<'a>(
+    spec: &Specification,
+    service: &Service,
+    p: &'a Property,
+) -> Option<Capability<'a>> {
+    if p.values.len() != 1 || standard(&p.urn, spec)? != ("mode", "00000008") {
+        return capability(spec, service, p);
+    }
+    let key = standard(&service.urn, spec)?;
+    let role = Role::resolve(spec, key)?;
+    if !matches!(role, Role::Humidifier | Role::Purifier | Role::Fan)
+        || !p.access.iter().any(|a| a == "read")
+        || p.format != "uint8"
+        || service.urn.split(':').nth(7) != p.urn.split(':').nth(7)
+    {
+        return None;
+    }
+    distinct_service(spec, service, key)?;
+    distinct_property(service, p, ("mode", "00000008"))?;
+    let domain = typed_domain(service, p, key.0, ("mode", "00000008"), Panel::Peer)?;
+    Some(Capability {
+        property: p,
+        role,
+        hint: "Mode",
+        domain,
+    })
 }
 
 // Safe measurements can appear on an unfamiliar device. Never promote a
@@ -440,7 +476,6 @@ fn distinct_channels(spec: &Specification) -> bool {
                         | "channel"
                         | "outlet"
                         | "socket"
-                        | "power"
                         | "status"
                         | "开关"
                 )
@@ -490,7 +525,10 @@ fn owns(spec: &Specification, s: &Service, p: &Property) -> bool {
     // The established load and light power checks also reject a conflicting
     // service identity or an unrecognized channel owner.
     if collides(&p.urn, ("on", "00000006"))
-        && (collides(&s.urn, ("switch", "0000780C")) || collides(&s.urn, ("light", "00007802")))
+        && ((collides(&s.urn, ("switch", "0000780C"))
+            && matches!(spec.urn.split(':').nth(3), Some("outlet" | "switch")))
+            || (collides(&s.urn, ("light", "00007802"))
+                && spec.urn.split(':').nth(3) == Some("light")))
     {
         return true;
     }
@@ -615,6 +653,9 @@ pub(super) fn capability<'a>(
                     "on" | "power"
                         | "switch"
                         | "power switch"
+                        | "power switch status"
+                        | "switch on/off"
+                        | "on/off status"
                         | "switch status"
                         | "on/off"
                         | "开关"
@@ -653,7 +694,7 @@ pub(super) fn capability<'a>(
         (Fan | Purifier | Humidifier, ("fan-level", "00000016"), "uint8", "none") => {
             // The standard fan-level property identifies speed. The option
             // text is for display only, and its code need not be an ordinal.
-            ("Speed", scalar(p, 0, 255, caption)?)
+            ("Speed", scalar(p, 0, 255, option_label)?)
         }
         // A humidifier preset can affect the target. Observe it but do not
         // infer permission to switch modes.
@@ -663,7 +704,7 @@ pub(super) fn capability<'a>(
         (Fan | Purifier, ("mode", "00000008"), "uint8", "none") if p.range.is_none() => {
             // As for speed, the standard role identifies the selector.
             // Preserve the published labels, order and codes in any language.
-            ("Mode", choices(p, 0, 255, 2, caption)?)
+            ("Mode", choices(p, 0, 255, 2, option_label)?)
         }
         _ => return None,
     };
@@ -744,17 +785,20 @@ fn panel_identity(
     {
         return None;
     }
-    // A key-mode enum represents button behavior. Never exempt the
-    // service, option labels, arbitrary key fields or continuous values.
+    // Key mode and key tone describe button behavior, not key material.
     let button_mode = property_key.0 == "key-mode"
         && p.unit.as_deref().unwrap_or("none") == "none"
         && p.values.len() >= 2
         && p.range.is_none()
         && matches!(p.format.as_str(), "uint8" | "uint16" | "uint32");
+    let key_tone = property_key.0 == "key-tone"
+        && p.format == "bool"
+        && label(&p.label).is_some_and(|s| matches!(s.as_str(), "key tone" | "key-tone"));
     if !caption(service)
         || !caption(&s.label)
-        || !(button_mode || caption(property_key.0))
-        || !(caption(&p.label)
+        || !(button_mode || key_tone || caption(property_key.0))
+        || !(key_tone
+            || caption(&p.label)
             || button_mode
                 && label(&p.label)
                     .is_some_and(|name| matches!(name.as_str(), "key mode" | "key-mode")))
@@ -803,9 +847,9 @@ fn typed_domain(
                 && unit == "none"
                 && p.values.len() == 1
             {
-                choices(p, 0, limit, 1, caption)?
+                choices(p, 0, limit, 1, option_label)?
             } else {
-                scalar(p, 0, max.min(limit), caption)?
+                scalar(p, 0, max.min(limit), option_label)?
             }
         }
         _ => return None,
@@ -1036,6 +1080,11 @@ fn caption(text: &str) -> bool {
                 .split(|c: char| !c.is_alphanumeric())
                 .any(|word| PRIVATE.contains(&word))
     })
+}
+
+// Option text labels a finite published code, not a device-supplied identifier.
+fn option_label(name: &str) -> bool {
+    !name.contains(['<', '>'])
 }
 
 // A value list remains discrete even with a percentage unit. Preserve its

@@ -446,7 +446,7 @@ async fn fan_mode_zero_and_ranges_are_distinct_from_private_or_ambiguous_choices
         (spec.clone(), true),
         (spec.replace("Natural Wind", "  STRAIGHT  Wind "), false),
         (spec.replace("Natural Wind", " "), false),
-        (spec.replace("Natural Wind", "Token"), false),
+        (spec.replace("Natural Wind", "Token"), true),
         (spec.replace("\"value\":0", "\"value\":2"), false),
         (spec.replace("\"value\":0", "\"value\":256"), false),
         (
@@ -485,7 +485,14 @@ async fn fan_mode_zero_and_ranges_are_distinct_from_private_or_ambiguous_choices
                 &ON.replace("\"piid\":1", "\"piid\":4").replace("true", "0"),
             ));
             let result = write(&mi, &catalog, &change(&view, 2, json!(0))).await;
-            assert_eq!(result["check"]["state"]["choice"], "Natural Wind");
+            assert_eq!(
+                result["check"]["state"]["choice"],
+                if text.contains("Token") {
+                    "Token"
+                } else {
+                    "Natural Wind"
+                }
+            );
             assert_request(
                 &mi,
                 &mi.transport.finish()[5],

@@ -126,13 +126,48 @@ async fn pinned_relays_and_indicator_keep_their_own_ids_and_retire_together() {
 }
 
 #[tokio::test]
+async fn one_published_fan_mode_is_evidence_for_theme_but_not_a_selector() {
+    let mut doc = single_mode();
+    doc["type"] = json!("urn:miot-spec-v2:device:fan:0000A005:example-north:3");
+    doc["services"][1]["type"] = json!("urn:miot-spec-v2:service:fan:00007808");
+    let mut rows = station();
+    for valid in [true, false] {
+        rows[4] = row(71, 43, json!(if valid { 7 } else { 2 }));
+        let (mi, catalog, t) = fixture(&doc).await;
+        let s = report(&mi, &catalog, &t, &rows).await;
+        let props = &s[1]["properties"];
+        assert!(props[0].get("control").is_none());
+        assert_eq!(props[1].get("control").is_some(), valid, "{s}");
+        mi.transport.finish();
+    }
+}
+
+#[tokio::test]
+async fn named_power_and_usb_channels_remain_distinct() {
+    let spec = json!({"type":"urn:miot-spec-v2:device:outlet:0000A002:example-north:2",
+        "services":[channel(8,"Power Switch Status","switch:0000780C"),channel(6,"USB Switch Status","switch:0000780C")]});
+    let (mi, catalog, t) = fixture(&spec).await;
+    let channels = report(
+        &mi,
+        &catalog,
+        &t,
+        &[row(8, 9, json!(true)), row(6, 9, json!(false))],
+    )
+    .await;
+    for s in channels.as_array().unwrap() {
+        assert!(s["properties"][0]["control"]["ticket"].is_string());
+    }
+    mi.transport.finish();
+}
+
+#[tokio::test]
 async fn load_power_requires_the_standard_pair_unique_channel_and_valid_identity() {
     let spec = json!({"type":"urn:miot-spec-v2:device:outlet:0000A002:example-north:2",
         "services":[channel(8,"Socket","switch:0000780C"),channel(6,"Indicator","indicator-light:00007803")]});
     let text = spec.to_string();
     for (doc, allowed) in [
         (text.clone(), true),
-        (text.replace("outlet:0000A002", "heater:0000A01A"), false),
+        (text.replace("outlet:0000A002", "heater:0000A01A"), true),
         (text.replace("switch:0000780C", "switch:0000780D"), false),
         (text.replace("switch:0000780C", "lock:0000780C"), false),
         (text.replace("开关", "Unlock"), false),
@@ -382,7 +417,8 @@ async fn unknown_device_exposes_only_safe_measurements_and_auxiliary_light() {
     assert_eq!(services[1]["properties"][0]["hint"], "Measurement");
     assert!(services[1]["properties"][1].get("hint").is_none());
     assert!(services[1]["properties"][2].get("hint").is_none());
-    assert!(!services.to_string().contains("ticket"));
+    assert_eq!(services[0]["properties"][0]["control"]["setting"], true);
+    assert!(!services[1].to_string().contains("ticket"));
     mi.transport.finish();
 }
 
@@ -1420,7 +1456,6 @@ async fn localized_controls_still_require_safe_distinct_labels_and_exact_domains
 
     for (service, field, path, bad) in [
         (0, 1, "/value-list/1/description", json!(" 静音 ")),
-        (0, 1, "/value-list/1/description", json!("Token")),
         (0, 1, "/value-list/1/description", json!("強\u{200b}風")),
         (0, 1, "/value-list/1/value", json!(17)),
         (
@@ -1429,7 +1464,6 @@ async fn localized_controls_still_require_safe_distinct_labels_and_exact_domains
             "/type",
             json!("urn:miot-spec-v2:property:fan-level:00000016:other:1"),
         ),
-        (0, 2, "/value-list/1/description", json!("Token")),
         (1, 0, "/value-list/1/description", json!("30° ")),
         (1, 0, "/value-list/1/description", json!("30°\u{202e}")),
         (1, 0, "/value-list/1/description", json!("30°\u{0301}")),
@@ -2009,6 +2043,23 @@ fn single_mode() -> Value {
 }
 
 #[tokio::test]
+async fn power_does_not_require_unmute_or_a_known_mode() {
+    let mut spec = single_mode();
+    let props = spec["services"][1]["properties"].as_array_mut().unwrap();
+    let power = props.iter_mut().find(|p| p["iid"] == 6).unwrap();
+    power["access"] = json!(["read", "write"]);
+    let mut values = station();
+    values[4] = row(71, 43, json!(99));
+    let (mi, catalog, t) = fixture(&spec).await;
+    let services = report(&mi, &catalog, &t, &values).await;
+    let fields = services[1]["properties"].as_array().unwrap();
+    let on = fields.iter().find(|p| p["piid"] == 6).unwrap();
+    assert_eq!(on["control"]["setting"], true, "{services}");
+    assert!(fields[1].get("control").is_none());
+    mi.transport.finish();
+}
+
+#[tokio::test]
 async fn singleton_mode_is_read_evidence_only_and_must_still_match() {
     let mut rows = station();
     rows[4] = row(71, 43, json!(7));
@@ -2120,6 +2171,34 @@ fn vendor_station() -> Value {
           {"iid":17,"type":"urn:upstream-spec:property:quiet:00000006:example-north:2",
            "access":["read","write"],"description":"静音提示","format":"bool"}]}
     ]})
+}
+
+#[tokio::test]
+async fn vendor_power_can_prove_a_peer_only_in_its_own_namespace() {
+    for (namespace, on) in [
+        ("upstream-spec", true),
+        ("other-spec", true),
+        ("upstream-spec", false),
+    ] {
+        let mut doc = vendor_settings();
+        doc["services"][0]["properties"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "iid":31,"type":format!("urn:{namespace}:property:on:00000001:example-north:1"),
+                "format":"bool","access":["read"]
+            }));
+        let (mi, catalog, t) = fixture(&doc).await;
+        let mut rows = vendor_rows().to_vec();
+        rows.push(row(83, 31, json!(on)));
+        let result = report(&mi, &catalog, &t, &rows).await;
+        assert_eq!(
+            result[0]["properties"][0].get("control").is_some(),
+            namespace == "upstream-spec" && on,
+            "{result}"
+        );
+        mi.transport.finish();
+    }
 }
 
 #[tokio::test]
@@ -2401,11 +2480,15 @@ async fn key_mode_exempts_only_the_exact_button_enum_from_key_privacy() {
         let (mi, catalog, t) = fixture(&spec).await;
         let services = report(&mi, &catalog, &t, &[row(16, 1, json!(0))]).await;
         let p = &services[0]["properties"][0];
-        if replacement == "other" {
+        if replacement == "other" || replacement == "Key" {
             assert_eq!(p["control"]["domain"]["options"][1]["value"], 1);
             assert_eq!(
                 p["control"]["domain"]["options"][1]["label"],
-                "High Speed Mode"
+                if replacement == "Key" {
+                    "Key"
+                } else {
+                    "High Speed Mode"
+                }
             );
         } else {
             assert!(p.get("control").is_none(), "{path}");
