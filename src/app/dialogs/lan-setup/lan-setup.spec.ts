@@ -228,6 +228,15 @@ describe('LAN setup', () => {
     expect(write).toHaveBeenCalledExactlyOnceWith(lamp('1'), 'Lan', 'fresh', true)
   })
 
+  it('does not poll an already enabled light when the write grant expires', async () => {
+    read.mockResolvedValue(on)
+    open([lamp('1')])
+    await vi.advanceTimersByTimeAsync(310_000)
+    setup.refreshStale()
+    expect(read).toHaveBeenCalledOnce()
+    expect(setup.on()).toHaveLength(1)
+  })
+
   it('renews grants before expiry and drops a light that was turned on elsewhere', async () => {
     open([lamp('1'), lamp('2')])
     await settle()

@@ -2113,6 +2113,7 @@ describe('desktop sign-in and devices', () => {
           ...light,
           did: String(i),
           lanControl: i < count || sibling === 'supported',
+          name: i >= count && sibling === 'unsupported' && revision ? 'Renamed' : light.name,
           rowRef: 'row' + i + revision,
           tokenRef: 'token' + i + revision,
           spec_type: changed && i === 2 && revision ? 'different' : light.spec_type,

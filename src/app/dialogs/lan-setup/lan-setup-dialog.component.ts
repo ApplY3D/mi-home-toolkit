@@ -13,6 +13,7 @@ import {
   viewChild,
 } from '@angular/core'
 import { AuthService } from '../../auth.service'
+import { supportsLan } from '../../card/device-view'
 import { ReadQueue } from '../../card/read-queue'
 import { ChevronComponent, IconComponent } from '../../icon/icon.component'
 import { MiService } from '../../mi.service'
@@ -107,15 +108,20 @@ export class LanSetupDialogComponent {
     computation: ({ devices, revision }, previous): Entry[] => {
       if (!previous || previous.source.revision === revision) return devices
       const original = previous.value
-      if (original.length !== devices.length) return devices
+      const eligible = ({ device }: Entry) => supportsLan(device) && device.isOnline
+      const targets = original.filter(eligible)
+      const current = devices.filter(eligible)
+      if (targets.length !== current.length) return devices
+      const byId = new Map(current.map(({ device }) => [device.did, device]))
       const fields: (keyof Device)[] = [
         'did', 'model', 'spec_type', 'pid', 'parent_id', 'uid', 'mac', 'name', 'isOnline', 'lanControl',
       ]
       // A new card temporarily has no reading. Compare the actual inventory,
       // keeping the original offline exclusions for this opening.
-      const same = original.every(({ device }, i) =>
-        fields.every((key) => device[key] === devices[i].device[key])
-      )
+      const same = targets.every(({ device }) => {
+        const next = byId.get(device.did)
+        return next && fields.every((key) => device[key] === next[key])
+      })
       return same ? original : devices
     },
   })

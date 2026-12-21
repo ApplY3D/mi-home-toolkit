@@ -112,6 +112,8 @@ export function formatBytes(bytes: number) {
                 Choose Auto to use Yeelight LAN control.
               } @else if (yeelight.value() === 'When disabled') {
                 Show the switch only when Yeelight LAN control is off.
+              } @else if (yeelight.value() === 'Always') {
+                Show the switch on the card whenever LAN control is available.
               } @else {
                 The switch stays available in Device info.
               }
@@ -210,7 +212,7 @@ export function formatBytes(bytes: number) {
                 }
               } @else {
                 <a
-                  class="link text-primary"
+                  class="link inline-flex min-h-11 items-center text-primary"
                   [href]="result.url"
                   target="_blank"
                   rel="noopener noreferrer"
@@ -272,7 +274,9 @@ export class SettingsDialogComponent {
     effect(() => {
       if (this.setupOpen()) return
       if (!this.visible()) {
-        if (this.release() === 'current' || this.release() === 'ahead') this.release.set(null)
+        if (typeof this.release() === 'string' && this.release() !== 'checking')
+          this.release.set(null)
+        this.openFailed.set(false)
         this.measurement++
         this.failed.set(false)
         this.size.set(undefined)
