@@ -301,6 +301,24 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
         target: &ReadTarget,
         current: impl Fn() -> bool,
     ) -> anyhow::Result<LanControl> {
+        self.read_lan_control_with_timeout(
+            catalog,
+            country,
+            target,
+            Duration::from_secs(2),
+            current,
+        )
+        .await
+    }
+
+    pub async fn read_lan_control_with_timeout(
+        &self,
+        catalog: &Catalog<impl Store>,
+        country: &str,
+        target: &ReadTarget,
+        timeout: Duration,
+        current: impl Fn() -> bool,
+    ) -> anyhow::Result<LanControl> {
         use LanControl::*;
         let Some((order, true)) = self.inventory.member(country, target) else {
             return Ok(Stale);
@@ -332,12 +350,15 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
         // gestures. Bound only this read, never a mutation or its check.
         let read = self.read_field(country, target, Lan);
         #[cfg(not(target_arch = "wasm32"))]
-        let Ok(reply) = tokio::time::timeout(Duration::from_secs(2), read).await
+        let Ok(reply) = tokio::time::timeout(timeout, read).await
         else {
             return Ok(Unavailable);
         };
         #[cfg(target_arch = "wasm32")]
-        let reply = read.await;
+        let reply = {
+            let _ = timeout;
+            read.await
+        };
         if !current() || self.inventory.member(country, target) != Some((order, true)) {
             return Ok(Stale);
         }

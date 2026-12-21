@@ -959,13 +959,19 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
         &self,
         id: u64,
         target: &ReadTarget,
+        setup: bool,
     ) -> Result<miio::miot::LanControl> {
         self.reads
-            .run(id, &target.did, self.lan_status(id, target))
+            .run(id, &target.did, self.lan_status(id, target, setup))
             .await
             .unwrap_or(Ok(miio::miot::LanControl::Busy))
     }
-    async fn lan_status(&self, id: u64, target: &ReadTarget) -> Result<miio::miot::LanControl> {
+    async fn lan_status(
+        &self,
+        id: u64,
+        target: &ReadTarget,
+        setup: bool,
+    ) -> Result<miio::miot::LanControl> {
         let Some(route) = self.lan.cloud_route() else {
             return Ok(miio::miot::LanControl::Unavailable);
         };
@@ -973,9 +979,13 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
             id,
             async |s| {
                 s.client
-                    .read_lan_control(&self.catalog, &s.info.country, target, || {
-                        self.current_client(id, s, route)
-                    })
+                    .read_lan_control_with_timeout(
+                        &self.catalog,
+                        &s.info.country,
+                        target,
+                        std::time::Duration::from_secs(if setup { 10 } else { 2 }),
+                        || self.current_client(id, s, route),
+                    )
                     .await
             },
             |_, _| Ok(miio::miot::LanControl::Renewed),
