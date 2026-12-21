@@ -21,53 +21,55 @@ type Draft = {
 @Component({
   selector: 'app-device-actions',
   template: `
-    <div
-      class="flex flex-wrap items-center justify-evenly gap-2"
-      [class.rounded-3xl]="playback()"
-      [class.bg-base-200]="playback()"
-      [class.p-1]="playback()"
-    >
-      @for (action of actions(); track action.aiid) {
-        <button
-          #trigger
-          type="button"
-          class="btn"
-          [class.btn-circle]="playback()"
-          [class.bg-base-100]="action.playback === 'play' || action.playback === 'pause'"
-          [class.btn-ghost]="playback()"
-          [class.grow]="!playback()"
-          [attr.title]="action.playback ? action.label : null"
-          [attr.aria-disabled]="blocked() || !!selected()"
-          [attr.aria-expanded]="immediate(action) ? null : selected()?.action === action"
-          (click)="open(action, trigger)"
-        >
-          @if (action.playback; as key) {
-            <svg class="size-5" aria-hidden="true" viewBox="0 0 24 24" fill="currentColor">
-              <path [attr.d]="icons[key]" />
-            </svg>
-            <span class="sr-only">{{ action.label }}</span>
-          } @else if (action.kind === 'Identify') {
-            <svg
-              class="size-5 shrink-0"
-              aria-hidden="true"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="2"
-              viewBox="0 0 24 24"
-            >
-              <circle cx="12" cy="12" r="7" />
-              <path d="M12 2v4m0 12v4M2 12h4m12 0h4" />
-              <circle cx="12" cy="12" r="2" fill="currentColor" />
-            </svg>
-            Locate (may sound)
-          } @else if (action.kind === 'Generic') {
-            {{ service().label }} · {{ action.label }} #{{ service().siid }}.{{ action.aiid }}
-          } @else {
-            {{ action.label }}{{ action.kind === 'Transition' ? ' gradually' : '' }}
-          }
-        </button>
-      }
-    </div>
+    @for (group of groups(); track group.playback) {
+      <div
+        class="flex flex-wrap items-center justify-evenly gap-2"
+        [class.rounded-3xl]="group.playback"
+        [class.bg-base-200]="group.playback"
+        [class.p-1]="group.playback"
+      >
+        @for (action of group.items; track action.aiid) {
+          <button
+            #trigger
+            type="button"
+            class="btn"
+            [class.btn-circle]="group.playback"
+            [class.bg-base-100]="action.playback === 'play' || action.playback === 'pause'"
+            [class.btn-ghost]="group.playback"
+            [class.grow]="!group.playback"
+            [attr.title]="action.playback ? action.label : null"
+            [attr.aria-disabled]="blocked() || !!selected()"
+            [attr.aria-expanded]="immediate(action) ? null : selected()?.action === action"
+            (click)="open(action, trigger)"
+          >
+            @if (action.playback; as key) {
+              <svg class="size-5" aria-hidden="true" viewBox="0 0 24 24" fill="currentColor">
+                <path [attr.d]="icons[key]" />
+              </svg>
+              <span class="sr-only">{{ action.label }}</span>
+            } @else if (action.kind === 'Identify') {
+              <svg
+                class="size-5 shrink-0"
+                aria-hidden="true"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                viewBox="0 0 24 24"
+              >
+                <circle cx="12" cy="12" r="7" />
+                <path d="M12 2v4m0 12v4M2 12h4m12 0h4" />
+                <circle cx="12" cy="12" r="2" fill="currentColor" />
+              </svg>
+              Locate (may sound)
+            } @else if (action.kind === 'Generic') {
+              {{ service().label }} · {{ action.label }} #{{ service().siid }}.{{ action.aiid }}
+            } @else {
+              {{ action.label }}{{ action.kind === 'Transition' ? ' gradually' : '' }}
+            }
+          </button>
+        }
+      </div>
+    }
     @if (selected(); as draft) {
       @let action = draft.action;
       <section #form class="mt-3 space-y-3 rounded-field bg-base-200 p-3">
@@ -128,12 +130,20 @@ export class DeviceActionsComponent {
     pause: 'M5 4h5v16H5zm9 0h5v16h-5z',
     next: 'M16 5h3v14h-3zM5 5v14l11-7z',
   }
-  playback = computed(() => this.service().actions?.every((a) => !!a.playback))
-  actions = computed(() => {
-    const actions = this.service().actions?.filter((action) => action.ticket) ?? []
-    if (!this.playback()) return actions
+  directOnly = input(false)
+  groups = computed(() => {
+    const actions =
+      this.service().actions?.filter(
+        (action) => action.ticket && (!this.directOnly() || immediate(action))
+      ) ?? []
     const rank = (a: ActionControl) => Object.keys(this.icons).indexOf(a.playback!)
-    return [...actions].sort((a, b) => rank(a) - rank(b))
+    return [
+      {
+        playback: true,
+        items: actions.filter((a) => a.playback).sort((a, b) => rank(a) - rank(b)),
+      },
+      { playback: false, items: actions.filter((a) => !a.playback) },
+    ].filter((group) => group.items.length)
   })
   immediate = immediate
   card = input.required<DeviceControls>()

@@ -624,7 +624,7 @@ describe('device cards', () => {
     const { open, settle } = await render(station)
     const panel = await open()
     const switches = panel.querySelectorAll<HTMLButtonElement>('[role=switch]')
-    const labels = ['Vendor · extra service · a #4.1', 'Vendor · custom service · a #5.1']
+    const labels = ['Vendor · Extra service · a #4.1', 'Vendor · Custom service · a #5.1']
     expect(Array.from(switches, (button) => button.textContent.trim())).toEqual(labels)
     expect(Array.from(switches, (button) => button.getAttribute('aria-label'))).toEqual(labels)
     expect(panel.textContent).not.toContain('Apply')
@@ -637,7 +637,7 @@ describe('device cards', () => {
     const report = stationReport('Active', 'list')
     const service = report.services[0]
     service.label = 'custom-router'
-    service.properties[0].label = 'router-led-status'
+    service.properties[0].label = 'router led status'
     service.properties[1].label = 'Wi-Fi Mode'
     service.properties[2].label = 'level-2'
     mi.getReadings.mockResolvedValue(report)
@@ -650,7 +650,7 @@ describe('device cards', () => {
     expect(panel.textContent).toContain('level-2 #71.37')
     const original = fixture.componentInstance.controls()!.reported()!.snapshot.services[0]
     expect(original.label).toBe('custom-router')
-    expect(original.properties[0].label).toBe('router-led-status')
+    expect(original.properties[0].label).toBe('router led status')
   })
 
   it.each(['toggle', 'choice', 'number'])(
@@ -835,6 +835,34 @@ describe('device cards', () => {
     }
   )
 
+  it('uses a full-width inert preview and a pointer Set for a decimal comma', async () => {
+    numericReport(30, 0, 0.1, 'celsius')
+    const { host, fixture, open, button, settle } = await render(station)
+    fixture.componentInstance.order.set([{ key: 'setting-71-41' }])
+    await settle()
+    const input = host.querySelector<HTMLInputElement>('article input[enterkeyhint=done]')!
+    const tile = input.closest('.full')!
+    const set = tile.querySelector<HTMLButtonElement>('button')!
+    input.focus()
+    for (const text of ['1,000', ' 23,4 ']) {
+      input.value = text
+      input.dispatchEvent(new InputEvent('input', { bubbles: true }))
+      await settle()
+      expect(set.dispatchEvent(new PointerEvent('pointerdown', { cancelable: true }))).toBe(false)
+      set.click()
+      if (text === '1,000') expect(mi.setProperty).not.toHaveBeenCalled()
+    }
+    set.click()
+    await settle()
+    expect(mi.setProperty).toHaveBeenCalledExactlyOnceWith(station, 71, 41, 'exact', 23.4)
+    const dialog = await open()
+    button('Edit card').click()
+    await settle()
+    const preview = dialog.querySelector('.layout-pick.full')!
+    expect(preview.textContent).toContain('Set')
+    expect(preview.querySelector('input, button, .level-track')).toBeNull()
+  })
+
   it.each(['stays away', 'comes into view', 'hides', 'fails'])(
     'answers one status request offscreen without automatic reads (card %s)',
     async (outcome) => {
@@ -870,6 +898,37 @@ describe('device cards', () => {
     }
   )
 
+  it('explains an invalid integer and a blocked Set without sending', async () => {
+    const { input, type, fixture, panel, settle } = await dense()
+    type('4')
+    await settle()
+    expect(input.labels![0].textContent).toContain('Check the range and step')
+    expect(input.labels![0].textContent).not.toContain('decimals')
+    const wait = pending()
+    mi.getReadings.mockReturnValueOnce(wait.promise)
+    const card = fixture.componentInstance.controls()!
+    const report = card.readings()
+    card.refresh('manual')
+    await settle()
+    panel.querySelector<HTMLButtonElement>('button[aria-label^="Set "]')!.click()
+    await settle()
+    expect(panel.textContent).toContain('Device busy')
+    wait.resolve(report)
+    await settle()
+    expect(mi.setProperty).not.toHaveBeenCalled()
+  })
+
+  it('handles a decimal origin even with a whole step', async () => {
+    const { input, type, key, settle } = await dense(3.5, 0.5, 1)
+    type('2')
+    await settle()
+    expect(input.labels![0].textContent).toContain('Use a dot')
+    type('2,5')
+    key('Enter')
+    await settle()
+    expect(mi.setProperty).toHaveBeenCalledExactlyOnceWith(station, 71, 41, 'exact', 2.5)
+  })
+
   it('rejects off-grid, rounded and incomplete decimal drafts without snapping', async () => {
     const { input, type, key, settle, fixture } = await dense(0.75, -0.25, 0.5)
     input.focus()
@@ -879,7 +938,7 @@ describe('device cards', () => {
       '0.',
       '0',
       '0.5',
-      '0,75',
+      '0,7,5',
       '75e-2',
       '-0.75',
       '1.25',
@@ -928,6 +987,23 @@ describe('device cards', () => {
     key('Enter')
     await settle()
     expect(mi.setProperty).toHaveBeenCalledExactlyOnceWith(station, 71, 41, 'exact', 25)
+  })
+
+  it('uses the same unit spellings in reports and omits an unverified percent scale', () => {
+    const row = (unit: string, value: number) => ({
+      piid: 4,
+      label: 'Reading',
+      unit,
+      format: 'uint16',
+      state: { kind: 'Value' as const, value, choice: null },
+    })
+    for (const [unit, suffix] of [
+      ['seconds', ' s'],
+      ['arcdegrees', '°'],
+      ['mg/m3', ' mg/m³'],
+    ])
+      expect(format(row(unit, 5))).toBe('5' + suffix)
+    for (const unit of ['percentage', '%']) expect(format(row(unit, 1023), true)).toBe('1023')
   })
 
   it('keeps an explicit seconds scale even at the uint32 maximum', async () => {
@@ -1031,7 +1107,7 @@ describe('device cards', () => {
   it('rejects invalid exact entries and cancels on Escape or a replacement report', async () => {
     const { input, key, type, fixture, panel, settle } = await dense()
     input.focus()
-    for (const text of ['', '-2', '10008', '10', '8.5', '3e2', '9x', ' 3', '9007199254740993']) {
+    for (const text of ['', '-2', '10008', '10', '8.5', '3e2', '9x', '3 3', '9007199254740993']) {
       type(text)
       key('Enter')
       await settle()
@@ -1148,7 +1224,7 @@ describe('device cards', () => {
       '0%',
       '静音',
       'false',
-      'No control',
+      'No control available now',
       '23.399999618530273 °C',
     ])
       expect(text).toContain(expected)
@@ -3614,6 +3690,34 @@ describe('device cards', () => {
       expect(card.message()).toBe('')
     }
   )
+
+  it('keeps sorted playback on a mixed service and confirms Stop only in the panel', async () => {
+    const play = { ...command('Playback', 'Play', 3), playback: 'play' }
+    const next = { ...command('Playback', 'Next', 4), playback: 'next' }
+    const stop = command('Generic', 'Stop', 6)
+    mi.getReadings.mockResolvedValue(actionView(next, stop, play))
+    const { host, open, settle, button } = await render(station)
+    const icons = (el: Element) =>
+      Array.from(el.querySelectorAll('app-device-actions .btn-circle'), (b) =>
+        b.textContent?.trim()
+      )
+    expect(icons(host)).toEqual(['Play', 'Next'])
+    expect(host.querySelector('article')!.textContent).not.toContain('Stop')
+    button('Play').click()
+    await settle()
+    expect(mi.invokeAction).toHaveBeenCalledExactlyOnceWith(station, 4, {
+      action: play,
+      inputs: [],
+    })
+    const panel = await open()
+    expect(icons(panel)).toEqual(['Play', 'Next'])
+    button('Controls · Stop #4.6').click()
+    await settle()
+    expect(mi.invokeAction).toHaveBeenCalledTimes(1)
+    button('Confirm Stop').click()
+    await settle()
+    expect(mi.invokeAction).toHaveBeenLastCalledWith(station, 4, { action: stop, inputs: [] })
+  })
 
   for (const mode of ['Playback', 'Identify']) {
     it(

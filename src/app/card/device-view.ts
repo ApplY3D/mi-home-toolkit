@@ -1,4 +1,4 @@
-import type { ActionControl, Device, LightReading, Reading, Readings } from '../types'
+import type { ActionControl, Control, Device, LightReading, Reading, Readings } from '../types'
 
 export type Field = {
   key: string
@@ -74,6 +74,10 @@ const units = new Map([
   ['ampere', ' A'],
   ['lux', ' lx'],
   ['second', ' s'],
+  ['seconds', ' s'],
+  ['arcdegrees', '°'],
+  ['arcdegress', '°'],
+  ['mg/m3', ' mg/m³'],
   ['minute', ' min'],
   ['minutes', ' min'],
   ['hour', ' h'],
@@ -107,7 +111,7 @@ export function format(row: Reading | LightReading, raw = false) {
   const unit =
     'field' in row
       ? lightUnit(row)
-      : raw && !row.hint && row.unit === 'percentage'
+      : raw && !row.hint && (row.unit === 'percentage' || row.unit === '%')
         ? ''
         : suffix(row.unit)
   if (!raw && ('field' in row ? lights[row.field] === 'Rgb' : row.hint === 'Rgb'))
@@ -219,7 +223,23 @@ export function sleeping(field: Field) {
   return !!field.asleep
 }
 
+export function decimalRange({ min, max, step }: Extract<Control['domain'], { kind: 'Range' }>) {
+  return ![min, max, step].every(Number.isInteger)
+}
+
+// Use a precise editor above the HA auto-mode slider threshold.
+// https://github.com/home-assistant/frontend/blob/5226d145023210d2ddc772f568b1e5b971123a32/src/data/number.ts#L8-L19
+export function numberMode({ row: { control } }: Field) {
+  if (!control?.setting || control.domain.kind !== 'Range') return
+  const { min, max, step } = control.domain
+  // A decimal keypad may omit the minus key.
+  if (min < 0) return 'text'
+  if (decimalRange(control.domain)) return 'decimal'
+  return (max - min) / step > 256 ? 'numeric' : undefined
+}
+
 export function fixedWidth(field: Field) {
+  if (numberMode(field)) return true
   const kind = sleeping(field) && field.hint === 'Rgb' ? 'Rgb' : field.row.control?.domain.kind
   return (
     kind === 'Rgb' ||
@@ -321,7 +341,7 @@ function channelName(snapshot: Snapshot, service: Snapshot['services'][number]) 
 // Match the parser's word breaks for machine names. Keep the original
 // snapshot for Device info, comparisons and writes.
 function settingCaption(label: string) {
-  return /^[a-z]+(?:-[a-z]+)+$/.test(label)
+  return /^[a-z]+(?:[- ][a-z]+)+$/.test(label)
     ? label[0].toUpperCase() + label.slice(1).replaceAll('-', ' ')
     : label
 }
@@ -554,7 +574,9 @@ export function present(device: Device, data: Snapshot, painted: Painted = new M
     return [f]
   })
   const actions = snapshot.services.filter((s) => s.actions?.some((a) => a.ticket))
-  const direct = actions.filter((s) => s.actions?.every(immediate))
+  const direct = actions.filter((s) =>
+    s.actions?.some((action) => action.ticket && immediate(action))
+  )
   if (!facts.length && !switches.length && !automatic.length && !actions.length)
     facts.push(
       ...fields.filter((f) => f.hint === 'Measurement' && f.row.state.kind === 'Value').slice(0, 2)

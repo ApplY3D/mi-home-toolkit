@@ -328,6 +328,7 @@ export type OfflineCheck = { reason?: 'Standby' | 'Cooldown'; retries: number; r
 const localRetryDelay = 90_000
 
 export class DeviceControls {
+  readonly detailsKey = Symbol()
   readonly message = this.notice.message
   readings = signal<Readings | null | undefined>(undefined)
   lan = signal<LanControl | null>(null)
