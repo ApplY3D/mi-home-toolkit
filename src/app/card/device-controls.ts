@@ -1630,7 +1630,9 @@ export class DeviceControls {
     for (const other of section?.fields ?? []) {
       const choice = next.get(other.key)
       const replaced =
-        (hint === 'Power' && value === false) || (modes.has(hint) && modes.has(other.hint))
+        (hint === 'Power' && value === false) ||
+        (modes.has(hint) && modes.has(other.hint)) ||
+        choice?.requires.some((peer) => peer.key === key && peer.value !== value)
       if (choice && replaced) this.withdraw(next, { ...choice, superseded: true })
     }
     const sent = next.get(key)?.sent
@@ -1667,6 +1669,9 @@ export class DeviceControls {
     this.droppedNotice = ''
     this.message.set('')
     this.choices.set(next)
+    // Release any action confirmation displaced by this write. Publish a
+    // held report only after the choice exists so it can be reconciled.
+    this.cancelEdit()
     this.advance()
   }
 

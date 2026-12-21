@@ -3325,6 +3325,36 @@ describe('device cards', () => {
     expect(mi.setLight).toHaveBeenLastCalledWith(lamp, 'Power', 'switch', true)
   })
 
+  it('releases action confirmation when power takes over and accepts the next tap', async () => {
+    const report = (on: boolean) => ({
+      ...available,
+      services: [
+        { ...light, properties: [{ ...power, state: value(on) }] },
+        ...actionView(command('Generic', 'Stop', 6)).services,
+      ],
+    })
+    mi.getReadings.mockResolvedValueOnce(report(true)).mockResolvedValue(report(false))
+    mi.setProperty.mockResolvedValueOnce(matched(false))
+    const { button, find, settle, open, fixture } = await render(station)
+    await open()
+    button('Controls · Stop #4.6').click()
+    await settle()
+    expect(button('Confirm Stop')).toBeTruthy()
+    const togglePower = () => find('dialog [role=switch]')
+    togglePower().click()
+    await settle()
+    const controls = fixture.componentInstance.controls()!
+    await expect.poll(() => controls.pending()).toBe(false)
+    expect(togglePower().getAttribute('aria-checked')).toBe('false')
+    mi.getReadings.mockResolvedValue(report(true))
+    togglePower().click()
+    await settle()
+    await expect
+      .poll(() => mi.setProperty.mock.calls.map((args) => args.at(-1)))
+      .toEqual([false, true])
+    expect(mi.invokeAction).not.toHaveBeenCalled()
+  })
+
   function fanFixture() {
     const fan = { ...bulb, model: 'zhimi.fan.za5', lanControl: false }
     const choice = (labels: string[], start = 0) => ({
@@ -3351,6 +3381,28 @@ describe('device cards', () => {
     mi.getReadings.mockResolvedValue(view(speed))
     return { fan, speed, view }
   }
+
+  it('withdraws a queued speed when its pending mode is reversed', async () => {
+    const { fan } = fanFixture()
+    const first = pending()
+    mi.setProperty.mockReturnValueOnce(first.promise)
+    const { button, settle, fixture } = await render(fan)
+    button('Natural Wind').click()
+    await settle()
+    button('4').click()
+    await settle()
+    const speed = () =>
+      fixture.componentInstance
+        .controls()!
+        .view()!
+        .sections[0].fields.find((field) => field.hint === 'Speed')!.row.state
+    expect(speed()).toMatchObject({ value: 4 })
+    button('Straight Wind').click()
+    await settle()
+    expect(speed()).toMatchObject({ value: 2 })
+    expect(mi.setProperty).toHaveBeenCalledTimes(1)
+    first.resolve(matched(0))
+  })
 
   it('previews the same full-width choice groups and selection without live controls', async () => {
     const { fan } = fanFixture()
