@@ -51,6 +51,7 @@ export class AuthService {
   // False after startup could not read the saved account index.
   private listed = true
   private lastPrompt = 0
+  submittedImage = false
   private setupSession?: number
   private active = signal<Attempt | null>(null)
 
@@ -261,6 +262,7 @@ export class AuthService {
     this.qr.set(null)
     this.notice.set('')
     this.lastPrompt = 0
+    this.submittedImage = false
     this.retry.set(null)
     this.restoring.set(null)
     return attempt
@@ -463,6 +465,7 @@ export class AuthService {
     const attempt = this.active()
     if (!attempt || this.prompt() !== prompt) return
     if (answer.kind === 'Submit' && !answer.code.trim()) return
+    this.submittedImage = prompt.challenge.kind === 'Captcha' && answer.kind === 'Submit'
     this.prompt.set(null)
     return command('answer_challenge', { attempt, promptId: prompt.id, answer }).catch(
       (error: CommandError) => {

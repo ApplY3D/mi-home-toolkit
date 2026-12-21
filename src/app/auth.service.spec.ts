@@ -115,8 +115,12 @@ describe('desktop sign-in and devices', () => {
     const fixture = TestBed.createComponent(LoginPageComponent)
     const page: HTMLElement = fixture.nativeElement
     await fixture.whenStable()
-    fixture.componentInstance.form.setValue(credentials)
+    fixture.componentInstance.form.setValue({ ...credentials, email: '   ' })
     page.querySelector('form')!.requestSubmit()
+    expect(ipc).not.toHaveBeenCalled()
+    fixture.componentInstance.form.controls.email.setValue('  ' + credentials.email + ' ')
+    page.querySelector('form')!.requestSubmit()
+    expect(ipc.mock.calls[0][1]).toMatchObject({ email: credentials.email })
     expect(fixture.componentInstance.form.controls.password.value).toBe('')
     expect(page.querySelector<HTMLInputElement>('[type=password]')!.value).toBe('')
     const { attempt, prompts } = ipc.mock.calls[0][1] as Login
@@ -129,6 +133,7 @@ describe('desktop sign-in and devices', () => {
     prompts.onmessage(captcha)
     await fixture.whenStable()
     expect(page.querySelector('dialog')!.open).toBe(true)
+    expect(page.querySelector('dialog')!.textContent).toContain('3 minutes')
     page.querySelector<HTMLButtonElement>('dialog .btn-link')!.click()
     expect(ipc).toHaveBeenCalledWith('answer_challenge', {
       attempt,
@@ -137,6 +142,7 @@ describe('desktop sign-in and devices', () => {
     })
     prompts.onmessage({ ...captcha, id: 2 })
     await fixture.whenStable()
+    expect(page.textContent).not.toContain('another check')
     const input = page.querySelector<HTMLInputElement>('dialog input')!
     const submit = page.querySelector<HTMLButtonElement>('dialog [type=submit]')!
     expect(submit.disabled).toBe(true)
@@ -158,9 +164,12 @@ describe('desktop sign-in and devices', () => {
       promptId: 2,
       answer: { kind: 'Submit', code: 'abc' },
     })
+    prompts.onmessage({ ...captcha, id: 3 })
+    await fixture.whenStable()
+    expect(page.textContent).toContain('another check')
     prompts.onmessage({
       attempt,
-      id: 3,
+      id: 4,
       challenge: { kind: 'Verification', channel: 'Sms', retry: true },
     })
     prompts.onmessage(captcha)
@@ -181,7 +190,7 @@ describe('desktop sign-in and devices', () => {
     verification.form!.requestSubmit()
     expect(ipc).toHaveBeenCalledTimes(3)
     page.querySelector('dialog')!.dispatchEvent(new Event('cancel', { cancelable: true }))
-    expect(ipc).toHaveBeenCalledWith('cancel_login', { attempt, promptId: 3 })
+    expect(ipc).toHaveBeenCalledWith('cancel_login', { attempt, promptId: 4 })
     login.resolve(first)
     await fixture.whenStable()
     expect(auth.loading()).toBe(false)

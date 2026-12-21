@@ -294,6 +294,7 @@ import { IconComponent } from '../icon/icon.component'
               }
             </h2>
           </div>
+          <p class="secondary">Respond within 3 minutes.</p>
           @if (challenge.kind === 'ChooseDelivery') {
             <div class="sheet-actions">
               <button type="button" class="btn" (click)="auth.cancel(prompt)">
@@ -320,6 +321,9 @@ import { IconComponent } from '../icon/icon.component'
               "
             >
               @if (challenge.kind === 'Captcha') {
+                @if (auth.submittedImage) {
+                  <p role="alert">Xiaomi requested another check. Enter the new image.</p>
+                }
                 <div class="flex flex-wrap items-center gap-2">
                   <img width="125" height="45" [src]="challenge.image" alt="CAPTCHA" />
                   <button
@@ -386,7 +390,7 @@ import { IconComponent } from '../icon/icon.component'
 export class LoginPageComponent implements OnDestroy {
   auth = inject(AuthService)
   form = inject(FormBuilder).nonNullable.group({
-    email: ['', Validators.required],
+    email: ['', [Validators.required, Validators.pattern(/\S/)]],
     password: ['', Validators.required],
     country: ['cn', Validators.required],
     remember: false,
@@ -485,6 +489,7 @@ export class LoginPageComponent implements OnDestroy {
     )
       return
     const credentials = this.form.getRawValue()
+    credentials.email = credentials.email.trim()
     this.form.controls.password.reset()
     this.typed = credentials.password
     return this.auth.login(credentials, this.setupLan, () => this.rejected())
