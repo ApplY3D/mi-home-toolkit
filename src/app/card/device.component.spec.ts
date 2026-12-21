@@ -3290,6 +3290,39 @@ describe('device cards', () => {
     expect(mi.getReadings).toHaveBeenCalledTimes(3)
   })
 
+  it('sends black once for an exact published RGB setting that includes zero', async () => {
+    mi.getReadings.mockResolvedValue({
+      ...available,
+      services: [
+        {
+          siid: 71,
+          label: 'Station',
+          properties: [
+            {
+              ...color,
+              control: {
+                setting: true,
+                ticket: 'exact',
+                domain: { kind: 'Rgb', allowBlack: true },
+              },
+            },
+          ],
+        },
+      ],
+    })
+    const { open, settle } = await render(station)
+    const dialog = await open()
+    expect(dialog.textContent).toContain('Station · Color')
+    const picker = dialog.querySelector<HTMLInputElement>('input[type=color]')!
+    picker.click()
+    picker.value = '#000000'
+    picker.dispatchEvent(new Event('change'))
+    picker.dispatchEvent(new Event('change'))
+    await settle()
+    expect(mi.setProperty).toHaveBeenCalledExactlyOnceWith(station, 71, 4, 'exact', 0)
+    expect(dialog.textContent).not.toContain('other than black')
+  })
+
   it('shows one color5 picker per surface, ignores black and never grants one to color2', async () => {
     const { host, open, settle, replace } = await render()
     const dialog = await open()

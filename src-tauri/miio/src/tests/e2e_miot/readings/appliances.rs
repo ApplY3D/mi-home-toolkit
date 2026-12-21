@@ -467,7 +467,15 @@ async fn display_units_require_a_discrete_list_and_measurements_do_not_gate_them
             &[row(10, 11, json!(2)), row(7, 11, json!(400))],
         )
         .await;
-        assert!(rows[0]["properties"][0].get("control").is_none());
+        let unit = &rows[0]["properties"][0];
+        match bad {
+            "celsius" => assert_eq!(
+                unit["control"]["domain"]["options"][1]["label"],
+                "celsius (9)"
+            ),
+            " " => assert_eq!(unit["control"]["domain"]["options"][1]["label"], "Code 9"),
+            _ => assert!(unit.get("control").is_none()),
+        }
         mi.transport.finish();
     }
 }
@@ -1224,7 +1232,7 @@ async fn signed_and_decimal_details_can_display_more_than_the_editor_accepts() {
         (json!({}), json!(-4.9), true, false),
         (json!({"value-range":[1,1,0.1]}), json!(1), false, false),
         (json!({"unit":"none"}), json!(-4.95), false, false),
-        (json!({"unit":"arcdegress"}), json!(-4.95), false, false),
+        (json!({"unit":"arcdegress"}), json!(-4.95), true, true),
         (json!({"description":"密码"}), json!(-4.95), false, false),
         (
             json!({"type":"urn:vendor-spec:property:temperature:00000020"}),
@@ -1455,7 +1463,6 @@ async fn localized_controls_still_require_safe_distinct_labels_and_exact_domains
     mi.transport.finish();
 
     for (service, field, path, bad) in [
-        (0, 1, "/value-list/1/description", json!(" 静音 ")),
         (0, 1, "/value-list/1/description", json!("強\u{200b}風")),
         (0, 1, "/value-list/1/value", json!(17)),
         (
@@ -1464,7 +1471,6 @@ async fn localized_controls_still_require_safe_distinct_labels_and_exact_domains
             "/type",
             json!("urn:miot-spec-v2:property:fan-level:00000016:other:1"),
         ),
-        (1, 0, "/value-list/1/description", json!("30° ")),
         (1, 0, "/value-list/1/description", json!("30°\u{202e}")),
         (1, 0, "/value-list/1/description", json!("30°\u{0301}")),
         (1, 0, "/value-list/1/description", json!("\u{3164}")),
@@ -1630,7 +1636,7 @@ async fn settings_require_unambiguous_metadata_and_valid_peers() {
         ("theme:00000A20", "theme:00000008"),
         ("theme:00000A20", "chime:00000A20"),
         ("theme:00000A20", "theme:00000A19"),
-        ("亮", "暗"),
+        ("亮", "暗\u{202e}"),
     ] {
         let (mi, catalog, t) =
             fixture(&serde_json::from_str(&spec.replace(from, to)).unwrap()).await;
@@ -2171,6 +2177,61 @@ fn vendor_station() -> Value {
           {"iid":17,"type":"urn:upstream-spec:property:quiet:00000006:example-north:2",
            "access":["read","write"],"description":"静音提示","format":"bool"}]}
     ]})
+}
+
+#[tokio::test]
+async fn published_numeric_domains_preserve_codes_grids_and_color_endpoints() {
+    let mut doc = settings();
+    let cases = [
+        (
+            json!({"format":"int16","value-list":[{"value":-2,"description":"User"},{"value":1,"description":"User"},{"value":0}]}),
+            json!(-2.0),
+            "Choice",
+            json!(-2),
+        ),
+        (
+            json!({"format":"int16","value-range":[-5,5,1]}),
+            json!(-2),
+            "Range",
+            json!(-2),
+        ),
+        (
+            json!({"format":"float","unit":"celsius","value-range":[10,30,0.1]}),
+            json!(23.4_f32 as f64),
+            "Range",
+            json!(23.4),
+        ),
+        (
+            json!({"format":"uint32","unit":"rgb","value-range":[0,16777215,1]}),
+            json!(0),
+            "Rgb",
+            json!(0),
+        ),
+    ];
+    for (patch, value, kind, expected) in cases {
+        let mut p = settings()["services"][1]["properties"][1].take();
+        p.as_object_mut().unwrap().remove("value-list");
+        p.as_object_mut()
+            .unwrap()
+            .extend(patch.as_object().unwrap().clone());
+        doc["services"][1]["properties"][1] = p;
+        let mut rows = station();
+        rows[0] = row(71, 29, value);
+        let (mi, catalog, t) = fixture(&doc).await;
+        let s = report(&mi, &catalog, &t, &rows).await;
+        let field = &s[1]["properties"][1];
+        let domain = &field["control"]["domain"];
+        assert_eq!(field["state"]["value"], expected, "{field}");
+        assert_eq!(domain["kind"], kind, "{field}");
+        if kind == "Choice" {
+            assert_eq!(domain["options"][0]["label"], "User (-2)");
+            assert_eq!(domain["options"][2]["label"], "Code 0");
+        }
+        if kind == "Rgb" {
+            assert_eq!(domain["allowBlack"], true);
+        }
+        mi.transport.finish();
+    }
 }
 
 #[tokio::test]

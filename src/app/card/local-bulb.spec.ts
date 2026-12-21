@@ -1735,6 +1735,25 @@ describe('a bulb that answers at home', () => {
     }
   )
 
+  it('shows qualified labels on sleeping choices without a grant', async () => {
+    const report = fanReport('Active', false, 1, 2)
+    const [power, speed] = report.services[0].properties
+    power.control = { ticket: 'power', domain: { kind: 'Toggle' } }
+    speed.sleepDomain = {
+      kind: 'Choice',
+      options: [1, 2, 3, 4, 5, 6].map((value) => ({ value, label: 'Code ' + value })),
+    }
+    delete speed.control
+    house.getReadings.mockResolvedValue(report)
+    const { host, field, card, advance } = await render(fanDevice)
+    expect(host.querySelector('article')!.textContent).toContain('Code 2')
+    expect(field('Speed').asleep).toBe(true)
+    expect(field('Speed').row.control).toBeUndefined()
+    card().write(field('Speed'), 3)
+    await advance()
+    expect(house.setProperty).not.toHaveBeenCalled()
+  })
+
   it('keeps a passive fan speed tile only with an explicit sleeping domain', async () => {
     const report = fanReport('Active', false, 1, 2)
     const [power, speed] = report.services[0].properties
