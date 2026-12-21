@@ -1071,6 +1071,11 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
         let before = self.inner.lock().unwrap().session(id)?.client.clone();
         let result = match request.await {
             Ok(value) => Ok(value),
+            Err(CommandError::Cancelled)
+                if !Arc::ptr_eq(&before, &self.inner.lock().unwrap().session(id)?.client) =>
+            {
+                Err(CommandError::CommandInterrupted)
+            }
             Err(CommandError::CommandInterrupted) => Err(CommandError::CommandInterrupted),
             Err(error) => return Err(error),
         };

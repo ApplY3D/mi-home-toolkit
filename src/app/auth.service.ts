@@ -1,7 +1,8 @@
-import { computed, DestroyRef, inject, Injectable, signal } from '@angular/core'
+import { computed, DestroyRef, inject, Injectable, signal, type WritableSignal } from '@angular/core'
 import { Router } from '@angular/router'
 import { QueryClient } from '@tanstack/angular-query-experimental'
 import type { Device } from './types'
+import { identity } from './card/read-queue'
 import { Layouts } from './card/layouts'
 import { command, CommandError } from './command'
 import { platform } from './platform/platform'
@@ -67,6 +68,20 @@ export class AuthService {
   prompt = signal<Prompt | null>(null)
   qr = signal<QrProgress | { kind: 'Ready' | 'Loading' | 'Stopped' } | null>(null)
   notice = signal('')
+  // A lost reply belongs to the signed-in device, even across navigation
+  // and replacement inventory rows. Never retain the command or its payload.
+  private warnings = new Map<string, WritableSignal<boolean>>()
+
+  commandWarning(device: Device) {
+    const key = JSON.stringify([identity(device), device.uid, device.mac])
+    let warning = this.warnings.get(key)
+    if (!warning) {
+      warning = signal(false)
+      this.warnings.set(key, warning)
+    }
+    return warning
+  }
+
   // One choice for every account: devices are never reached by the cloud. The
   // backend enforces it. The app starts with it, before it reads any device.
   lanOnly = signal(false)
@@ -191,6 +206,7 @@ export class AuthService {
     this.setupSession = undefined
     if (!sameSignIn) this.layouts.begin(session?.profile ?? null)
     this.session.set(session)
+    this.warnings.clear()
     this.inventory = undefined
     this.listRefreshFailed.set(false)
     this.queries.clear()

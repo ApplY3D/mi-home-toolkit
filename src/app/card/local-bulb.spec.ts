@@ -213,7 +213,7 @@ describe('a bulb that answers at home', () => {
           useFactory: () =>
             Object.assign(house, {
               sessionId: 1,
-              auth: { session, lanOnly: house.lanOnly },
+              auth: { session, commandWarning: () => signal(false), lanOnly: house.lanOnly },
               getDevice: vi.fn(async () => {
                 if (!house.wan) throw Error('offline')
                 return { ...bulb }

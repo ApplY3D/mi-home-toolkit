@@ -44,16 +44,16 @@ export class MiService {
     const request = { ...args, sessionId }
     try {
       const reply = await command<DeviceReply<T>>(name, request)
-      if (!active()) throw new CommandError('Cancelled')
       if (reply.session.id !== sessionId) throw new CommandError('StaleSession')
       if (reply.inventory)
         this.auth.publishInventory(reply.session, reply.inventory, name === 'get_device')
       void this.auth.syncAccount(sessionId, reply.session)
+      if (!active()) throw new CommandError('Cancelled')
       if ('Err' in reply.result) throw new CommandError('CommandInterrupted')
       if (this.auth.session()?.id !== sessionId) throw new CommandError('StaleSession')
       return reply.result.Ok
     } catch (error) {
-      if (active() && error instanceof CommandError && error.kind === 'SessionExpired') {
+      if (error instanceof CommandError && error.kind === 'SessionExpired') {
         await this.auth.expire(sessionId, error)
       }
       throw error

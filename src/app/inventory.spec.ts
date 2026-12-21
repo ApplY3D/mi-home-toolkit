@@ -240,10 +240,14 @@ it('retires an open draft on sibling renewal, ignores a late list and reveals th
   await mi.getDevice(hall.did)
   release(list([desk, hall], 0, 5))
   expect(await late).toEqual([refreshed])
-  await expect.poll(() => dialog.open).toBe(false)
+  await fixture.whenStable()
+  expect(dialog.open).toBe(true)
+  expect(method.readOnly).toBe(true)
   method.form!.requestSubmit()
   await fixture.whenStable()
-  expect(method.value).toBe('')
+  expect(method.value).toBe('get_prop')
+  dialog.close()
+  await fixture.whenStable()
   expect(raw).not.toHaveBeenCalled()
   expect(cards().length).toBe(1)
   reveal.mockReturnValueOnce('synthetic')
@@ -385,8 +389,8 @@ it.each([false, true])(
   }
 )
 
-async function draft() {
-  const mounted = await mount()
+async function draft(lanOnly = false) {
+  const mounted = await mount(lanOnly, lanOnly)
   const { info, click, page } = mounted
   await info()
   await click('Send raw command')
@@ -446,6 +450,7 @@ it('returns to info during a command and keeps the same device locked until sett
   expect(page.querySelector('app-device-details')).not.toBeNull()
   await click('Send raw command')
   expect(dialog.textContent).toContain('Sending…')
+  expect(method.readOnly).toBe(true)
   method.value = 'next'
   method.dispatchEvent(new Event('input'))
   method.form!.requestSubmit()
@@ -483,6 +488,23 @@ it.each([true, false])(
     expect(raw).toHaveBeenCalledTimes(3)
   }
 )
+
+it('keeps an uncertain reply after dismissal and inventory replacement', async () => {
+  const { dialog, method, fixture, raw, full, page } = await draft()
+  let reject!: (error: unknown) => void
+  raw.mockReturnValueOnce(new Promise((_, fail) => (reject = fail)))
+  method.form!.requestSubmit()
+  await fixture.whenStable()
+  dialog.close()
+  reject({ kind: 'RequestFailed' })
+  await fixture.whenStable()
+  expect(page.querySelector('article')?.textContent).toContain('Command unconfirmed')
+  full.mockResolvedValueOnce(list([refreshed, hall], 1, 2))
+  await TestBed.inject(MiService).getDevices()
+  await fixture.whenStable()
+  expect(page.querySelector('article')?.textContent).toContain('Command unconfirmed')
+  expect(raw).toHaveBeenCalledOnce()
+})
 
 it('resumes the original card after native dismissal before a fast command renders', async () => {
   vi.stubGlobal('IntersectionObserver', undefined)
@@ -657,6 +679,7 @@ it('keeps the interruption result and never repeats a raw command after renewal'
   const { dialog, method, raw, fixture, one } = await draft()
   raw.mockResolvedValueOnce({
     ...list([refreshed, { ...hall, rowRef: 'd' }], 1),
+    session: { ...initial, account: 'rotated', revision: 1 },
     result: { Err: { kind: 'CommandInterrupted' } },
   })
   method.form!.requestSubmit()
@@ -686,6 +709,97 @@ it('keeps the interruption result and never repeats a raw command after renewal'
   )
   expect(raw).toHaveBeenCalledTimes(2)
 })
+
+it.each(['Back', 'Refresh status', 'Reset then refresh'])(
+  'keeps LAN recovery after a lost raw reply and a definite failure (%s)',
+  async (recovery) => {
+    vi.stubGlobal('IntersectionObserver', undefined)
+    try {
+      const { dialog, method, fixture, raw, cards, click, read } = await draft(true)
+      raw
+        .mockRejectedValueOnce({ kind: 'RequestFailed' })
+        .mockRejectedValueOnce({ kind: 'RawUnsent' })
+      method.form!.requestSubmit()
+      await fixture.whenStable()
+      expect(dialog.textContent).toContain('Sending again may repeat')
+      method.form!.requestSubmit()
+      await fixture.whenStable()
+      const count = read.mock.calls.length
+      if (recovery === 'Back') {
+        await click('Back')
+        const details = cards()[0].querySelector('app-device-details')!
+        expect(details).not.toBeNull()
+        expect(details.textContent).toContain('Raw command unavailable on LAN')
+        expect(method.value).toBe('')
+      } else {
+        const status = dialog.querySelector('#command-status')!
+        expect(status.textContent).toContain('Refresh status')
+        if (recovery === 'Reset then refresh') {
+          await click('Reset')
+          method.value = 'get_prop'
+          method.dispatchEvent(new Event('input'))
+        }
+        expect(status.textContent).toContain('Sending again may repeat')
+        expect(status.textContent).toContain('LAN unavailable')
+        method.form!.requestSubmit()
+        status.querySelector('button')!.click()
+        await fixture.whenStable()
+        expect(read).toHaveBeenCalledTimes(count + 1)
+        const send = dialog.querySelector<HTMLButtonElement>('[type=submit]')!
+        await expect.poll(() => send.getAttribute('aria-disabled')).toBe('false')
+      }
+      expect(raw).toHaveBeenCalledTimes(2)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  }
+)
+
+it.each([false, true])(
+  'refreshes status once for a card outside the viewport (Reset=%s)',
+  async (reset) => {
+    let leave!: () => void
+    vi.stubGlobal(
+      'IntersectionObserver',
+      class {
+        constructor(private notify: (entries: { isIntersecting: boolean }[]) => void) {}
+        observe(target: Element) {
+          queueMicrotask(() => this.notify([{ isIntersecting: true }]))
+          if (target.textContent.includes('Desk'))
+            leave = () => this.notify([{ isIntersecting: false }])
+        }
+        disconnect() {}
+      }
+    )
+    try {
+      const { dialog, method, fixture, raw, click, read } = await draft(true)
+      leave()
+      raw
+        .mockRejectedValueOnce({ kind: 'RequestFailed' })
+        .mockRejectedValueOnce({ kind: 'RawUnsent' })
+      for (let i = 0; i < 2; i++) {
+        method.form!.requestSubmit()
+        await fixture.whenStable()
+      }
+      const count = read.mock.calls.length
+      if (reset) await click('Reset')
+      await click('Refresh status')
+      expect(read).toHaveBeenCalledTimes(count + 1)
+      expect(read.mock.lastCall![0].target.did).toBe('1')
+      const status = dialog.querySelector('#command-status')!
+      await expect.poll(() => status.textContent).not.toContain('Refresh status')
+      window.dispatchEvent(new Event('focus'))
+      dialog
+        .querySelector<HTMLButtonElement>(reset ? '[aria-label=Close]' : '[title=Back]')!
+        .click()
+      await fixture.whenStable()
+      expect(raw).toHaveBeenCalledTimes(2)
+      if (reset) expect(read).toHaveBeenCalledTimes(count + 1)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  }
+)
 
 it.each([true, false])(
   'keeps the verified route through a delayed status read (LAN only=%s)',
@@ -730,6 +844,11 @@ it.each([true, false])(
       expect(dialog.querySelector('strong')!.textContent).toBe(only ? 'LAN' : 'Xiaomi Cloud')
       expect(dialog.textContent).toContain('· 2 · LAN')
       expect(one).not.toHaveBeenCalled()
+      if (only) {
+        expect(dialog.textContent).toContain('Refresh status')
+        method.form!.requestSubmit()
+        expect(raw).toHaveBeenCalledTimes(2)
+      }
       if (!only) {
         raw.mockResolvedValueOnce({ session: initial, result: { Ok: 2 } })
         method.form!.requestSubmit()

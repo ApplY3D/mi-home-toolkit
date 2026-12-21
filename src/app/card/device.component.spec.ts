@@ -86,7 +86,7 @@ describe('device cards', () => {
   const session = signal<Session>({ id: 1, revision: 0 })
   const mi = {
     sessionId: 1,
-    auth: { session, lanOnly: signal(false) },
+    auth: { session, commandWarning: () => signal(false), lanOnly: signal(false) },
     getReadings: vi.fn(),
     readOmitted: vi.fn(),
     getSpec: vi.fn(),
@@ -832,6 +832,41 @@ describe('device cards', () => {
       await settle()
       expect(mi.setProperty).toHaveBeenCalledExactlyOnceWith(station, 71, 41, 'exact', Number(text))
       expect(mi.invokeAction).not.toHaveBeenCalled()
+    }
+  )
+
+  it.each(['stays away', 'comes into view', 'hides', 'fails'])(
+    'answers one status request offscreen without automatic reads (card %s)',
+    async (outcome) => {
+      const { fixture, show, settle } = await render()
+      const card = fixture.componentInstance.controls()!
+      show(false)
+      vi.useFakeTimers({ toFake: ['Date', 'performance', 'setTimeout', 'clearTimeout'] })
+      mi.getReadings.mockClear()
+      mi.readLanControl.mockClear()
+      const reply = pending()
+      mi.getReadings.mockReturnValueOnce(reply.promise)
+      fixture.componentInstance.retryCommandStatus()
+      fixture.componentInstance.retryCommandStatus()
+      expect(mi.getReadings).toHaveBeenCalledTimes(1)
+      if (outcome === 'comes into view') show()
+      if (outcome === 'hides') card.hidden()
+      reply.resolve(outcome === 'fails' ? null : structuredClone(snapshot))
+      await settle()
+      expect(card.working()).toBe(false)
+      const seen = outcome === 'comes into view'
+      if (outcome === 'stays away') expect(card.readings()?.kind).toBe('Available')
+      await vi.advanceTimersByTimeAsync(10 * 60_000)
+      window.dispatchEvent(new Event('focus'))
+      await settle()
+      if (seen) expect(mi.getReadings.mock.calls.length).toBeGreaterThan(1)
+      else {
+        expect(mi.getReadings).toHaveBeenCalledTimes(1)
+        expect(mi.readLanControl).not.toHaveBeenCalled()
+        show()
+        await settle()
+        expect(mi.getReadings).toHaveBeenCalledTimes(2)
+      }
     }
   )
 

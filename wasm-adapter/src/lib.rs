@@ -574,11 +574,21 @@ impl Browser {
                     .await
                 };
                 match command_id {
-                    Some(key) => self
-                        .waits
-                        .run(session_id.into(), &key, operation)
-                        .await
-                        .unwrap_or(Err(Cancelled)),
+                    Some(key) => {
+                        let before = self.state.borrow().session(session_id)?.client.clone();
+                        if let Some(result) =
+                            self.waits.run(session_id.into(), &key, operation).await
+                        {
+                            return result;
+                        }
+                        let state = self.state.borrow();
+                        let current = state.session(session_id)?;
+                        if Rc::ptr_eq(&before, &current.client) {
+                            Err(Cancelled)
+                        } else {
+                            current.reply::<()>(Err(CommandInterrupted), true)
+                        }
+                    }
                     None => operation.await,
                 }
             }

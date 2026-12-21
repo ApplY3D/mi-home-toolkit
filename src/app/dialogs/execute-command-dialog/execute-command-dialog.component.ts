@@ -31,7 +31,6 @@ import { DialogDirective } from '../dialog.directive'
       (close)="!dialog.open && dismiss()"
     >
       @let waiting = pendingDevices().includes(draft()?.did ?? '');
-      @let busy = waiting && reply()?.status === 'pending';
       <form
         class="modal-box"
         [formGroup]="form"
@@ -65,7 +64,7 @@ import { DialogDirective } from '../dialog.directive'
               <button
                 type="button"
                 class="btn btn-sm min-w-0"
-                [disabled]="busy"
+                [disabled]="waiting"
                 (click)="form.reset(sample); invalidJson.set(false)"
               >
                 <span class="truncate">{{ sample.label }}</span>
@@ -83,7 +82,7 @@ import { DialogDirective } from '../dialog.directive'
               formControlName="method"
               class="input font-mono"
               autocomplete="off"
-              [readonly]="busy || retired()"
+              [readonly]="waiting || retired()"
             />
           </div>
           <label class="field">
@@ -93,7 +92,7 @@ import { DialogDirective } from '../dialog.directive'
               formControlName="params"
               [attr.aria-invalid]="invalidJson()"
               (input)="invalidJson.set(false)"
-              [readonly]="busy || retired()"
+              [readonly]="waiting || retired()"
               spellcheck="false"
               autocorrect="off"
             ></textarea>
@@ -126,8 +125,14 @@ import { DialogDirective } from '../dialog.directive'
             >
           } @else if (unconfirmed()) {
             No reply. Sending again may repeat the command.
-          } @else if (!route()) {
-            LAN unavailable. Refresh device status.
+          } @else if (route() && reply(); as response) {
+            {{ response.status === 'success' ? 'Reply received. See Result.' : response.text }}
+          }
+          @if (!waiting && !retired() && !route()) {
+            LAN unavailable.
+            <button type="button" class="link" (click)="reviewing.set(false); retryStatus.emit()">
+              Refresh status
+            </button>
           }
         </div>
         <div class="sheet-actions">
@@ -141,9 +146,11 @@ import { DialogDirective } from '../dialog.directive'
           <button
             class="btn btn-primary"
             type="submit"
-            [disabled]="form.invalid || retired()"
-            [attr.aria-disabled]="form.invalid || !!waiting || retired() || blocked()"
-            [attr.aria-busy]="busy"
+            [disabled]="form.invalid || !method.value.trim() || retired()"
+            [attr.aria-disabled]="
+              form.invalid || !method.value.trim() || !!waiting || retired() || blocked()
+            "
+            [attr.aria-busy]="waiting"
             aria-describedby="command-route command-status"
           >
             Send
@@ -203,17 +210,20 @@ export class ExecuteCommandDialogComponent {
     scope: string
     revision: number
     fromInfo: boolean
+    account: string | null
     original: WeakSet<Device>
   } | null>(null)
   services = input<ReadingService[]>()
   invalidJson = signal(false)
+  private sentCloud = false
+  private lastExample = signal<{ method: string; params: string; label: string } | null>(null)
   example = computed(() => {
     const device = this.device()
     if (!device || isGroup(device)) return null
     if (device.lanControl)
       return { method: 'get_prop', params: '["lan_ctrl"]', label: 'Read Yeelight LAN control' }
     const service = this.services()?.find((s) => s.properties.length)
-    if (!service) return null
+    if (!service) return this.lastExample()
     const row = service.properties[0]
     return {
       method: 'get_properties',
@@ -231,7 +241,6 @@ export class ExecuteCommandDialogComponent {
     return JSON.stringify([
       session?.id,
       session?.country,
-      session?.account,
       session?.profile,
       this.miService.auth.lanOnly(),
       identity(device),
@@ -281,6 +290,7 @@ export class ExecuteCommandDialogComponent {
       scope: this.scope(device),
       revision: session.revision,
       fromInfo,
+      account: session.account,
       original: new WeakSet([device]),
     })
   }
@@ -292,6 +302,7 @@ export class ExecuteCommandDialogComponent {
       !!draft &&
       (!device ||
         !draft.original.has(device) ||
+        draft.account !== this.miService.auth.session()?.account ||
         draft.revision !== this.miService.auth.session()?.revision)
     )
   })
@@ -306,14 +317,16 @@ export class ExecuteCommandDialogComponent {
         !device?.rowRef ||
         !device.isOnline ||
         draft.scope !== this.scope(device) ||
-        (!this.reply() && draft.revision !== this.miService.auth.session()?.revision)
+        (draft.revision === this.miService.auth.session()?.revision &&
+          draft.account !== this.miService.auth.session()?.account)
       )
         this.dismiss()
     })
   }
   started = output<RawRoute>()
   unavailable = output()
-  settled = output<{ device: Device; timedOut: boolean }>()
+  retryStatus = output()
+  settled = output<Device>()
   unconfirmed = input(false)
   refreshInventory = output()
   private miService = inject(MiService)
@@ -365,7 +378,7 @@ export class ExecuteCommandDialogComponent {
     // Resume status only on exit. Local commands never request cloud inventory.
     const device = this.device()
     if (
-      this.reply()?.route === 'Cloud' &&
+      this.sentCloud &&
       !this.pendingDevices().includes(draft.did) &&
       !this.destroyRef.destroyed &&
       device &&
@@ -374,6 +387,8 @@ export class ExecuteCommandDialogComponent {
       this.miService.currentRow(device)
     )
       this.refreshInventory.emit()
+    this.sentCloud = false
+    this.lastExample.set(null)
     this.reviewing.set(false)
     this.clearForm()
     this.draft.set(null)
@@ -411,6 +426,8 @@ export class ExecuteCommandDialogComponent {
     this.reviewing.set(true)
     this.pendingDevices.update((devices) => [...devices, did])
     this.attempt.update((count) => count + 1)
+    this.lastExample.set(this.example())
+    const warning = this.miService.auth.commandWarning(device)
     this.started.emit(route)
     const commandId = this.miService.commandId()
     const pending = { status: 'pending', text: '', route } as const
@@ -429,8 +446,10 @@ export class ExecuteCommandDialogComponent {
       timer = setTimeout(stop, 35_000)
     })
     const stop = this.stops.get(did)!
-    const unregister = this.destroyRef.onDestroy(() => clearTimeout(timer))
-    let timedOut = false
+    const unregister = this.destroyRef.onDestroy(() => {
+      clearTimeout(timer)
+      warning.set(true)
+    })
     try {
       const data = await Promise.race([
         this.miService.callDevice({
@@ -444,14 +463,16 @@ export class ExecuteCommandDialogComponent {
         }),
         deadline,
       ])
-      timedOut = data === expired
+      const timedOut = data === expired
+      if (this.destroyRef.destroyed) return
+      warning.set(timedOut)
       if (this.reply() !== pending) return
+      if (route === 'Cloud' && !timedOut) this.sentCloud = true
       this.reply.set(
         timedOut ? null : { route, status: 'success', text: JSON.stringify(data) ?? '' }
       )
     } catch (error) {
-      if (this.reply() !== pending) return
-      const text =
+      const definite =
         error instanceof CommandError &&
         [
           'CommandInterrupted',
@@ -460,12 +481,17 @@ export class ExecuteCommandDialogComponent {
           'RawRejected',
           'RawTooLarge',
           'RawBusy',
+          'RawUnavailable',
           'RawUnsent',
         ].includes(error.kind)
-          ? error.message
-          : 'Request failed. Delivery unknown. Check the device before retrying.'
-      if (error instanceof CommandError && error.kind === 'RawUnsent' && route === 'AutoLan')
-        this.unavailable.emit()
+      if (this.destroyRef.destroyed) return
+      if (!definite || error.kind === 'CommandInterrupted') warning.set(true)
+      if (this.reply() !== pending) return
+      if (route === 'Cloud' && !definite) this.sentCloud = true
+      const text = definite
+        ? error.message
+        : 'Request failed. Delivery unknown. Check the device before retrying.'
+      if (error instanceof CommandError && error.kind === 'RawUnsent') this.unavailable.emit()
       this.reply.set({ route, status: 'error', text })
     } finally {
       this.stops.delete(did)
@@ -479,7 +505,7 @@ export class ExecuteCommandDialogComponent {
           revision === this.miService.auth.session()?.revision &&
           this.miService.currentRow(device)
         )
-          this.settled.emit({ device, timedOut })
+          this.settled.emit(device)
       }
     }
   }
