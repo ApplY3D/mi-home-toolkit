@@ -119,7 +119,7 @@ export class DeviceDetailsComponent {
   copyStatus = signal('')
   statusRead = computed(() => {
     const card = this.card()
-    if (card.local() === 'Active') return 'Local (miIO)'
+    if (card.local() === 'Active' && card.answered()) return 'Local (miIO)'
     // A missed local check already explains the cloud skip under Local access.
     if (
       !card.device.isOnline &&
@@ -250,7 +250,13 @@ export class DeviceDetailsComponent {
       else if (!card.lanOnly) lines.push('Last route: Xiaomi Cloud')
     }
     const result =
-      report === null ? 'ReadFailed' : report && results.has(report.kind) ? report.kind : 'Unknown'
+      report === null
+        ? 'ReadFailed'
+        : !report
+          ? this.statusRead()
+          : results.has(report.kind)
+            ? report.kind
+            : 'Unknown'
     lines.push(`Result: ${result}`)
     if (card.localIssue()) lines.push(card.localIssue())
     if (available && !card.answered()) lines.push(card.status())

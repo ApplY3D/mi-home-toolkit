@@ -190,6 +190,9 @@ keeps both channels within 2,700–6,500 K, the overlap between
   local candidates. [DeviceControls.bulbChanged and schedule](../src/app/card/device-controls.ts)
   gate actual work on visibility, edits and prior replies. After proven
   local support, a 90-second delay slows retries following a failure.
+  In LAN only, an online listing can also recover from a missed first
+  probe without a cloud request. A read-only card marks its values stale
+  at expiry without starting a new cloud poll.
 - [Snapshot::fresh and Operation::claim](../src-tauri/miio/src/miot/readings/controls.rs)
   enforce single-use tickets and a five-minute deadline on both wall and
   monotonic clocks. [GrantStamp](../src/app/card/grant.ts) budgets from

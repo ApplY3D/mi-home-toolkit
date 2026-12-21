@@ -1668,6 +1668,54 @@ describe('a bulb that answers at home', () => {
   )
 
   it.each([true, false])(
+    'retries a first local miss without cloud polling, LAN only=%s',
+    async (only) => {
+      house.lanOnly.set(only)
+      house.getReadings
+        .mockResolvedValueOnce({
+          kind: only ? 'LanOnly' : 'ReadFailed',
+          local: 'Standby',
+        })
+        .mockResolvedValue(fanReport('Active', true, 1, 2))
+      const { advance, card } = await render(fanDevice)
+      await advance(60_000)
+      changed()
+      await advance(300)
+      expect(house.getReadings).toHaveBeenCalledTimes(1)
+      await advance(30_000)
+      changed()
+      await advance(300)
+      expect(house.getReadings).toHaveBeenCalledTimes(only ? 2 : 1)
+      if (!only) {
+        card().refresh('manual')
+        await advance()
+        expect(house.getReadings.mock.lastCall).toEqual([fanDevice, true])
+      }
+      expect(card().local()).toBe('Active')
+    }
+  )
+
+  it.each([true, false])(
+    'keeps unambiguous power only when all omissions are text, text=%s',
+    async (text) => {
+      const report = fanReport('Active', false, 1, 1)
+      report.services[0].properties[0].control = {
+        ticket: 'power',
+        domain: { kind: 'Toggle' },
+      }
+      house.getReadings.mockResolvedValue({
+        ...report,
+        truncated: true,
+        omitted: 2,
+        omittedText: text ? 2 : 1,
+      })
+      const { card } = await render(fanDevice)
+      expect(!!card().view()?.power).toBe(text)
+      expect(card().view()?.lit).toBe(text ? false : undefined)
+    }
+  )
+
+  it.each([true, false])(
     'checks an offline listing once until explicit refresh or a new address, LAN only=%s',
     async (only) => {
       house.lanOnly.set(only)
@@ -1704,11 +1752,15 @@ describe('a bulb that answers at home', () => {
       expect(panel.textContent).toContain('Refresh on this device')
       expect(panel.textContent).not.toMatch(/Wi-Fi signal|dBm|Retry shortly|Check the home network/)
       expect(button('Send raw command')).toBeUndefined()
+      const getDevice = vi.mocked(TestBed.inject(MiService).getDevice)
+      getDevice.mockResolvedValueOnce({ ...device, localip: '192.168.1.25' })
       house.getReadings.mockResolvedValueOnce(house.local())
       host.querySelector<HTMLElement>('[aria-label="Refresh device"]')!.click()
       await advance()
       expect(house.getReadings).toHaveBeenCalledTimes(2)
-      expect(house.getReadings.mock.lastCall).toEqual([card().device, true])
+      expect(getDevice).toHaveBeenCalledTimes(only ? 0 : 1)
+      expect(card().device.localip).toBe(only ? device.localip : '192.168.1.25')
+      expect(house.getReadings.mock.lastCall).toEqual([card().device, only])
       expect(card().local()).toBe('Active')
       expect(panel.textContent).toContain('Local (miIO)')
       expect(panel.textContent).not.toContain('last known address')
@@ -2031,6 +2083,7 @@ describe('a bulb that answers at home', () => {
   it.each(['Standby', 'Cooldown'] as const)(
     'shows plain Offline for %s and retries only on request',
     async (local) => {
+      house.wan = false
       const device = { ...bulb, isOnline: false }
       house.getReadings.mockResolvedValue({ kind: 'Offline', local })
       const { host, card, advance } = await render(device)

@@ -1857,7 +1857,8 @@ describe('desktop sign-in and devices', () => {
     await fixture.whenStable()
     expect(card.hidden).toBe(false)
     queries.setQueryData(['devices', first.id], [light, { ...light, name: 'Лампа' }])
-    await expect.poll(() => card.hidden).toBe(true)
+    await expect.poll(() => card.textContent).toContain('Device unavailable')
+    expect(card.hidden).toBe(false)
     expect(page.querySelectorAll('app-device')).toHaveLength(1)
   })
 

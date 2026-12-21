@@ -148,9 +148,18 @@ export const localBulb = (device: Device) => answersAtHome(device) && classic.ha
 // home. The spec hints verify which is which, so one key serves both. An
 // ambiguous or unknown setting keeps its published key.
 const named = new Set(['Power', 'Brightness', 'Temperature', 'Rgb'])
+// LAN reports count omitted text separately. Those rows cannot hide a switch.
+function mayOmitControls(snapshot: Snapshot) {
+  return (
+    snapshot.truncated &&
+    !(snapshot.local === 'Active' && snapshot.omitted && snapshot.omittedText === snapshot.omitted)
+  )
+}
+
 export function rowKey(device: Device, snapshot: Snapshot, siid: number, { piid, hint }: Reading) {
-  return (localBulb(device) || device.model === 'yeelink.light.color5') &&
-    !snapshot.truncated &&
+  return !isGroup(device) &&
+    classic.has(device.model) &&
+    !mayOmitControls(snapshot) &&
     hint &&
     named.has(hint) &&
     !snapshot.lights?.some((light) => light.field === hint) &&
@@ -328,7 +337,7 @@ function sectionsFor(device: Device, snapshot: Snapshot, painted: Painted) {
   const channels = active.filter((s) => s.properties.some((p) => p.hint && named.has(p.hint)))
   const multiple = channels.length > 1
   // A truncated report can omit the other channel entirely.
-  const labeled = active.length > 1 || snapshot.truncated
+  const labeled = active.length > 1 || mayOmitControls(snapshot)
   for (const service of active) {
     const fields: Field[] = []
     const label = channelName(snapshot, service)
@@ -358,7 +367,9 @@ function sectionsFor(device: Device, snapshot: Snapshot, painted: Painted) {
       } else if (hint && !duplicateRole) caption = names[hint]
       const qualified =
         hint !== 'Relay' &&
-        ((hint && named.has(hint) && (snapshot.truncated || (multiple && hint !== 'Power'))) ||
+        ((hint &&
+          named.has(hint) &&
+          (mayOmitControls(snapshot) || (multiple && hint !== 'Power'))) ||
           active.some((s) => s !== service && s.properties.some(sameRole)))
       const setting = row.control?.setting
       const origin = row.control?.vendor ? 'Vendor · ' : ''
@@ -494,7 +505,7 @@ export function present(device: Device, data: Snapshot, painted: Painted = new M
   const primary = switches.filter((f) => f.key !== 'BackgroundPower')
   const power =
     primary.length === 1 &&
-    (!snapshot.truncated || 'field' in primary[0].reported) &&
+    (!mayOmitControls(snapshot) || 'field' in primary[0].reported) &&
     primary[0].hint === 'Power' &&
     granted(primary[0]) &&
     primary[0].row.control?.domain.kind === 'Toggle'
@@ -537,7 +548,9 @@ export function present(device: Device, data: Snapshot, painted: Painted = new M
   }
   const lit = switches.some((f) => switchValue(f) === true)
     ? true
-    : !snapshot.truncated && switches.length && switches.every((f) => switchValue(f) === false)
+    : !mayOmitControls(snapshot) &&
+        switches.length &&
+        switches.every((f) => switchValue(f) === false)
       ? false
       : undefined
   return { sections, power, shortcuts, defaults, facts, actions, snapshot, direct, summary, lit }
