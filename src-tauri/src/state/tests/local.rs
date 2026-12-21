@@ -1120,6 +1120,7 @@ async fn raw_prefers_the_verified_bulb_even_during_an_ordinary_refresh() {
         };
         assert_eq!(send().await, Err(RawUnsent));
         let view = rig.local().await;
+        tokio::time::advance(Duration::from_secs(240)).await;
         let target = target();
         let (read, result) = tokio::join!(biased; rig.state.report(id, &target, false), send());
         assert!(matches!(read.unwrap().readings, Readings::Busy));
@@ -1128,6 +1129,7 @@ async fn raw_prefers_the_verified_bulb_even_during_an_ordinary_refresh() {
             rig.write(&view, Brightness, json!(20)).await["kind"],
             "Stale"
         );
+        tokio::time::advance(Duration::from_secs(120)).await;
         let params = r#"{"nested":[1,null,true]}"#;
         assert_eq!(
             rig.state

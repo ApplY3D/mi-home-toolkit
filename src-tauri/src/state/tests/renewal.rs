@@ -985,7 +985,7 @@ async fn lan_ticket_is_exclusive_and_dies_on_cancel_replacement_or_verification_
             app.state
                 .call_device(id, &app.state.current_raw(id).await, "manual", None)
                 .await,
-            Err(RequestFailed)
+            Err(RawBusy)
         ));
         if end == "cancel" {
             task.abort();
@@ -1059,7 +1059,7 @@ async fn a_late_list_cannot_restore_a_removed_raw_target_or_its_token_reference(
             app.state
                 .run_command(id, &current_revision, "get_prop", None)
                 .await,
-            Err(RequestFailed)
+            Err(RawUnavailable)
         );
         assert!(app.requests.try_recv().is_err());
     }
@@ -1105,7 +1105,7 @@ async fn interrupted_raw_reply_publishes_the_new_reveal_reference_without_replay
     for stale in [raw_target(before, 1), raw_target(after, 0)] {
         assert_eq!(
             app.state.run_command(id, &stale, "get_prop", None).await,
-            Err(RequestFailed)
+            Err(RawUnavailable)
         );
     }
     assert!(app.requests.try_recv().is_err());
@@ -1140,4 +1140,23 @@ async fn optional_wifi_telemetry_allows_restore_and_renewal() {
         app.state.session_info(session.id).await.unwrap().account,
         Some(account)
     );
+}
+
+#[tokio::test]
+async fn only_explicit_rpc_rejections_are_definite() {
+    let mut app = TestApp::new().await;
+    let id = app.renewable(false).await.id;
+    let raw = app.list_raw_target(id).await;
+    for (body, expected) in [
+        (r#"{"error":{"code":-32601}}"#, RawRejected),
+        (r#"{"code":-32602}"#, RawRejected),
+        (r#"{"code":-9999}"#, RequestFailed),
+        ("{}", RequestFailed),
+    ] {
+        let state = app.state.clone();
+        let request = state.run_command(id, &raw, "custom", None);
+        let (result, ()) = tokio::join!(request, app.respond(response(body)));
+        assert_eq!(result, Err(expected));
+        assert!(app.requests.try_recv().is_err());
+    }
 }

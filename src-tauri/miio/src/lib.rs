@@ -30,6 +30,25 @@ pub mod reqwest_transport;
 #[cfg(not(target_arch = "wasm32"))]
 pub use reqwest_transport::ReqwestTransport;
 
+/// Definite raw command outcomes. All other failures can mean lost replies.
+#[derive(Debug)]
+pub enum RawFailure {
+    Busy,
+    Unavailable,
+    Rejected,
+}
+
+impl std::fmt::Display for RawFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Busy => "Device busy",
+            Self::Unavailable => "Device unavailable",
+            Self::Rejected => "Command rejected",
+        })
+    }
+}
+impl std::error::Error for RawFailure {}
+
 /// The cloud explicitly rejected the service token. HTTP status alone is insufficient.
 #[derive(Debug)]
 pub struct SessionExpired;
@@ -471,7 +490,7 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
         let did = &raw.target.did;
         let _operation = self.inventory.manual_command(did, Some((country, raw)))?;
         if !current() {
-            anyhow::bail!("Device unavailable");
+            anyhow::bail!(RawFailure::Unavailable);
         }
         self.send_command(did, method, params, Some(country)).await
     }
@@ -566,6 +585,11 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
             .filter(|&code| code != 0)
             .or_else(|| response["error"]["code"].as_i64())
         {
+            // Only explicit JSON-RPC syntax, method or parameter rejections
+            // establish non-execution. A gateway timeout is still uncertain.
+            if stage == "Device command" && matches!(code, -32700 | -32600 | -32601 | -32602) {
+                return Err(RawFailure::Rejected.into());
+            }
             return Err(anyhow!("{stage}: Xiaomi error {code} (HTTP {status})"));
         }
         if matches!(

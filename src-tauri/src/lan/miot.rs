@@ -14,7 +14,7 @@ pub(super) struct Published {
 
 pub(super) struct Verified {
     revision: u64,
-    issued: Stamp,
+    issued: Mutex<Stamp>,
     interface: if_addrs::Interface,
     check: Option<Plan>,
 }
@@ -25,7 +25,7 @@ impl Shared {
             a.did,
             Arc::new(Verified {
                 revision: a.revision,
-                issued: Stamp::now(),
+                issued: Mutex::new(Stamp::now()),
                 interface: peer.socket.interface(),
                 check,
             }),
@@ -70,7 +70,7 @@ impl Hub {
         let valid = || {
             current()
                 && verified.revision == a.revision
-                && verified.issued.age() < LIFETIME
+                && verified.issued.lock().unwrap().age() < LIFETIME
                 && verified
                     .check
                     .as_ref()
@@ -93,9 +93,12 @@ impl Hub {
             None => peer.read(&valid).await.is_some(),
             Some(plan) => peer.properties(plan, target, &valid).await.is_some(),
         };
-        if !authenticated {
+        if !authenticated || !valid() || !peer.socket.current() {
             return Err(Unsent);
         }
+        // The separate status read reauthenticated this exact endpoint.
+        // Extend only its route proof, never a property ticket or spec.
+        *verified.issued.lock().unwrap() = Stamp::now();
         match peer.call::<Value>(method, params, valid).await? {
             Reply::Ok(value) if peer.socket.current() && current() => Ok(value),
             Reply::Rejected => Err(Rejected),
