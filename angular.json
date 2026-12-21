@@ -47,7 +47,7 @@
               "outputPath": "dist/mi-home-toolkit-web",
               "assets": [
                 "src/assets",
-                { "input": "specs/miot", "glob": "[0-9][0-9].br", "output": "assets/miot" }
+                { "input": "wasm-adapter/pkg/miot", "glob": "[0-9][0-9].bin", "output": "assets/miot" }
               ],
               "fileReplacements": [
                 {
