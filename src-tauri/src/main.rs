@@ -7,7 +7,6 @@ mod lan;
 mod state;
 
 use accounts::DesktopStore;
-use anyhow::Context;
 use miio::{accounts::Account, Answer, QrProgress, ReqwestTransport};
 use serde_json::Value;
 use state::{
@@ -19,9 +18,15 @@ use tauri_plugin_log::{Builder, Target, TargetKind};
 use uuid::Uuid;
 
 #[tauri::command]
-async fn frontend_ready(state: State<'_, AppState>) -> Result<Startup, CommandError> {
-    state.frontend_ready().await
+async fn frontend_ready(app: tauri::AppHandle) -> Result<Startup, CommandError> {
+    match app.try_state::<AppState>() {
+        Some(state) => state.frontend_ready().await,
+        None if app.try_state::<AlreadyRunning>().is_some() => Err(CommandError::AlreadyRunning),
+        None => Err(CommandError::DataUnavailable),
+    }
 }
+
+struct AlreadyRunning;
 
 #[tauri::command]
 async fn login(
@@ -344,11 +349,22 @@ fn main() -> anyhow::Result<()> {
 
     // Tauri creates windows before the setup hook. Claim the directory before
     // opening a webview or consuming the one-shot automatic sign-in choice.
-    let data = app.path().app_local_data_dir()?;
-    let Some(_guard) = instance::acquire(&data).context("Cannot lock the app data directory")?
-    else {
-        eprintln!("Mi Home Toolkit is already running for this data directory.");
-        return Ok(());
+    // The blocked window can display the startup error but has no AppState.
+    // It cannot open an account, read preferences or consume automatic sign-in.
+    let (data, _guard) = match app
+        .path()
+        .app_local_data_dir()
+        .ok()
+        .and_then(|data| instance::acquire(&data).ok().map(|guard| (data, guard)))
+    {
+        Some((data, Some(guard))) => (data, guard),
+        blocked => {
+            if blocked.is_some() {
+                app.manage(AlreadyRunning);
+            }
+            app.run(|_, _| {});
+            return Ok(());
+        }
     };
     app.manage(tauri::async_runtime::block_on(AppState::new(
         ReqwestTransport::new()?,

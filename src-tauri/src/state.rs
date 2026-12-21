@@ -18,6 +18,8 @@ use uuid::Uuid;
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind")]
 pub enum CommandError {
+    AlreadyRunning,
+    DataUnavailable,
     Cancelled,
     StaleChallenge,
     StaleSession,

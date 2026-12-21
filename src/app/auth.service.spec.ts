@@ -109,6 +109,13 @@ describe('desktop sign-in and devices', () => {
     expect(navigate).not.toHaveBeenCalled()
   })
 
+  it.each(['AlreadyRunning', 'DataUnavailable'])('stops before sign-in on %s', async (kind) => {
+    mockIPC(ipc.mockRejectedValue({ kind }))
+    await expect(auth.init()).rejects.toMatchObject({ kind })
+    expect(ipc.mock.calls.map(([name]) => name)).toEqual(['frontend_ready'])
+    expect(auth.session()).toBeNull()
+  })
+
   it('clears the password on submission and scopes refresh, submit and Escape to the rendered prompt', async () => {
     const login = pending<Session>()
     ipc.mockImplementation((command) => (command === 'login' ? login.promise : undefined))
