@@ -12,9 +12,11 @@ import {
 } from '@angular/core'
 import { type DeviceControls, rangeValue } from './device-controls'
 import {
+  decimalRange,
   granted,
   type Field,
   format,
+  numberMode,
   remembered,
   rgbHex,
   shortcutLabel,
@@ -65,37 +67,60 @@ import {
           </button>
         }
         @case ('Range') {
-          @if (control.setting && numberMode()) {
-            <label class="flex flex-wrap items-center justify-between gap-2">
-              <span class="min-w-0">
-                {{ title }}
-                <span class="secondary block" [class.text-error]="invalidNumber()">
-                  {{ domain.min }}–{{ domain.max }}{{ property.unit }}, step {{ domain.step }}
-                  <span class="block">Enter or Done to set</span>
+          @if (numberMode()) {
+            <div class="flex items-end gap-2">
+              <label class="flex min-w-0 grow flex-wrap items-center justify-between gap-2">
+                <span class="min-w-0">
+                  {{ title }}
+                  <span class="secondary block" [class.text-error]="invalidNumber()">
+                    {{ domain.min }} to {{ domain.max }}{{ property.unit }}, step {{ domain.step }}
+                    <span class="block">
+                      @if (invalidNumber()) {
+                        Check the range and step.
+                        @if (decimalRange(domain)) {
+                          Use a dot for decimals.
+                        }
+                      } @else {
+                        Press Enter or Done, or select Set.
+                      }
+                    </span>
+                  </span>
                 </span>
-              </span>
-              <input
-                #slider
-                type="text"
-                [attr.inputmode]="numberMode()"
-                enterkeyhint="done"
-                autocomplete="off"
-                spellcheck="false"
-                class="input w-48 max-w-full text-end tabular-nums"
-                [value]="draft()"
-                [readOnly]="interrupted()"
-                [attr.aria-disabled]="blocked() || interrupted()"
-                [attr.aria-invalid]="invalidNumber()"
-                (pointerdown)="!unavailable()"
-                (beforeinput)="beforeNumber($event)"
-                (paste)="allowNumber()"
-                (compositionstart)="composing = true; typeNumber(slider)"
-                (compositionend)="composing = false"
-                (input)="typeNumber(slider)"
-                (keydown)="numberKey($event)"
-                (blur)="leaveNumber()"
-              />
-            </label>
+                <input
+                  #slider
+                  type="text"
+                  [attr.inputmode]="numberMode()"
+                  enterkeyhint="done"
+                  autocomplete="off"
+                  spellcheck="false"
+                  class="input w-48 max-w-full text-end tabular-nums"
+                  [value]="draft()"
+                  [readOnly]="interrupted()"
+                  [attr.aria-disabled]="blocked() || interrupted()"
+                  [attr.aria-invalid]="invalidNumber()"
+                  (pointerdown)="!unavailable()"
+                  (beforeinput)="beforeNumber($event)"
+                  (paste)="allowNumber()"
+                  (compositionstart)="composing = true; typeNumber(slider)"
+                  (compositionend)="composing = false"
+                  (input)="typeNumber(slider)"
+                  (keydown)="numberKey($event)"
+                  (blur)="$event.relatedTarget !== setButton && leaveNumber()"
+                />
+              </label>
+              <button
+                #setButton
+                type="button"
+                class="btn min-h-11"
+                [attr.aria-label]="'Set ' + title"
+                [attr.aria-disabled]="blocked() || interrupted() || invalidNumber()"
+                (pointerdown)="$event.preventDefault()"
+                (blur)="$event.relatedTarget !== slider && leaveNumber()"
+                (click)="commitNumber()"
+              >
+                Set
+              </button>
+            </div>
             @if (interrupted()) {
               <p role="status" class="secondary">
                 Entry interrupted. Press Escape or leave this field, then enter the full number
@@ -199,7 +224,9 @@ import {
           }
         }
         @case ('Rgb') {
-          @if (control.setting) { <span class="secondary">{{ title }}</span> }
+          @if (control.setting) {
+            <span class="secondary">{{ title }}</span>
+          }
           <div role="group" [attr.aria-label]="label()" class="color-row">
             @if (shortcut() && property.channel) {
               <span>{{ property.channel }}</span>
@@ -372,22 +399,17 @@ export class PropertyControlComponent {
     computation: ({ row: { state } }, previous) =>
       this.gesture && previous ? previous.value : state.kind === 'Value' ? state.value : '',
   })
-  // Use a precise editor above the HA auto-mode slider threshold.
-  // https://github.com/home-assistant/frontend/blob/5226d145023210d2ddc772f568b1e5b971123a32/src/data/number.ts#L8-L19
-  protected numberMode = computed(() => {
-    const domain = this.field().row.control?.domain
-    if (domain?.kind !== 'Range') return
-    const { min, max, step } = domain
-    // A decimal keypad may omit the minus key. Keep fractional inputs
-    // out of the native slider and its wheel arithmetic.
-    if (min < 0) return 'text'
-    if (![min, max, step].every(Number.isInteger)) return 'decimal'
-    return (max - min) / step > 256 ? 'numeric' : undefined
-  })
+  protected decimalRange = decimalRange
+  protected numberMode = computed(() => numberMode(this.field()))
   protected composing = false
   private parsedNumber = computed(() => {
     const domain = this.field().row.control?.domain
-    if (domain?.kind === 'Range') return rangeValue(domain, String(this.draft()))
+    if (domain?.kind === 'Range') {
+      let text = String(this.draft()).trim()
+      // Never guess whether a grouped integer like 1,000 means one or a thousand.
+      if (decimalRange(domain) && !/^-?[1-9]\d*,\d{3}$/.test(text)) text = text.replace(',', '.')
+      return rangeValue(domain, text)
+    }
     return undefined
   })
   invalidNumber = computed(() => this.parsedNumber() === undefined)
@@ -443,7 +465,8 @@ export class PropertyControlComponent {
     this.interrupted.set(false)
   }
 
-  private commitNumber() {
+  protected commitNumber() {
+    if (this.unavailable()) return
     const value = this.parsedNumber()
     if (this.gesture && !this.interrupted() && !this.composing && value !== undefined)
       this.finish(value)
@@ -795,7 +818,8 @@ export class PropertyControlComponent {
         if (rangeValue(domain, String(value)) !== value) return false
       } else if (!Number.isSafeInteger(value)) return false
       if (domain.kind === 'Choice' && !domain.options.some((o) => o.value === value)) return false
-      if (domain.kind === 'Rgb' && (value < (domain.allowBlack ? 0 : 1) || value > 0xffffff)) return false
+      if (domain.kind === 'Rgb' && (value < (domain.allowBlack ? 0 : 1) || value > 0xffffff))
+        return false
     }
     this.apply.emit(value)
     if (this.card().choices().get(this.field().key)?.value === value) return true

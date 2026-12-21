@@ -142,7 +142,7 @@
           }
           @if (details() || card.group) {
             <!-- Keep the panel, but retire token reveals and spec requests with their row. -->
-            @for (row of [card]; track row) {
+            @for (row of [card]; track row.detailsKey) {
               <app-device-details [card]="row" [spinning]="spinning()" (raw)="command(row)" />
             }
           } @else {

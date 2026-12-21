@@ -1,5 +1,5 @@
 import { Component, computed, input } from '@angular/core'
-import { type Field, format, rgbHex, shortcutLabel, sleeping } from './device-view'
+import { type Field, format, numberMode, rgbHex, shortcutLabel, sleeping } from './device-view'
 
 export const colors = [
   { name: 'Amber', rgb: 0xffac44 },
@@ -72,52 +72,65 @@ export function choiceButtons(field: Field, shortcut: boolean) {
         }
         @case ('Range') {
           @let value = amount() ?? state.value;
-          @let warm = item.hint === 'Temperature';
-          <span
-            class="device-tile level-track"
-            [class.channel-off]="item.off"
-            [class.warm-track]="warm"
-            [style.--level]="level(item, value)"
-          >
-            @if (warm) {
-              <svg
-                aria-hidden="true"
-                width="18"
-                height="18"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="2"
-                stroke-linecap="round"
+          @if (numberMode(item)) {
+            <span class="device-tile flex-wrap">
+              {{ label(item) }}
+              <span class="ml-auto rounded-field bg-base-100 px-3 py-2"
+                >{{ value }}{{ item.unit }}</span
               >
-                <path d="M10 14V5a2 2 0 0 1 4 0v9a4 4 0 1 1-4 0z" />
-              </svg>
-            } @else if (item.hint === 'Brightness') {
-              <svg
-                aria-hidden="true"
-                width="18"
-                height="18"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="2"
-                stroke-linecap="round"
-              >
-                <circle cx="12" cy="12" r="4" />
-                <path
-                  d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"
-                />
-              </svg>
-            }
-            @if (panel() || (!warm && item.hint !== 'Brightness')) {
-              <span>{{ panel() ? item.label : label(item) }}</span>
-            } @else if (item.channel || wide()) {
-              <span>{{ wide() ? label(item) : item.channel }}</span>
-            }
-            <span class="ml-auto font-semibold">{{ item.off ? 'Off' : value + item.unit }}</span>
-          </span>
+              <span class="btn">Set</span>
+            </span>
+          } @else {
+            @let warm = item.hint === 'Temperature';
+            <span
+              class="device-tile level-track"
+              [class.channel-off]="item.off"
+              [class.warm-track]="warm"
+              [style.--level]="level(item, value)"
+            >
+              @if (warm) {
+                <svg
+                  aria-hidden="true"
+                  width="18"
+                  height="18"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                  stroke-linecap="round"
+                >
+                  <path d="M10 14V5a2 2 0 0 1 4 0v9a4 4 0 1 1-4 0z" />
+                </svg>
+              } @else if (item.hint === 'Brightness') {
+                <svg
+                  aria-hidden="true"
+                  width="18"
+                  height="18"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                  stroke-linecap="round"
+                >
+                  <circle cx="12" cy="12" r="4" />
+                  <path
+                    d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"
+                  />
+                </svg>
+              }
+              @if (panel() || (!warm && item.hint !== 'Brightness')) {
+                <span>{{ panel() ? item.label : label(item) }}</span>
+              } @else if (item.channel || wide()) {
+                <span>{{ wide() ? label(item) : item.channel }}</span>
+              }
+              <span class="ml-auto font-semibold">{{ item.off ? 'Off' : value + item.unit }}</span>
+            </span>
+          }
         }
         @case ('Rgb') {
+          @if (item.row.control?.setting) {
+            <span class="secondary">{{ label(item) }}</span>
+          }
           <span class="color-row" [class.channel-off]="item.off">
             @if (item.channel) {
               <span>{{ item.channel }}</span>
@@ -164,6 +177,7 @@ export class TileFaceComponent {
   label = shortcutLabel
   rgbHex = rgbHex
   format = format
+  numberMode = numberMode
   sleeping = sleeping
   sleepDomain = ({ row }: Field) => ('piid' in row ? row.sleepDomain : undefined)
 

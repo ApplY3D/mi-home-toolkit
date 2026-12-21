@@ -104,6 +104,7 @@ import { PropertyControlComponent } from './property-control.component'
       @for (service of expanded() ? view.actions : view.direct; track service.siid) {
         <app-device-actions
           [service]="service"
+          [directOnly]="!expanded()"
           [card]="card"
           (run)="card.invoke(service, $event)"
         />
@@ -123,7 +124,7 @@ import { PropertyControlComponent } from './property-control.component'
             <app-chevron />
           </summary>
           <div>
-            <p class="secondary">The device reports these values. Changes aren’t supported here.</p>
+            <p class="secondary">These values are read-only right now.</p>
             @for (service of extra(); track service.siid) {
               <section>
                 <h3>
@@ -136,7 +137,7 @@ import { PropertyControlComponent } from './property-control.component'
                       <small class="secondary block">
                         <span class="sr-only">Field </span>#{{ service.siid }}.{{ row.piid }}
                         @if (row.detail !== 'ReadOnly') {
-                          · No control
+                          · No control available now
                         }
                       </small>
                     </span>
