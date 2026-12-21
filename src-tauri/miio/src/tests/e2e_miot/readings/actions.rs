@@ -642,7 +642,14 @@ async fn rotating_a_property_ticket_retires_the_previous_transition() {
 
 #[tokio::test]
 async fn identical_registry_refresh_keeps_only_unaffected_tickets() {
-    for case in ["peer", "target", "revision", "outage", "recovery"] {
+    for case in [
+        "peer",
+        "unrelated",
+        "target",
+        "revision",
+        "outage",
+        "recovery",
+    ] {
         let spec = fixture().to_string();
         let (mi, catalog) = lamp(&spec).await;
         let action = request(&view(&mi, &catalog).await);
@@ -657,6 +664,11 @@ async fn identical_registry_refresh_keeps_only_unaffected_tickets() {
         if case != "outage" {
             let index = if case == "revision" {
                 INDEX.replace("1720000000", "1720000001")
+            } else if case == "unrelated" {
+                INDEX.replace("1730000000", "1730000001").replace(
+                    r#""dummy.light.demo","version":2"#,
+                    r#""dummy.light.other","version":2"#,
+                )
             } else {
                 INDEX.to_owned()
             };
@@ -673,14 +685,14 @@ async fn identical_registry_refresh_keeps_only_unaffected_tickets() {
                 .unwrap();
         }
         let before = mi.transport.count();
-        if case == "peer" {
+        if matches!(case, "peer" | "unrelated") {
             mi.transport.append_response(response(200, ACK));
             assert_eq!(run(&mi, &catalog, &action).await["kind"], "Acknowledged");
         }
         assert_eq!(run(&mi, &catalog, &action).await["kind"], "Stale", "{case}");
         assert_eq!(
             mi.transport.finish().len(),
-            before + usize::from(case == "peer")
+            before + usize::from(matches!(case, "peer" | "unrelated"))
         );
     }
 }

@@ -69,6 +69,16 @@ pub(super) struct Bundle {
 }
 
 impl Bundle {
+    pub async fn clear(&self, store: &impl Store) -> bool {
+        let mut known = self.overrides.lock().await;
+        if !store.clear().await {
+            return false;
+        }
+        known.clear();
+        self.disabled.store(false, Ordering::Release);
+        true
+    }
+
     pub fn disable(&self) {
         self.disabled.store(true, Ordering::Release);
     }
@@ -226,10 +236,21 @@ impl<S: Store> Catalog<S> {
         if route.release != release {
             return;
         }
-        // Never fetch another asset to validate a fallback. If the original
-        // is unavailable for comparison, prefer the checked online path.
-        if matches!((entry.packaged.get(), result), (Some(p), Ok(spec)) if &p.spec == spec) {
-            return;
+        // An absent asset is not evidence of a changed definition. Compare
+        // even for an unpinned lookup that skipped the packaged fast path.
+        if let Ok(spec) = result {
+            let loaded;
+            let original = match entry.packaged.get() {
+                Some(data) => data,
+                None => {
+                    loaded = route.load(&self.store).await;
+                    let Some(data) = loaded.as_ref() else { return };
+                    data
+                }
+            };
+            if &original.spec == spec {
+                return;
+            }
         }
         self.blocked(route.pos, true).await;
     }
@@ -256,7 +277,7 @@ impl<S: Store> Catalog<S> {
         if !self.index.permits_package(release) {
             return None;
         }
-        let entry = self.specs.entry(release, self.now()).ok()?;
+        let entry = self.specs.package_entry(release, self.now()).ok()?;
         if !self.package_allowed(&entry, release) {
             return None;
         }
@@ -267,15 +288,19 @@ impl<S: Store> Catalog<S> {
                     return Err(());
                 }
                 let data = route.load(&self.store).await.ok_or(())?;
-                if let Some(text) = self.store.read(Slot::spec(release)).await {
+                if let Some(text) = self
+                    .store
+                    .read(Slot::spec(release))
+                    .await
+                    .filter(|s| !s.is_empty())
+                {
                     if text.len() > SPEC_LIMIT {
                         return Err(());
                     }
                     let old: super::Record<Published> =
                         serde_json::from_str(&text).map_err(|_| ())?;
                     if old.data.release.model == model
-                        && (old.retry
-                            || old.format != super::FORMAT
+                        && (old.format != super::FORMAT
                             || old.data.release != *release
                             || old.data.spec != data.spec)
                     {

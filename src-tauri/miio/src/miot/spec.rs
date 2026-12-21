@@ -299,7 +299,7 @@ impl Specification {
 
     // Store only validated, recognized fields. Reuse the public parser on
     // read, preserving i64 numbers before the lossy JS boundary.
-    pub(super) fn serialize_document<S: Serializer>(
+    pub(crate) fn serialize_document<S: Serializer>(
         &self,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
