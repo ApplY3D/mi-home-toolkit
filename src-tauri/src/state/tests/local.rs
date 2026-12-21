@@ -855,7 +855,11 @@ async fn lan_only_controls_the_bulb_and_never_asks_the_cloud_about_a_device() {
     assert_eq!(lost["kind"], "Unsent");
     let away = rig.read().await;
     assert_eq!(away, json!({"kind":"LanOnly","local":"Cooldown"}));
-    let setting = rig.state.read_lan_control(id, &target()).await.unwrap();
+    let setting = rig
+        .state
+        .read_lan_control(id, &target(), false)
+        .await
+        .unwrap();
     assert!(matches!(setting, miio::miot::LanControl::Unavailable));
     let raw = rig.state.current_raw(id).await;
     let command = rig.state.run_command(id, &raw, "set_bright", Some("[5]"));
@@ -1084,7 +1088,7 @@ async fn a_stalled_optional_setting_releases_the_device_before_a_gesture_expires
     let start = tokio::time::Instant::now();
     let setting = rig
         .state
-        .read_lan_control(rig.info.id, &target())
+        .read_lan_control(rig.info.id, &target(), false)
         .await
         .unwrap();
     assert!(matches!(setting, miio::miot::LanControl::Unavailable));

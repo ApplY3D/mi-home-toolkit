@@ -927,7 +927,7 @@ async fn memory_only_rpc_renewal_changes_revision_between_readings_and_lan() {
     assert_eq!(renewed.revision, session.revision + 1);
 
     let state = app.state.clone();
-    let lan = tokio::spawn(async move { state.read_lan_control(id, &target()).await });
+    let lan = tokio::spawn(async move { state.read_lan_control(id, &target(), false).await });
     let (request, reply) = app.next().await;
     assert!(request.url.ends_with("/rpc/d1"));
     assert!(reply.send(response(r#"{"code":0,"result":["0"]}"#)).is_ok());
@@ -937,6 +937,41 @@ async fn memory_only_rpc_renewal_changes_revision_between_readings_and_lan() {
     ));
     assert_eq!(app.state.session_info(id).await.unwrap(), renewed);
     assert!(app.requests.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn setup_allows_a_slow_lan_setting_but_background_checks_yield() {
+    let mut app = TestApp::new().await;
+    let id = app.renewable(false).await.id;
+    let devices = DEVICES.replace("dummy.light.demo", "yeelink.light.color5");
+    let list = app.list(id);
+    app.respond(response(&devices)).await;
+    bounded(list).await.unwrap().unwrap();
+
+    // Inventory waits for the index worker on a real thread. Only the LAN
+    // reads should run with a clock that can jump straight to a timeout.
+    tokio::time::pause();
+    for setup in [false, true] {
+        let state = app.state.clone();
+        let target =
+            serde_json::from_value(json!({"did":"d1","model":"yeelink.light.color5"})).unwrap();
+        let task = tokio::spawn(async move { state.read_lan_control(id, &target, setup).await });
+        let (_, reply) = app.next().await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        if setup {
+            assert!(reply.send(response(r#"{"code":0,"result":["0"]}"#)).is_ok());
+            assert!(matches!(
+                task.await.unwrap(),
+                Ok(miio::miot::LanControl::Available { enabled: false, .. })
+            ));
+        } else {
+            assert!(reply.is_closed());
+            assert!(matches!(
+                task.await.unwrap(),
+                Ok(miio::miot::LanControl::Unavailable)
+            ));
+        }
+    }
 }
 
 #[tokio::test]
@@ -952,7 +987,7 @@ async fn lan_ticket_is_exclusive_and_dies_on_cancel_replacement_or_verification_
         let target = json!({"did":"d1","model":"yeelink.light.color5"});
         let read = |state: Arc<AppState<Mock>>| {
             let target = serde_json::from_value(target.clone()).unwrap();
-            tokio::spawn(async move { state.read_lan_control(id, &target).await })
+            tokio::spawn(async move { state.read_lan_control(id, &target, false).await })
         };
         let task = read(app.state.clone());
         app.respond(response(r#"{"code":0,"result":["0"]}"#)).await;

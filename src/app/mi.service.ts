@@ -186,8 +186,9 @@ export class MiService {
     )
   }
 
-  readLanControl({ did, model, spec_type }: Device) {
+  readLanControl({ did, model, spec_type }: Device, setup = false) {
     return this.request<LanControl>('read_lan_control', {
+      ...(setup && { setup }),
       target: { did, model, specType: spec_type },
     })
   }

@@ -173,7 +173,7 @@ export class LanSetup {
       for (let attempt = 0; attempt < 2 && this.active(); attempt++) {
         const stamp = new GrantStamp(this.mi)
         const reply = await this.mi
-          .readLanControl(light.device)
+          .readLanControl(light.device, true)
           .catch((): LanControl => ({ kind: 'Unavailable' }))
         if (!this.active()) return
         if (reply.kind === 'Busy' && !attempt && !this.run().length) {

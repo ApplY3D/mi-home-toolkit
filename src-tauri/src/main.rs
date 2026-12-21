@@ -166,9 +166,13 @@ async fn read_lan_control(
     state: State<'_, AppState>,
     session_id: u64,
     target: miio::miot::ReadTarget,
+    setup: Option<bool>,
 ) -> Result<DeviceReply<miio::miot::LanControl>, CommandError> {
     state
-        .device_reply(session_id, state.read_lan_control(session_id, &target))
+        .device_reply(
+            session_id,
+            state.read_lan_control(session_id, &target, setup.unwrap_or(false)),
+        )
         .await
 }
 
