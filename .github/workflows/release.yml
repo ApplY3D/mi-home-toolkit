@@ -5,8 +5,19 @@ on:
       - 'v*'
   workflow_dispatch:
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
+  checks:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+
   release:
+    needs: checks
+    timeout-minutes: 60
     permissions:
       contents: write
     strategy:
@@ -38,8 +49,6 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          # Manual builds must see existing version tags even on other branches.
-          fetch-depth: ${{ github.event_name == 'workflow_dispatch' && '0' || '1' }}
 
       - name: Setup pnpm
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
@@ -70,7 +79,21 @@ jobs:
 
       - run: pnpm install --frozen-lockfile
 
-      - name: Build and release
+      # A manual build can never create, replace or append to a draft.
+      - name: Build manual bundles
+        if: github.event_name == 'workflow_dispatch'
+        run: pnpm tauri build ${{ matrix.args }} -- --locked
+
+      - name: Save manual bundles with this run
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ matrix.platform }}-${{ matrix.target || 'native' }}-${{ github.sha }}
+          path: src-tauri/target/**/release/bundle/
+          if-no-files-found: error
+
+      - name: Build a draft for a new tag
+        if: github.event_name == 'push' && github.event.created
         uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0.6.2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -78,4 +101,4 @@ jobs:
           tagName: ${{ steps.version.outputs.tag }}
           releaseName: ${{ steps.version.outputs.tag }}
           releaseDraft: true
-          args: ${{ matrix.args }}
+          args: ${{ matrix.args }} -- --locked

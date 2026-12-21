@@ -62,11 +62,15 @@ for the full checks.
 ## Releases
 
 Tauri reads the version from [package.json](../package.json). Keep the
-[desktop crate](../src-tauri/Cargo.toml) in sync and run
-`node scripts/check-version.mjs`. The [workflow](../.github/workflows/release.yml)
-builds drafts for Windows, macOS and Linux. Use a fresh `v<version>` tag.
-For manual builds, verify the draft tag and source commit before publishing.
-A local version check alone cannot verify the published tag.
+[desktop crate](../src-tauri/Cargo.toml) and its [lockfile](../src-tauri/Cargo.lock)
+in sync with a stable `X.Y.Z` version. Run `node scripts/check-version.mjs`.
+The [release workflow](../.github/workflows/release.yml) runs CI before building
+Windows, macOS and Linux bundles with locked dependencies.
+
+Manual runs attach bundles to the workflow run, including when started from
+a tag. Only pushing a new `v<version>` tag builds a release draft. Use a fresh
+version with no existing draft or release. Check the source commit and all
+four sets of assets before publishing.
 
 ## Generate icons
 
