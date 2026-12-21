@@ -144,6 +144,18 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
         listed: &miio::RawTarget,
         page: usize,
     ) -> Option<Vec<miio::miot::ReadingService>> {
+        self.reads
+            .run(id, &listed.target.did, self.omitted_page(id, listed, page))
+            .await
+            .flatten()
+    }
+
+    async fn omitted_page(
+        &self,
+        id: u64,
+        listed: &miio::RawTarget,
+        page: usize,
+    ) -> Option<Vec<miio::miot::ReadingService>> {
         let target = &listed.target;
         let _guard = self.lan.exclusive(&target.did)?;
         let access = || {
@@ -302,7 +314,7 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
     ) -> Result<Value> {
         let did = &raw.target.did;
         let Some(_guard) = self.lan.exclusive(did) else {
-            return Err(CommandError::RequestFailed);
+            return Err(CommandError::RawBusy);
         };
         self.call_device(id, raw, method, params).await
     }

@@ -214,7 +214,7 @@ test('direct login, scoped cookies, signed inventory, individual refresh and RPC
   const [current] = await invoke('get_device', {sessionId: session.id, did: bulb.did})
   assert.notEqual(current.rowRef, rowRef)
   const args = { sessionId: session.id, raw: draft(current) }
-  await rejects(invoke('call_device', { ...args, raw: { ...args.raw, rowRef }, method: 'get_prop' }), 'RequestFailed')
+  await rejects(invoke('call_device', { ...args, raw: { ...args.raw, rowRef }, method: 'get_prop' }), 'RawUnavailable')
   assert.deepEqual(
     await invoke('call_device', { ...args, method: 'get_prop', params: '["lan_ctrl"]' }),
     ['1']
@@ -425,6 +425,8 @@ test('only explicit expiry clears the session and failed writes are never replay
     direct(),
     token(),
     inventory(lamp),
+    response({ error: { code: -32601, message: 'dummy-secret' } }),
+    response({ code: -9999 }),
     new Response('{"result":"dummy-secret"}', {
       status: 503,
       headers: { 'x-uproxy-status': 'invalid' },
@@ -438,6 +440,9 @@ test('only explicit expiry clears the session and failed writes are never replay
   const raw = draft((await invoke('get_devices', { sessionId }))[0])
   const write = (params) => invoke('call_device', { sessionId, raw, method: 'write', params })
   await rejects(write('{'), 'InvalidParams')
+  await rejects(invoke('call_device', { sessionId, raw, method: '  ' }), 'InvalidParams')
+  await rejects(write(), 'RawRejected')
+  await rejects(write(), 'RequestFailed')
   await rejects(write(), 'RequestFailed')
   await rejects(write(), 'RequestFailed')
   await rejects(write(), 'SessionExpired')
@@ -2448,7 +2453,7 @@ test('group identity from inventory blocks direct commands and strips private da
     const args = { sessionId, target }
     const change = { target, ticket: 'forged', value: false }
     const stale = { kind: 'Stale' }
-    await rejects(invoke('call_device', { sessionId, raw: draft(cards.find(d => d.did === did)), method: 'set_power' }), 'RequestFailed')
+    await rejects(invoke('call_device', { sessionId, raw: draft(cards.find(d => d.did === did)), method: 'set_power' }), 'RawUnavailable')
     assert.deepEqual(await invoke('read_lan_control', args), stale)
     for (const field of ['Lan', 'Power']) {
       assert.deepEqual(await invoke('set_light', { sessionId, change: { ...change, field } }), stale)
@@ -2594,21 +2599,21 @@ test('raw drafts require a unique, current individual row and the original revis
   const [first] = await list()
   const raw = draft(first)
   for (const target of [{ ...raw.target, model: 'other' }, { ...raw.target, specType: undefined }]) {
-    await rejects(send({ ...raw, target }), 'RequestFailed')
+    await rejects(send({ ...raw, target }), 'RawUnavailable')
   }
   await one(lamp.did)
-  await rejects(send(raw), 'RequestFailed')
+  await rejects(send(raw), 'RawUnavailable')
   const duplicate = await one(lamp.did)
   assert.equal(duplicate.length, 2)
-  await rejects(send(raw), 'RequestFailed')
+  await rejects(send(raw), 'RawUnavailable')
   const [next] = await one(lamp.did)
-  await rejects(send(raw), 'RequestFailed')
+  await rejects(send(raw), 'RawUnavailable')
   await one(sibling.did)
-  await rejects(send(draft(next, 1)), 'RequestFailed')
+  await rejects(send(draft(next, 1)), 'RawUnavailable')
   assert.equal(calls.filter(c => c.url.includes('/rpc/')).length, 0)
   // Reopen the renewed card with its own row and revision.
   const current = await invoke('get_devices', { sessionId })
-  await rejects(send(draft(current[0], 0)), 'RequestFailed')
+  await rejects(send(draft(current[0], 0)), 'RawUnavailable')
   assert.deepEqual(await send(draft(current[0], 1)), ['on'])
   assert.equal(calls.filter(c => c.url.includes('/rpc/')).length, 1)
 })

@@ -353,10 +353,9 @@ impl Inventory {
             || matches!(did, "." | "..")
             || did.contains(['/', '\\', '%', '?', '#'])
         {
-            anyhow::bail!("Device unavailable");
+            anyhow::bail!(crate::RawFailure::Unavailable);
         }
-        let operation =
-            Operation::begin(self, did).ok_or_else(|| anyhow::anyhow!("Device busy"))?;
+        let operation = Operation::begin(self, did).ok_or(crate::RawFailure::Busy)?;
         // A manual method may affect either view even if its reply is lost.
         let mut list = self.list.lock().unwrap();
         if let Some((country, raw)) = listed {
@@ -373,14 +372,14 @@ impl Inventory {
                         && m.row_ref == raw.row_ref
                 });
             if !valid {
-                anyhow::bail!("Device unavailable");
+                anyhow::bail!(crate::RawFailure::Unavailable);
             }
         }
         if let Some((_, member)) = list.members.get_mut(did) {
             let member = member
                 .as_mut()
                 .filter(|m| !m.group)
-                .ok_or_else(|| anyhow::anyhow!("Device unavailable"))?;
+                .ok_or(crate::RawFailure::Unavailable)?;
             member.controls = None;
             member.lan = None;
         }

@@ -36,6 +36,9 @@ pub enum Failure {
     TooManyAnswers,
     RequestFailed,
     CommandInterrupted,
+    RawUnavailable,
+    RawBusy,
+    RawRejected,
 }
 
 impl From<Failure> for JsValue {
@@ -548,7 +551,7 @@ impl Browser {
                     .map(serde_json::from_str)
                     .transpose()
                     .map_err(|_| InvalidParams)?;
-                if route.is_some_and(|name| name != "Cloud") {
+                if method.trim().is_empty() || route.is_some_and(|name| name != "Cloud") {
                     return Err(InvalidParams);
                 }
                 let operation = async {
@@ -558,7 +561,7 @@ impl Browser {
                         false,
                         async |s| {
                             if raw.revision != u64::from(s.revision) {
-                                anyhow::bail!("Stale draft");
+                                anyhow::bail!(miio::RawFailure::Unavailable);
                             }
                             s.client
                                 .call_listed_device(&s.country, &raw, &method, params, || {
@@ -697,6 +700,13 @@ impl Browser {
         let renewal = {
             let state = self.state.borrow();
             let current = state.session(id)?;
+            if let Some(outcome) = error.downcast_ref::<miio::RawFailure>() {
+                return Err(match outcome {
+                    miio::RawFailure::Busy => RawBusy,
+                    miio::RawFailure::Unavailable => RawUnavailable,
+                    miio::RawFailure::Rejected => RawRejected,
+                });
+            }
             let expired = error
                 .downcast_ref::<miio::SessionExpired>()
                 .ok_or(RequestFailed)?;

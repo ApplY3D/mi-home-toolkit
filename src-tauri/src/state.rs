@@ -34,6 +34,7 @@ pub enum CommandError {
     TooManyAnswers,
     RequestFailed,
     CommandInterrupted,
+    RawUnavailable,
     RawUnsent,
     RawRejected,
     RawTooLarge,
@@ -1032,7 +1033,7 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
             id,
             async |s| {
                 if raw.revision != s.info.revision {
-                    anyhow::bail!("Stale draft");
+                    anyhow::bail!(miio::RawFailure::Unavailable);
                 }
                 s.client
                     .call_listed_device(&s.info.country, raw, method, params, || {
@@ -1164,6 +1165,13 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
         let renewal = {
             let state = self.inner.lock().unwrap();
             let current = state.session(id)?;
+            if let Some(outcome) = error.downcast_ref::<miio::RawFailure>() {
+                return Err(match outcome {
+                    miio::RawFailure::Busy => CommandError::RawBusy,
+                    miio::RawFailure::Unavailable => CommandError::RawUnavailable,
+                    miio::RawFailure::Rejected => CommandError::RawRejected,
+                });
+            }
             let expired = error
                 .downcast_ref::<SessionExpired>()
                 .ok_or(CommandError::RequestFailed)?;
