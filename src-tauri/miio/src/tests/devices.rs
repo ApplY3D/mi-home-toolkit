@@ -211,12 +211,17 @@ async fn local_candidates_match_on_the_direct_list_and_snapshot() {
 async fn optional_wifi_telemetry_never_replaces_identity_or_owner_checks() {
     let mut first = device("1", "Lamp", "yeelink.light.color5", true);
     first["rssi"] = json!(-60);
+    first["ssid"] = json!("not for the webview");
+    first["desc"] = Value::Null;
+    first["localip"] = Value::Null;
     first["bssid"] = json!("02:00:00:00:00:01");
     let mut other = device("2", "Bulb", "yeelink.light.color5", false);
     other["localip"] = json!("192.168.1.20");
     other["token"] = json!("11".repeat(16));
     other.as_object_mut().unwrap().remove("rssi");
-    other.as_object_mut().unwrap().remove("bssid");
+    for key in ["ssid", "bssid", "p2p_id"] {
+        other.as_object_mut().unwrap().remove(key);
+    }
     let mut rows = vec![first, other.clone()];
     for (index, value) in [json!(null), json!("-60"), json!({}), json!(0), json!(-60.5)]
         .into_iter()
@@ -238,6 +243,7 @@ async fn optional_wifi_telemetry_never_replaces_identity_or_owner_checks() {
             assert_eq!(device.local_control, index == 1);
             assert!(device.token.is_empty());
             let row = serde_json::to_value(device).unwrap();
+            assert!(row.get("ssid").is_none());
             assert!(row.get("bssid").is_none());
             assert_eq!(row.get("rssi"), (index == 0).then_some(&json!(-60)));
         }

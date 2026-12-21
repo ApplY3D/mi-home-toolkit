@@ -24,7 +24,6 @@ export type Device = {
   rssi?: number
   shareFlag: number
   show_mode: number
-  ssid: string
   token: string
   rowRef?: string
   tokenRef?: string

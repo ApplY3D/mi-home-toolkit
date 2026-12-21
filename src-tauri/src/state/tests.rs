@@ -775,6 +775,7 @@ async fn transient_failures_keep_the_record_but_typed_expiry_requires_sign_in() 
                 .is_ok());
         }
         assert_eq!(bounded(restore).await.unwrap(), Err(RestoreFailed));
+        assert_eq!(app.store.index.lock().unwrap().selected, Some(id));
         assert!(app.store.records.lock().unwrap().contains_key(&id));
         assert_eq!(app.state.saved_accounts()[0].status, Status::Ready);
         assert!(app.state.inner.lock().unwrap().session.is_none());

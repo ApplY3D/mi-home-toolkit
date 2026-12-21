@@ -440,6 +440,21 @@ async fn malformed_qr_timings_never_fall_back_to_defaults() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn transient_poll_errors_keep_the_same_ticket_and_do_not_repeat_approval() {
+    for status in [408, 502, 503, 504] {
+        let mut mi = client(vec![reply(issued()), response(status, "offline")]);
+        mi.transport.append_failure(TransportError::Request);
+        mi.transport.append_response(reply(approved()));
+        mi.transport.append_response(token());
+        mi.transport.append_response(inventory(vec![]));
+        mi.login_qr("cn", |_| true).await.unwrap();
+        let calls = mi.transport.finish();
+        assert_eq!(calls.len(), 6);
+        assert!(calls[1..4].iter().all(|c| c.url.starts_with(POLL)));
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn connection_failures_have_a_retry_limit_and_a_new_attempt_uses_a_clean_jar() {
     let mut mi =
         client(vec![reply(issued()).set_cookie(

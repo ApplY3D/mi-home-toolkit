@@ -186,6 +186,7 @@ pub struct Device {
     // the remaining fields in Serde's positional representation.
     #[serde(default, rename = "bssid", skip_serializing)]
     _bssid: serde::de::IgnoredAny,
+    #[serde(default, deserialize_with = "optional_text")]
     desc: String,
     #[serde(deserialize_with = "inventory_id")]
     did: String,
@@ -193,9 +194,11 @@ pub struct Device {
     family_id: Number,
     #[serde(rename = "isOnline")]
     is_online: bool,
+    #[serde(default, deserialize_with = "optional_text")]
     latitude: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "optional_text")]
     localip: String,
+    #[serde(default, deserialize_with = "optional_text")]
     longitude: String,
     mac: String,
     model: String,
@@ -218,6 +221,7 @@ pub struct Device {
     )]
     spec_type: Option<String>,
     name: String,
+    #[serde(default, deserialize_with = "optional_text")]
     p2p_id: String,
     parent_id: String,
     parent_model: String,
@@ -236,7 +240,8 @@ pub struct Device {
     #[serde(rename = "shareFlag")]
     share_flag: Number,
     show_mode: Number,
-    ssid: String,
+    #[serde(default, rename = "ssid", skip_serializing)]
+    _ssid: serde::de::IgnoredAny,
     #[serde(default)]
     token: String,
     // Opaque identity of this inventory observation, independent of Reveal.
@@ -292,6 +297,10 @@ fn local_token(text: &str) -> Option<[u8; 16]> {
         *v = u8::from_str_radix(&text[2 * i..2 * i + 2], 16).ok()?;
     }
     (out != [0; 16] && out != [255; 16]).then_some(out)
+}
+
+fn optional_text<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 // Keep identifiers as exact strings across both IPC boundaries.

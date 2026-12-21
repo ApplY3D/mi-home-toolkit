@@ -141,6 +141,7 @@ struct Inner<T: HttpTransport> {
     // Use the verification result exactly once, for this session's initial list.
     verified_devices: bool,
     index: Index,
+    startup_restore: Option<Uuid>,
     // New key -> old key until the index write and cleanup have both settled.
     replacements: HashMap<Uuid, Uuid>,
     writable: bool,
@@ -155,6 +156,9 @@ impl<T: HttpTransport> Inner<T> {
         }
         if let Some(session) = &self.session {
             session.client.cancel_renewal();
+        }
+        if self.sequence != 0 {
+            self.startup_restore = None;
         }
         self.sequence = id.sequence;
         self.attempt = None;
@@ -241,6 +245,7 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
                 verified_devices: false,
                 writable: index.is_ok(),
                 index: index.unwrap_or_default(),
+                startup_restore: None,
                 lan,
             })),
         }
@@ -257,15 +262,16 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
         if state.frontend != frontend {
             return Err(CommandError::Cancelled);
         }
+        state.startup_restore = if frontend == 1 && state.session.is_none() {
+            state.index.selected.take()
+        } else {
+            None
+        };
         Ok(Startup {
             frontend,
             session: state.session.as_ref().map(|s| s.info.clone()),
             accounts: state.index.accounts.clone(),
-            restore: if frontend == 1 && state.session.is_none() {
-                state.index.selected.take()
-            } else {
-                None
-            },
+            restore: state.startup_restore,
             warning: !state.writable,
             lan_only: self.lan.only(),
         })
@@ -568,6 +574,27 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
             _ = cancelled => return Err(CommandError::Cancelled),
             result = verify => result,
         };
+        // Consume the startup marker before attempting restoration to break
+        // crash loops. A completed transient failure can safely rearm it.
+        if matches!(
+            client,
+            Err(CommandError::RestoreFailed | CommandError::StorageUnavailable)
+        ) {
+            let write = {
+                let mut state = self.inner.lock().unwrap();
+                state.attempt(id)?;
+                if state.startup_restore == Some(account_id) && state.session.is_none() {
+                    state.startup_restore = None;
+                    state.index.selected = Some(account_id);
+                    Some(self.commit(None))
+                } else {
+                    None
+                }
+            };
+            if let Some(write) = write {
+                let _ = written(write).await;
+            }
+        }
         login.finish(client, country, renewed, devices).await
     }
 
