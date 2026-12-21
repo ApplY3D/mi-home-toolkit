@@ -215,7 +215,11 @@ export function sleeping(field: Field) {
 
 export function fixedWidth(field: Field) {
   const kind = sleeping(field) && field.hint === 'Rgb' ? 'Rgb' : field.row.control?.domain.kind
-  return kind === 'Rgb' || kind === 'Choice'
+  return (
+    kind === 'Rgb' ||
+    kind === 'Choice' ||
+    ('piid' in field.row && field.row.sleepDomain?.kind === 'Choice')
+  )
 }
 
 export function shortcutLabel(field: Field) {
@@ -472,20 +476,28 @@ function sectionsFor(device: Device, snapshot: Snapshot, painted: Painted) {
     const asleep = switchValue(power[0], power[0].reported) === false
     if (!off && !asleep) continue
     for (const field of section.fields) {
+      const sleepingDomain = 'piid' in field.reported && field.reported.sleepDomain
       const main = 'field' in field.reported && !field.key.startsWith('Background') && !lamp
       if (
         (field.service === power[0].service || (main && field.service === undefined)) &&
-        (field.hint === 'Brightness' || field.hint === 'Temperature' || field.hint === 'Rgb')
+        (sleepingDomain ||
+          field.hint === 'Brightness' ||
+          field.hint === 'Temperature' ||
+          field.hint === 'Rgb')
       ) {
         field.off = off
         field.passive = true
         field.asleep =
           asleep &&
-          'field' in field.reported &&
+          ('field' in field.reported || !!sleepingDomain) &&
           !field.reported.control &&
           field.reported.state.kind === 'Value' &&
           !snapshot.verifySpec &&
           granted(power[0])
+        if (sleepingDomain) {
+          if (sleepingDomain.kind === 'Range') field.sleepRange = sleepingDomain
+          continue
+        }
         // Sleeping Yeelight rows keep the value but have no write grant.
         // Mirror LightField::domain for display while power is pending.
         if (field.asleep && field.hint === 'Brightness') field.sleepRange = { min: 1, max: 100 }

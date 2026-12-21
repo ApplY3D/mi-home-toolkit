@@ -305,6 +305,9 @@ pub struct Reading {
     /// Optional read-only presentation. A candidate shape carries no ticket.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<&'static str>,
+    /// Display only while the local power prerequisite is off.
+    #[serde(skip_serializing_if = "Option::is_none", rename = "sleepDomain")]
+    pub sleep_domain: Option<Domain>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hint: Option<&'static str>,
     pub piid: u32,
@@ -860,6 +863,7 @@ fn append_batch(
         complete &= isolated_error || matches!(state, ReadingState::Value { .. });
         let hint = display_hint(spec, s, p);
         services.last_mut().unwrap().properties.push(Reading {
+            sleep_domain: None,
             detail: if hint.is_none() {
                 policy::detail(spec, s, p, &state, pinned)
             } else {
