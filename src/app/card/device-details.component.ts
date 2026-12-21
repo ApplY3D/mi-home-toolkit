@@ -178,19 +178,32 @@ export class DeviceDetailsComponent {
       !this.card().reported()?.snapshot.verifySpec &&
       !this.card().cloudOffline() &&
       !this.card().stale() &&
-      this.device().isOnline &&
       !!this.device().rowRef &&
       answersAtHome(this.device()) &&
       this.overLimit() > 0
   )
-  // A status poll retires the old rows. Only an expansion or manual refresh
-  // requests another pass, even if a poll finishes while the panel is open.
+  // Keep supplemental values and their read time across polls of the same
+  // plan. Only an expansion or manual refresh asks for another pass.
   private request = linkedSignal({
     source: () => [this.card(), this.mi.auth.session()],
     computation: (): HTMLDetailsElement | null => null,
   })
+  private plan = computed(() =>
+    JSON.stringify(
+      this.card()
+        .reported()
+        ?.snapshot.services.map((s) => [s.siid, ...s.properties.map((p) => p.piid)])
+    )
+  )
+  extraTime = signal('')
   private extra = linkedSignal({
-    source: () => [this.card(), this.card().readings(), this.mi.auth.session(), this.eligible()],
+    source: () => [
+      this.card(),
+      this.plan(),
+      this.overLimit(),
+      this.mi.auth.session(),
+      this.eligible(),
+    ],
     computation: (): ReadingService[] => [],
   })
   loading = signal(false)
@@ -209,6 +222,7 @@ export class DeviceDetailsComponent {
   }
 
   toggleReport(panel: HTMLDetailsElement) {
+    this.extraTime.set('')
     this.extra.set([])
     this.request.set(panel.open ? panel : null)
   }
@@ -219,16 +233,19 @@ export class DeviceDetailsComponent {
     this.card().refresh('manual')
   }
 
-  private load(panel: HTMLDetailsElement, page: number) {
+  private load(panel: HTMLDetailsElement, page: number, previousFailed = false) {
     const previous = this.extra()
     this.loading.set(true)
     const started = this.card().readOmitted(page, (rows) => {
       this.loading.set(false)
-      if (this.destroy.destroyed || !panel.open || this.extra() !== previous || !rows?.length)
-        return
-      this.extra.set([...previous, ...rows])
-      if (rows.some((s) => s.properties.some((row) => row.state.kind === 'Offline'))) return
-      if ((page + 1) * 6 < this.overLimit()) this.load(panel, page + 1)
+      if (this.destroy.destroyed || !panel.open || this.extra() !== previous) return
+      if (rows?.length) {
+        this.extra.set([...previous, ...rows])
+        this.extraTime.set(new Date().toLocaleTimeString())
+        if (rows.some((s) => s.properties.some((row) => row.state.kind === 'Offline'))) return
+      } else if (previousFailed) return
+      // Skip one bad batch, but stop probing a device that stopped answering.
+      if ((page + 1) * 6 < this.overLimit()) this.load(panel, page + 1, !rows?.length)
     })
     if (!started) this.loading.set(false)
   }

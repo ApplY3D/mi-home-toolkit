@@ -83,7 +83,7 @@ export class MiService {
       !platform.supportsLocalLights ||
       !this.auth.lanOnly() ||
       session?.id !== this.sessionId ||
-      !this.currentRow(device)
+      !this.sameRow(device)
     )
       return null
     const { did, model, spec_type, rowRef } = device
@@ -92,7 +92,7 @@ export class MiService {
       listed: { target: { did, model, specType: spec_type }, rowRef, revision: session.revision },
       page,
     })
-    return this.auth.session() === session && this.auth.lanOnly() && this.currentRow(device)
+    return this.auth.session() === session && this.auth.lanOnly() && this.sameRow(device)
       ? rows
       : null
   }
@@ -146,8 +146,12 @@ export class MiService {
   }
 
   currentRow(device: Device) {
+    return device.isOnline && this.sameRow(device)
+  }
+
+  private sameRow(device: Device) {
     const rows = this.devices().filter((row) => row.did === device.did)
-    return rows.length === 1 && rows[0] === device && !!device.rowRef && device.isOnline
+    return rows.length === 1 && rows[0] === device && !!device.rowRef
   }
 
   commandId() {

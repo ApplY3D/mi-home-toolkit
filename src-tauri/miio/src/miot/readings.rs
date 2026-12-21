@@ -491,10 +491,11 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
         &self,
         country: &str,
         listed: &crate::RawTarget,
+        require_online: bool,
     ) -> Option<crate::LocalDevice> {
         let list = self.inventory.list.lock().unwrap();
         let member = list.members.get(&listed.target.did)?.1.as_ref()?;
-        if !member.online || member.row_ref != listed.row_ref {
+        if (require_online && !member.online) || member.row_ref != listed.row_ref {
             return None;
         }
         self.local_member(&list, country, &listed.target)

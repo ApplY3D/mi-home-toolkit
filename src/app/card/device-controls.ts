@@ -799,6 +799,8 @@ export class DeviceControls {
     }, gather)
   }
 
+  private supplemental = false
+
   // Share exclusion with refresh and gestures, without publishing a new card view.
   readOmitted(page: number, done: (rows: ReadingService[] | null) => void) {
     if (
@@ -807,7 +809,6 @@ export class DeviceControls {
       this.busy() ||
       this.stale() ||
       !this.lanOnly ||
-      !this.device.isOnline ||
       this.local() !== 'Active'
     )
       return false
@@ -816,9 +817,11 @@ export class DeviceControls {
     return this.queue.run(
       this.device.did,
       async () => {
+        this.supplemental = true
         rows = await this.mi.readOmitted(this.device, page).catch(() => null)
       },
       () => {
+        this.supplemental = false
         if (this.pending()) this.advance()
         // Release the device before the panel can request the next batch.
         done(generation === this.generation && this.inView() ? rows : null)
@@ -1522,7 +1525,7 @@ export class DeviceControls {
       () => (this.unread ? this.resume() : this.advance())
     )
     // This card's own LAN check can hold the device. The choice goes next.
-    if (started || this.checkingLan()) return
+    if (started || this.checkingLan() || this.supplemental) return
     this.choices.set(new Map())
     this.reportChange(label + ' · ' + writeMessage({ kind: 'Busy' }))
   }

@@ -165,7 +165,7 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
                 return None;
             }
             client
-                .listed_local_device(&info.country, listed)
+                .listed_local_device(&info.country, listed, false)
                 .map(|d| self.lan.access(d))
         };
         let device = access()?;
@@ -281,7 +281,7 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
                         return None;
                     }
                     s.client
-                        .listed_local_device(&s.info.country, raw)
+                        .listed_local_device(&s.info.country, raw, true)
                         .map(|d| self.lan.access(d))
                 };
                 let device = access().ok_or(CommandError::RawUnsent)?;

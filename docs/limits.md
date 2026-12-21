@@ -21,12 +21,13 @@ supplemental light controls. **LAN only** can select a subset. It tries
 to fit settings together with their prerequisites, preserving typed
 readings ahead of raw diagnostics.
 
-In **LAN only**, expanding **Device info → Reported values** on an online
+In **LAN only**, expanding **Device info → Reported values** on a
 device with a verified local report requests the remaining readable non-text
 properties in sequence, up to six per request. These extra readings are
-read-only. Closing the list stops further requests. A new status report
-discards the previous extra readings. Refresh with the list open to load
+retains the time and extra readings for the same device and property plan. Refresh with the list open to load
 them again. Automatic checks and write verification keep the same budget.
+read-only. The app skips a failed batch and stops after two consecutive
+failures or when you close the list. A regular status check
 
 [Plan::issue and Fields::complete](../src-tauri/miio/src/miot/readings/local.rs)
 can keep independent controls in **LAN only** when exactly one field
