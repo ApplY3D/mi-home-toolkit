@@ -35,7 +35,7 @@ import { Component, ElementRef, inject, input, signal } from '@angular/core'
     <span
       role="tooltip"
       [id]="tipId()"
-      class="absolute inset-x-0 top-full z-10 rounded-field bg-base-content px-3 py-2 text-start text-sm font-normal text-base-100 shadow-md"
+      class="pointer-events-none absolute inset-x-0 top-full z-10 rounded-field bg-base-content px-3 py-2 text-start text-sm font-normal text-base-100 shadow-md"
       [class.invisible]="!visible()"
       ><ng-content
     /></span>

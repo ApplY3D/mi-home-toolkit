@@ -23,6 +23,9 @@ button:enabled {
   cursor: pointer;
 }
 button[aria-disabled='true'] {
+  cursor: default;
+}
+button[aria-busy='true'] {
   cursor: wait;
 }
 .btn:not(.rounded-full, .btn-circle) {

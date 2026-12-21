@@ -848,6 +848,20 @@ it.each([true, false])(
         expect(dialog.textContent).toContain('Refresh status')
         method.form!.requestSubmit()
         expect(raw).toHaveBeenCalledTimes(2)
+        const refresh = dialog.querySelector<HTMLButtonElement>('#command-status button')!
+        refresh.click()
+        await fixture.whenStable()
+        expect(read).toHaveBeenCalledTimes(count + 1)
+        expect(raw).toHaveBeenCalledTimes(2)
+        expect(method.value).toBe('example')
+        const send = dialog.querySelector<HTMLButtonElement>('[type=submit]')!
+        await expect.poll(() => send.getAttribute('aria-disabled')).toBe('false')
+        raw.mockResolvedValueOnce({ session: initial, result: { Ok: 2 } })
+        method.form!.requestSubmit()
+        await fixture.whenStable()
+        await expect.poll(() => raw.mock.calls.length).toBe(3)
+        expect(raw.mock.lastCall![0]).toMatchObject({ route: 'LanOnly', method: 'example' })
+        expect(one).not.toHaveBeenCalled()
       }
       if (!only) {
         raw.mockResolvedValueOnce({ session: initial, result: { Ok: 2 } })
@@ -859,7 +873,7 @@ it.each([true, false])(
       method.form!.requestSubmit()
       await fixture.whenStable()
       expect(dialog.open).toBe(false)
-      expect(raw).toHaveBeenCalledTimes(only ? 2 : 3)
+      expect(raw).toHaveBeenCalledTimes(3)
     } finally {
       vi.unstubAllGlobals()
     }

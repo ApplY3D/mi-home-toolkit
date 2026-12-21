@@ -1521,6 +1521,7 @@ export class DeviceControls {
         this.exclusive.set(true)
         this.sending.set(true)
         this.changingLan.set(lan)
+        const previous = lan && this.notice.target?.text === this.message() ? this.message() : ''
         this.message.set(label + ' · Sending…')
         const stamp = new GrantStamp(this.mi)
         const result = await operation().catch((): WriteResult => ({ kind: 'Unknown' }))
@@ -1531,7 +1532,7 @@ export class DeviceControls {
         // The outcome belongs to this sign-in and device, even if the
         // inventory changed during the request. Grants belong to this row.
         const text = writeMessage(result)
-        this.message.set(text && label + ' · ' + text)
+        this.message.set([previous, text && label + ' · ' + text].filter(Boolean).join(' '))
         if (!this.current()) return
         // LAN consumes only its own grant and alone receives a rotated view on
         // the original deadline. Property grants stay valid beside it.

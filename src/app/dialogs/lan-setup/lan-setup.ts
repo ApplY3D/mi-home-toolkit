@@ -154,7 +154,10 @@ export class LanSetup {
   refreshStale() {
     if (!this.active() || this.run().length) return
     for (const light of this.lights) {
-      if (light.grant && light.grant.stamp.remaining() <= renewBefore) this.check(light)
+      if (!light.grant) continue
+      const stamp = light.grant.stamp
+      if (!stamp.current() || (light.status() !== 'on' && stamp.remaining() <= renewBefore))
+        this.check(light)
     }
   }
 
@@ -195,6 +198,7 @@ export class LanSetup {
         light.selected.set(!reply.enabled && (!this.edited || selected))
         if (selected && reply.enabled)
           this.note.set(light.device.name + ' is already on and left your selection.')
+        if (reply.enabled) return
         light.timer = setTimeout(() => {
           if (this.active() && !this.run().length) this.check(light)
         }, stamp.remaining() - renewBefore)

@@ -234,7 +234,7 @@
             {{ s.stopping() ? 'Stopping…' : 'Stop' }}
           </button>
         } @else if (run.length) {
-          @if (done < run.length || s.unknown().length) {
+          @if (done < run.length || s.unknown().length || off.length) {
             <button type="button" class="btn" (click)="s.recheck(); status.focus()">
               Check again
             </button>
