@@ -21,6 +21,8 @@ export type Field = {
   idle?: boolean
   // Explain a cloud preset that cannot recall white at this same value.
   storedWarmth?: boolean
+  pairedMode?: boolean
+  scene?: boolean
   // A Yeelight setting that is granted again once its light is on.
   asleep?: boolean
   sleepRange?: { min: number; max: number }
@@ -443,6 +445,11 @@ function sectionsFor(device: Device, snapshot: Snapshot, painted: Painted) {
       mode.panelOnly = !snapshot.verifySpec
       if (choice === 'white') mode.text = 'White'
     }
+    if (one('Rgb') && one('Temperature'))
+      for (const field of section.fields)
+        if (field.hint === 'Rgb' || field.hint === 'Temperature') field.pairedMode = true
+    if (snapshot.local === 'Active' && section.fields.filter(remembered).length > 1)
+      for (const field of section.fields) if (remembered(field)) field.scene = true
     // Either report says which of the two the light shows.
     const modal =
       mode?.panelOnly !== undefined || (snapshot.local === 'Active' && localBulb(device))

@@ -279,7 +279,7 @@ export class PropertyControlComponent {
   protected unavailable() {
     // Keep the refusal readable even if the read finishes immediately.
     clearTimeout(this.noticeTimer)
-    const busy = this.settingBlocked() && this.card().busy()
+    const busy = this.blocked() && !this.field().passive && this.card().busy()
     this.busyNotice.set(busy)
     if (busy) this.noticeTimer = setTimeout(() => this.busyNotice.set(false), 3000)
     else if (this.settingBlocked()) this.explainBlock.set(true)
@@ -770,12 +770,18 @@ export class PropertyControlComponent {
     const recall =
       (!choice && remembered(this.field())) ||
       ((!choice || choice.superseded) && this.card().pendingMode(this.field()))
+    if (value === state.value && !choice && this.field().scene) {
+      this.card().message.set(this.title() + ' · Already stored. Choose another value to switch.')
+      return false
+    }
     if (value === (choice?.value ?? state.value) && !recall) {
       if (this.field().idle || this.field().storedWarmth) {
         const setting = this.field().storedWarmth ? 'temperature' : 'color'
         this.card().message.set(
           this.title() + ' · Already stored. Choose another ' + setting + ' to switch.'
         )
+      } else if (this.field().pairedMode && !choice) {
+        this.card().message.set(this.title() + ' · Already reported. Nothing sent.')
       }
       return false
     }

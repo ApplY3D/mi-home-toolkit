@@ -2049,7 +2049,7 @@ describe('device cards', () => {
         expect(card.message()).toContain('Pending.')
         await vi.advanceTimersByTimeAsync(60_000)
         expect(mi.setProperty).toHaveBeenCalledExactlyOnceWith(device, 2, 2, 'grant', 60)
-        expect(mi.getReadings).toHaveBeenCalledTimes(2)
+        expect(mi.getReadings).toHaveBeenCalledTimes(confirms ? 2 : 3)
         expect(card.pending()).toBe(false)
         expect(card.message()).toContain('Later changes were not sent.')
         expect(card.message()).not.toContain('Pending.')
@@ -2074,7 +2074,7 @@ describe('device cards', () => {
       await vi.advanceTimersByTimeAsync(20_000)
       expect(mi.setProperty).toHaveBeenCalledExactlyOnceWith(device, 2, 2, 'grant', 60)
       expect(host.textContent).toContain('not sent')
-      expect(host.textContent).toContain('Device reports')
+      expect(host.textContent).toContain('Device reported')
       expect(host.textContent).not.toContain('Pending.')
       expect(mi.getReadings).toHaveBeenCalledTimes(3)
     })
@@ -3550,6 +3550,37 @@ describe('device cards', () => {
     ])
     expect(host.querySelector('input,select,[role=switch]')).toBeNull()
   })
+
+  it.each(['Play', 'Yeelight LAN control'])(
+    'keeps only the last %s outcome beside a keyed property warning',
+    async (label) => {
+      const play = { ...command('Playback', 'Play', 3), playback: 'play' }
+      mi.getReadings.mockImplementation(async () => ({
+        ...available,
+        services: [light, ...actionView(play).services],
+      }))
+      mi.setProperty.mockResolvedValue({ kind: 'Rejected' })
+      mi.setLight.mockResolvedValue({ kind: 'Rejected' })
+      const { fixture, find, button, settle } = await render(label === 'Play' ? station : bulb)
+      const card = fixture.componentInstance.controls()!
+      find('article [role=switch]').click()
+      await settle()
+      const warning = 'Power · Request rejected.'
+      expect(card.message()).toBe(warning)
+      for (let i = 0; i < 3; i++) {
+        if (label === 'Play') button('Play').click()
+        else find('article app-lan-control [role=switch]').click()
+        await settle()
+        await settle()
+      }
+      expect(label === 'Play' ? mi.invokeAction : mi.setLight).toHaveBeenCalledTimes(3)
+      const outcome = label === 'Play' ? 'Sent. Completion unconfirmed.' : 'Request rejected.'
+      expect(card.message()).toBe(warning + ' ' + label + ' · ' + outcome)
+      card.refresh('manual')
+      await settle()
+      expect(card.message()).toBe('')
+    }
+  )
 
   for (const mode of ['Playback', 'Identify']) {
     it(
@@ -6116,7 +6147,11 @@ describe('device cards', () => {
     })
 
     for (const [name, last, text] of [
-      ['a lasting mismatch', () => reading(64), 'Brightness · Device reports 64%.'],
+      [
+        'a lasting mismatch',
+        () => reading(64),
+        'Brightness · Device reported a different value after the change.',
+      ],
       [
         'a missing row',
         () => ({ ...available, services: [{ ...light, properties: [power] }] }),
@@ -6244,7 +6279,7 @@ describe('device cards', () => {
       }
       expect(slider().value).toBe('64')
       expect(host.querySelector('[role=status]')?.textContent).toContain(
-        'Brightness · Device reports 64%.'
+        'Brightness · Device reported a different value after the change.'
       )
       expect(mi.getReadings).toHaveBeenCalledTimes(1 + confirmations.length)
       expect(mi.setProperty).toHaveBeenCalledTimes(1)
@@ -6259,14 +6294,37 @@ describe('device cards', () => {
       expect(mi.getReadings).toHaveBeenCalledTimes(2)
     })
 
-    it('leaves an unconfirmed choice without a message when the card scrolls away', async () => {
+    it.each([
+      [{ kind: 'Rejected' }, 'Request rejected'],
+      [{ kind: 'Renewed' }, 'Session renewed'],
+      [{ kind: 'Stale' }, 'Settings changed'],
+      [{ ...matched(50), pending: true }, 'Pending.'],
+    ] as const)(
+      'retains a hidden write outcome %s and blocks a premature return',
+      async (reply, text) => {
+        const first = pending()
+        mi.setProperty.mockReturnValueOnce(first.promise)
+        const { show, fixture, settle } = await choose('pointer', 50)
+        show(false)
+        show(true)
+        await settle()
+        const card = fixture.componentInstance.controls()!
+        expect(card.locked()).toBe(true)
+        first.resolve(reply)
+        await settle()
+        expect(card.message()).toContain(text)
+        expect(mi.setProperty).toHaveBeenCalledTimes(1)
+      }
+    )
+
+    it('keeps an unconfirmed change visible when the card scrolls away', async () => {
       mi.setProperty.mockResolvedValueOnce(differs(64))
       const { host, slider, settle, show } = await choose('pointer', 50)
       show(false)
       await settle()
       await vi.advanceTimersByTimeAsync(10_000)
       expect(mi.getReadings).toHaveBeenCalledTimes(1)
-      expect(host.querySelector('[role=status]')).toBeNull()
+      expect(host.textContent).toContain('Change unconfirmed')
       show(true)
       await settle()
       expect(mi.getReadings).toHaveBeenCalledTimes(2)
@@ -6693,6 +6751,28 @@ describe('device cards', () => {
         expect(send).toHaveBeenCalledTimes(1)
         expect(other).not.toHaveBeenCalled()
         expect(panel.textContent).toMatch(/not sent|Already stored/)
+      }
+    )
+
+    it.each(['yeelink.light.color3', 'yeelink.light.color4'])(
+      'keeps cloud keys and explains an equal paired warmth for %s',
+      async (model) => {
+        mi.getReadings.mockResolvedValue({
+          ...lightReport('Color', 4000, 'first'),
+          lights: snapshot.lights,
+        })
+        const { open, button, settle, fixture } = await render({ ...bulb, model })
+        const panel = await open()
+        expect(
+          fixture.componentInstance
+            .controls()
+            ?.view()
+            ?.shortcuts.map((f) => f.key)
+        ).toContain('Temperature')
+        button('4000 K').click()
+        await settle()
+        expect(panel.textContent).toContain('Already reported')
+        expect(mi.setProperty).not.toHaveBeenCalled()
       }
     )
 
