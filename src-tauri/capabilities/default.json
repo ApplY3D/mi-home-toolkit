@@ -14,8 +14,6 @@
     "core:resources:default",
     "core:menu:default",
     "core:tray:default",
-    "shell:allow-open",
-    "http:default",
-    "log:default"
+    "shell:allow-open"
   ]
 }
