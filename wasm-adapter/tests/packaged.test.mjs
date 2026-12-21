@@ -76,7 +76,7 @@ test('one packaged read enables controls before registry completion and after re
     const prepare = app.prepare()
     const grant = ticket(await app.read())
     const [asset] = app.calls.filter(Array.isArray)
-    assert.match(asset[0], /^\/assets\/miot\/\d\d\.br$/)
+    assert.match(asset[0], /^\/assets\/miot\/\d\d\.bin$/)
     assert.deepEqual(asset.slice(1), ['omit', 'same-origin', 'error'])
     assert.deepEqual(app.calls.filter(call => call !== '/miot-spec-v2/instances'),
       [asset, '/app/miotspec/prop/get'])

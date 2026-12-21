@@ -43,7 +43,7 @@ Use `x-uproxy-status` for the upstream status, `x-uproxy-redirect-location`
 for a redirect and `x-uproxy-set-cookies` for a JSON array of individual
 Set-Cookie values. The app follows redirects itself.
 
-Serve `assets/miot/*.br` as opaque bytes without `Content-Encoding: br`.
+Serve `assets/miot/*.bin` as opaque bytes without `Content-Encoding: br`.
 Deploy the matching WASM and [catalog](../specs/miot/README.md) together.
 
 ## Tests
