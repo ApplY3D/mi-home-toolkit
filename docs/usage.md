@@ -4,7 +4,8 @@
 
 - **Password** — Use your email, phone number or Xiaomi account ID.
   Complete the CAPTCHA or two-factor verification by SMS or email if prompted.
-- **QR code** — Choose **Sign in with QR code → Show QR code**. Scan with
+- **QR code** — Choose **Sign in with QR code**. On desktop, choose
+  **Show QR code**. The browser requests it immediately. Scan with
   **+ → Scan** in Xiaomi Home and confirm on your phone. Keep the code
   private. If it expires, choose **Get a new code**.
 
@@ -26,17 +27,20 @@ To pin an outlet switch, open the plug and choose **Edit card → Choose
 shortcuts**. Select the switch (the indicator light is separate) and press
 **Done**.
 
-Release a slider to send a change. For typed values, press **Enter** or
-**Done**. Leaving the field cancels the edit.
+Release a slider to send a change. For typed values, choose **Set** or
+press **Enter** or **Done**. Leaving the editor cancels the edit. Use a
+decimal point if the app cannot distinguish a comma from a thousands separator.
 
 For **Vendor** settings, check the unit and property number when names
-repeat. A single value can change several options.
+repeat. A single value can change several options. Pin only settings
+you understand. A tap on a pinned switch can change the device immediately.
 
 ## Device info
 
 Compare **Device list** (Xiaomi’s online status) with **Status read**
 (the app’s last check). **Reported values** lists actual readings.
-**Capabilities** can include features your firmware lacks.
+**Capabilities** can include features your firmware lacks. For a bug report,
+open **Diagnostic summary**, review the text, then choose **Copy**.
 
 Use **Reveal** to see a token when available. Keep it private.
 Local control works without revealing it.
@@ -84,6 +88,16 @@ or at sign-in. Select the lights and confirm.
 
 ## Troubleshooting
 
+- **App already running** — Only one copy can use the same app data folder.
+  Return to the first window. If the app cannot open that folder, check its
+  permissions and restart.
+- **macOS blocks launch** — Desktop builds use ad hoc signing and are not
+  notarized. Verify the download source and review the warning in **System
+  Settings → Privacy & Security**. After an upgrade, macOS may ask again
+  for Keychain or Local Network access.
+- **Outdated device definitions** — **Settings → Clear cache** removes
+  downloaded specifications. The bundled catalog remains available.
+
 - **Sign-in failed** — Try your password instead of QR. For lockouts, see [Xiaomi account help](https://account.xiaomi.com/helpcenter/faq/en_US/01.guide/02.login/faq-3).
 - **Missing device** — Check the server, clear the search with **Escape**
   and refresh the list. Refresh again after changing networks.
@@ -93,6 +107,7 @@ or at sign-in. Select the lights and confirm.
 - **No command reply** — Check the device before sending again.
   If a LAN check fails before delivery, **Auto** may show Xiaomi Cloud
   for the next **Send**. The app never retries a raw command automatically.
+  Closing the dialog while waiting does not recall the command.
 
 ## Updates
 
