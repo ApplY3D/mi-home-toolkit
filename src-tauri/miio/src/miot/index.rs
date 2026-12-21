@@ -52,9 +52,9 @@ impl Index {
     }
 
     pub(super) fn inherit(&mut self, old: &Self) {
-        if self.instances == old.instances {
-            self.generation = old.generation.clone();
-        }
+        // Changed mappings retire their own records before publication.
+        // The shared generation tracks continuity of healthy checks only.
+        self.generation = old.generation.clone();
     }
 
     pub fn validate(mut self) -> Result<Self, Failure> {

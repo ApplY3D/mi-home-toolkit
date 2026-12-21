@@ -75,7 +75,7 @@ export function formatBytes(bytes: number) {
             <p id="route-note" class="secondary mt-1.5">
               {{
                 auth.lanOnly()
-                  ? 'Controls devices locally. Sign-in and the device list still use Xiaomi Cloud. MIoT devices need online specifications.'
+                  ? 'Controls devices locally. Sign-in and the device list still use Xiaomi Cloud. Missing specifications may download on demand.'
                   : 'Uses Xiaomi miIO when available on your local network, otherwise Xiaomi Cloud.'
               }}
             </p>
@@ -165,7 +165,7 @@ export function formatBytes(bytes: number) {
             </button>
           </div>
           <p class="secondary mt-1.5">
-            Downloaded device specifications. They download again when needed.
+            Clears downloaded specifications. Bundled specifications stay available.
           </p>
           @if (failed()) {
             <p role="alert" class="mt-1.5">Could not clear the cache. Try again.</p>

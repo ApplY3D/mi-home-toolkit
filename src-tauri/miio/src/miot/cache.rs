@@ -25,6 +25,23 @@ pub(super) struct SpecEntry {
 pub(super) struct Specs<const N: usize>(Mutex<Vec<(Release, Arc<SpecEntry>)>>);
 
 impl<const N: usize> Specs<N> {
+    pub fn package_entry(
+        &self,
+        release: &Release,
+        now: u64,
+    ) -> Result<Arc<SpecEntry>, Unavailable> {
+        // Never revive old grants, even when a plan still holds the old entry.
+        self.0.lock().unwrap().retain(|(key, entry)| {
+            key != release
+                || if entry.record.initialized() {
+                    !entry.record.empty_after_check()
+                } else {
+                    !entry.retired.load(std::sync::atomic::Ordering::Acquire)
+                }
+        });
+        self.entry(release, now)
+    }
+
     pub fn entry(&self, release: &Release, now: u64) -> Result<Arc<SpecEntry>, Unavailable> {
         let mut entries = self.0.lock().unwrap();
         // Reserve a full slot even for a hit. It can start a larger refresh.
@@ -89,11 +106,20 @@ impl<const N: usize> Specs<N> {
             .any(|(_, e)| Arc::ptr_eq(e, entry))
     }
 
-    pub fn retire_conflicts(&self, index: &super::Index) {
+    pub fn retire_conflicts(&self, previous: Option<&super::Index>, index: &super::Index) {
         for (release, entry) in self.0.lock().unwrap().iter() {
-            if !entry.record.initialized()
-                && index.resolve(&release.model, None).ok().flatten() != Some(release)
-            {
+            if index.resolve(&release.model, None).ok().flatten() != Some(release) {
+                // A later registry rollback must not restore an old ticket.
+                if previous.is_some_and(|old| {
+                    old.resolve(&release.model, None).ok().flatten() == Some(release)
+                }) || index
+                    .resolve(&release.model, Some(&release.urn))
+                    .ok()
+                    .flatten()
+                    != Some(release)
+                {
+                    entry.record.require_check();
+                }
                 entry
                     .retired
                     .store(true, std::sync::atomic::Ordering::Release);
@@ -115,7 +141,7 @@ impl<const N: usize> Specs<N> {
     pub fn clear(&self) {
         self.0.lock().unwrap().retain(|(_, entry)| {
             entry.record.clear();
-            Arc::strong_count(entry) > 1
+            entry.record.initialized() && Arc::strong_count(entry) > 1
         });
     }
 }
@@ -253,6 +279,14 @@ impl<T> Entry<T> {
         self.state.lock().unwrap().failure
     }
 
+    fn empty_after_check(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        state.value.is_none()
+            && state.flight.upgrade().is_none()
+            && matches!(state.failure, None | Some(Failure::Outage))
+            && state.retry != Retry::Invalidate
+    }
+
     pub fn ready(&self) -> Option<Arc<T>> {
         self.ready_for(false)
     }
@@ -274,11 +308,12 @@ impl Entry<Record<super::Index>> {
     // observed conflict takes precedence, even if the stored record expired.
     pub fn permits_package(&self, release: &Release) -> bool {
         let state = self.state.lock().unwrap();
-        state.retry == Retry::None
+        state.retry != Retry::Invalidate
+            && (state.retry == Retry::None || matches!(state.failure, Some(Failure::Outage)))
             && (state.flight.upgrade().is_none() || state.pending == Retry::None)
             && !matches!(state.failure, Some(Failure::Invalid))
             && state.value.as_ref().is_none_or(|old| {
-                !old.retry && old.data.resolve(&release.model, None).ok().flatten() == Some(release)
+                old.data.resolve(&release.model, None).ok().flatten() == Some(release)
             })
     }
 }

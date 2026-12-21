@@ -339,7 +339,8 @@ impl<S: Store> Catalog<S> {
             let index: Index = serde_json::from_slice(&body).map_err(|_| Failure::Transient)?;
             match index.validate() {
                 Ok(index) => {
-                    self.specs.retire_conflicts(&index);
+                    self.specs
+                        .retire_conflicts(self.index.current().as_ref().map(|r| &r.data), &index);
                     Ok(index)
                 }
                 Err(error) => {
@@ -381,7 +382,7 @@ impl<S: Store> Catalog<S> {
         self.index.clear();
         self.specs.clear();
         *self.last_miss.lock().unwrap() = None;
-        self.store.clear().await
+        self.bundle.clear(&self.store).await
     }
 
     pub async fn lookup(
