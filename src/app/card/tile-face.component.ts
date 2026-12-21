@@ -12,7 +12,7 @@ export const colors = [
 // buttons and attaches the device handlers.
 export function choiceButtons(field: Field, shortcut: boolean) {
   const { control, state } = field.row
-  const domain = control?.domain
+  const domain = control?.domain ?? ('piid' in field.row ? field.row.sleepDomain : undefined)
   if (domain?.kind !== 'Choice' || state.kind !== 'Value') return
   const speed = field.hint === 'Speed'
   const inline =
@@ -40,7 +40,7 @@ export function choiceButtons(field: Field, shortcut: boolean) {
   host: { class: 'block min-w-0 grow' },
   template: `
     @let item = field();
-    @let domain = item.row.control?.domain;
+    @let domain = item.row.control?.domain ?? sleepDomain(item);
     @let state = item.row.state;
     @if (state.kind === 'Value' && (domain || sleeping(item))) {
       @switch (domain?.kind ?? (item.hint === 'Rgb' ? 'Rgb' : 'Range')) {
@@ -165,6 +165,7 @@ export class TileFaceComponent {
   rgbHex = rgbHex
   format = format
   sleeping = sleeping
+  sleepDomain = ({ row }: Field) => ('piid' in row ? row.sleepDomain : undefined)
 
   level(field: Field, value: number | string | boolean) {
     if (field.off) return 0

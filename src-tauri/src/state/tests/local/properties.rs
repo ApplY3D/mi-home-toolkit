@@ -101,6 +101,18 @@ impl Rig {
 }
 
 #[tokio::test(start_paused = true)]
+async fn powered_down_fan_keeps_display_range_without_a_grant() {
+    let rig = Rig::fan(true).await;
+    let mut off = rows(1);
+    off[1]["value"] = json!(false);
+    rig.script([off]);
+    let report = rig.status().await;
+    let speed = &report["services"][0]["properties"][1];
+    assert_eq!(speed["sleepDomain"]["kind"], "Range");
+    assert!(speed.get("control").is_none());
+}
+
+#[tokio::test(start_paused = true)]
 async fn fan_uses_published_iids_even_if_cloud_reports_offline() {
     let rig = Rig::fan(true).await;
     rig.script([rows(1), rows(1), ack(0), rows(3)]);

@@ -1735,6 +1735,22 @@ describe('a bulb that answers at home', () => {
     }
   )
 
+  it('keeps a passive fan speed tile only with an explicit sleeping domain', async () => {
+    const report = fanReport('Active', false, 1, 2)
+    const [power, speed] = report.services[0].properties
+    power.control = { ticket: 'power', domain: { kind: 'Toggle' } }
+    speed.sleepDomain = speed.control!.domain
+    delete speed.control
+    house.getReadings.mockResolvedValue(report)
+    const { card, host } = await render(fanDevice)
+    expect(
+      card()
+        .view()
+        ?.shortcuts.some((f) => f.hint === 'Speed' && f.asleep)
+    ).toBe(true)
+    expect(host.querySelector('article input')).toBeNull()
+  })
+
   it.each([true, false])(
     'keeps unambiguous power only when all omissions are text, text=%s',
     async (text) => {
@@ -2223,6 +2239,17 @@ describe('a bulb that answers at home', () => {
       host.querySelector<HTMLElement>('[aria-label="Refresh device"]')!.click()
       await advance()
       expect(TestBed.inject(MiService).getDevice).not.toHaveBeenCalled()
+    })
+
+    it('forces one fresh local report after a missed write without repeating it', async () => {
+      const { write, advance, card } = await start()
+      house.fail = 'Unsent'
+      write('Brightness', 50)
+      await advance(5000)
+      expect(house.getReadings.mock.lastCall).toEqual([bulb, true])
+      expect(house.setLight).toHaveBeenCalledOnce()
+      expect(card().local()).toBe('Active')
+      expect(card().message()).toContain('not sent')
     })
 
     it('says plainly when the bulb is out of reach, and recovers by itself', async () => {

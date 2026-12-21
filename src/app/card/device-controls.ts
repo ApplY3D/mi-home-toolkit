@@ -579,6 +579,7 @@ export class DeviceControls {
   // The bulb reported a change that no read has shown yet.
   private changed = false
   private localVerified = false
+  private retryLocal = false
   private gathering?: ReturnType<typeof setTimeout>
   private info = false
   // A finished read waits here for the end of a gesture.
@@ -896,15 +897,16 @@ export class DeviceControls {
     this.stopTimer()
     const previous = this.readings()
     const force =
-      manual &&
-      (!!this.missedOffline() ||
-        previous?.kind === 'NoSpec' ||
-        previous?.kind === 'Stale' ||
-        previous?.kind === 'SpecUnavailable' ||
-        previous?.kind === 'LanOnly' ||
-        (previous?.kind === 'ReadFailed' &&
-          (previous.local === 'Standby' || previous.local === 'Cooldown')) ||
-        (previous?.kind === 'Available' && previous.verifySpec))
+      this.retryLocal ||
+      (manual &&
+        (!!this.missedOffline() ||
+          previous?.kind === 'NoSpec' ||
+          previous?.kind === 'Stale' ||
+          previous?.kind === 'SpecUnavailable' ||
+          previous?.kind === 'LanOnly' ||
+          (previous?.kind === 'ReadFailed' &&
+            (previous.local === 'Standby' || previous.local === 'Cooldown')) ||
+          (previous?.kind === 'Available' && previous.verifySpec)))
     const notice = manual && this.message()
     // Failed LAN checks wait for Retry status. Nothing polls them.
     if (manual || (mode === 'auto' && this.lan()?.kind !== 'Available')) this.lanWanted = true
@@ -943,6 +945,7 @@ export class DeviceControls {
         this.unread = false
         this.retire()
         try {
+          this.retryLocal = false
           await this.read(force, generation, notice)
         } finally {
           settle()
@@ -1473,6 +1476,17 @@ export class DeviceControls {
           return
         }
         if (this.message() === progress) this.message.set('')
+        if (this.lanOnly && (result?.kind === 'Unsent' || result?.kind === 'Stale')) {
+          // Check the local route once despite the cooldown. Never replay a
+          // failed local write back to the very same device.
+          this.retryLocal = true
+          if (result.kind === 'Unsent' && this.choices().size === 1 && wanted()) {
+            this.choices.set(new Map())
+            this.reportChange(this.unsent([choice]), key)
+            this.unread = true
+            return this.retire()
+          }
+        }
         if (result?.kind === 'Unsent' && choice.setting && this.choices().size > 1) {
           const next = new Map(this.choices())
           next.delete(key)
@@ -1481,7 +1495,7 @@ export class DeviceControls {
           this.message.set(this.droppedNotice)
           return this.retire()
         }
-        if (result?.kind === 'Unsent' && !choice.setting) {
+        if (result?.kind === 'Unsent' && !choice.setting && (!this.lanOnly || !wanted())) {
           const now = this.choices().get(key)
           if (now?.superseded) {
             const next = new Map(this.choices())
@@ -1549,7 +1563,12 @@ export class DeviceControls {
       this.retire()
       this.unread = true
       this.reportChange(
-        label + ' · ' + writeMessage(result) + (later ? ' ' + droppedLater : ''),
+        label +
+          ' · ' +
+          (this.lanOnly && result.kind === 'Stale'
+            ? 'Couldn’t verify settings. Nothing sent.'
+            : writeMessage(result)) +
+          (later ? ' ' + droppedLater : ''),
         key
       )
       return

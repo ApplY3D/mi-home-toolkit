@@ -265,6 +265,17 @@ impl Snapshot {
                 }
                 let Some(mut peers) = capability.dependencies(spec, metadata, service, local)
                 else {
+                    if local
+                        && complete
+                        && matches!(
+                            capability.role,
+                            super::policy::Role::Fan | super::policy::Role::Light
+                        ) && service.properties.iter().any(|p| {
+                        p.hint == Some("Power")
+                            && matches!(&p.state, ReadingState::Value {value,..} if value == false)
+                    }) {
+                        service.properties[i].sleep_domain = Some(capability.domain);
+                    }
                     continue;
                 };
                 view.refresh_required |= !setting && !capability.role.specialized();
