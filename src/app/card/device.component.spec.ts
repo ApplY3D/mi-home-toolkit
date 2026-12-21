@@ -5217,7 +5217,7 @@ describe('device cards', () => {
     expect(panel.textContent).toContain('Cloud check skipped (listed offline)')
     mi.getReadings.mockResolvedValueOnce({ kind: 'ReadFailed', local })
     await replace({ ...device, isOnline: true })
-    expect(panel.textContent).toContain('Cloud read failed')
+    expect(panel.textContent).toContain('Couldn’t get device status.')
     expect(panel.textContent).not.toContain('Cloud check skipped')
     mi.getReadings.mockResolvedValueOnce({
       ...available,
@@ -5947,7 +5947,7 @@ describe('device cards', () => {
       copy.click()
       card.readings.set(undefined)
       await settle()
-      expect(preview.value).toBe(prefix + 'Result: Unknown')
+      expect(preview.value).toBe(prefix + 'Result: Checking…')
       slow.resolve(null)
       await settle()
       expect(status.textContent).toBe('')
@@ -6996,7 +6996,7 @@ describe('device cards', () => {
       expect(article.querySelector('input,[role=switch],.shortcut-tiles')).toBeNull()
       await advance(20 * 60_000)
       expect(mi.getReadings).toHaveBeenCalledTimes(1)
-      expect(article.textContent).not.toContain('out of date')
+      expect(article.textContent).toContain('out of date')
     })
 
     it('opens the layout editor only on a real report', async () => {

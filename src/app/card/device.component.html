@@ -108,7 +108,7 @@
               <h2 #title tabindex="-1">
                 {{ device.name }}<small aria-live="polite">{{ summary }}</small>
               </h2>
-              @if (card.canRead && !card.group) {
+              @if (card.canRead) {
                 <button
                   #refreshPanel
                   type="button"

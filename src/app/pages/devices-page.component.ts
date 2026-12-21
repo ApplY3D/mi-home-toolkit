@@ -162,11 +162,17 @@ import { supportsLan } from '../card/device-view'
             #card
             class="min-w-0"
             [hidden]="
-              results && !results.has(card) && !card.panel() &&
-              !card.controls()?.pending() && !card.controls()?.message() &&
-              !card.controls()?.commandUnconfirmed() && !card.refreshFailed() && !card.commandPending()
+              entry.device &&
+              results &&
+              !results.has(card) &&
+              !card.panel() &&
+              !card.controls()?.pending() &&
+              !card.controls()?.message() &&
+              !card.controls()?.commandUnconfirmed() &&
+              !card.refreshFailed() &&
+              !card.commandPending()
             "
-            [inert]="devicesQuery.isFetching() || lanOpen()"
+            [inert]="lanOpen()"
             [device]="entry.device"
             [setupOpen]="lanOpen()"
             [reviewing]="commands.draft()?.did === entry.did && commands.reviewing()"

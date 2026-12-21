@@ -327,7 +327,7 @@ export class DeviceControls {
   spinning = signal(false)
   busy = computed(() => this.working() || this.manual() || this.pending())
   commandUnconfirmed = this.mi.auth.commandWarning(this.device)
-  refreshBusy = computed(() => this.busy() && !this.commandPending() && !this.reviewing())
+  refreshBusy = computed(() => this.working() || this.pending())
   // Property controls accept the next choice while an earlier one settles. A
   // replacement card shows the last view without grants until its own read.
   locked = computed(
@@ -396,7 +396,12 @@ export class DeviceControls {
         local.Skipped === 'Text' && !this.lanOnly
           ? 'Auto keeps text fields on Xiaomi Cloud.'
           : skipped[local.Skipped]
-      return 'Local read skipped. ' + reason
+      return (
+        'Local read skipped. ' +
+        (this.device.isOnline
+          ? reason
+          : reason.replace(' Retry status.', ' Refresh the device list.'))
+      )
     }
     return ''
   })
@@ -449,7 +454,7 @@ export class DeviceControls {
       case 'LanOnly':
         return 'Unavailable with LAN only'
       case 'ReadFailed':
-        return 'Cloud read failed'
+        return 'Couldn’t get device status.'
       case 'NoSpec':
         return 'No matching specification'
       case 'Unsupported':
@@ -513,6 +518,12 @@ export class DeviceControls {
   onCard = computed(() => {
     const view = this.view()
     return view ? resolveLayout(this.order() ?? view.defaults, view.shortcuts) : []
+  })
+  facts = computed(() => {
+    const pinned = this.onCard()
+    return (
+      this.view()?.facts.filter((fact) => !pinned.some(({ field }) => field.key === fact.key)) ?? []
+    )
   })
   retry = computed(() => {
     if (this.missedOffline()) return false
@@ -752,7 +763,12 @@ export class DeviceControls {
     if (!this.device.isOnline && this.local() !== 'Active') {
       if (!this.retryDue()) return
     } else if (this.local() === 'Active' ? this.incomplete() : !localBulb(this.device)) {
-      if (!this.localVerified || (this.stamp?.age() ?? 0) < localRetryDelay) return
+      const localRetry =
+        this.lanOnly &&
+        (this.local() === 'Standby' ||
+          this.local() === 'Cooldown' ||
+          (this.local() === 'Active' && this.answered()))
+      if ((!localRetry && !this.localVerified) || (this.stamp?.age() ?? 0) < localRetryDelay) return
     }
     this.changed = true
     this.gathering ??= setTimeout(() => {
@@ -815,7 +831,7 @@ export class DeviceControls {
     const hasControls =
       view?.sections.some((section) => section.fields.some(granted)) || view?.actions.length
     const remaining = this.remaining()
-    if (hasControls && remaining <= 0) {
+    if ((hasControls || this.answered()) && remaining <= 0) {
       this.dropEdit()
       this.stale.set(true)
       return
@@ -828,6 +844,7 @@ export class DeviceControls {
     if (defer > 0) waits.push(defer)
     else this.checkLan()
     if (hasControls) waits.push(this.edit ? remaining : remaining - renewBefore)
+    else if (this.answered()) waits.push(remaining)
     if (this.needsLanRenewal() && !this.checkingLan() && !this.edit)
       waits.push((this.lanStamp?.remaining() ?? 0) - renewBefore)
     if (!waits.length) return
@@ -863,6 +880,8 @@ export class DeviceControls {
         previous?.kind === 'Stale' ||
         previous?.kind === 'SpecUnavailable' ||
         previous?.kind === 'LanOnly' ||
+        (previous?.kind === 'ReadFailed' &&
+          (previous.local === 'Standby' || previous.local === 'Cooldown')) ||
         (previous?.kind === 'Available' && previous.verifySpec))
     const notice = manual && this.message()
     // Failed LAN checks wait for Retry status. Nothing polls them.

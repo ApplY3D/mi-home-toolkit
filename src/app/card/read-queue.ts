@@ -59,7 +59,7 @@ export class ReadQueue {
     return last?.device === identity(device) && last.scope === scope ? last.readings : undefined
   }
 
-  // Call with each accepted device list. Departed, offline, repeated and
+  // Call with each accepted device list. Departed, newly offline, repeated and
   // changed devices lose their placeholder at once, even if they come back.
   prune(devices: Device[]) {
     const current = new Map<string, Device | null>()
@@ -76,7 +76,13 @@ export class ReadQueue {
   }
 
   replace(did: string, device?: Device | null) {
-    if (!device?.isOnline || this.last.get(did)?.device !== identity(device)) this.last.delete(did)
+    const last = this.last.get(did)
+    if (
+      !device ||
+      last?.device !== identity(device) ||
+      (!device.isOnline && !(answersAtHome(device) && last.readings.local === 'Active'))
+    )
+      this.last.delete(did)
   }
 
   forget(did: string) {

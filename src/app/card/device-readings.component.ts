@@ -81,9 +81,9 @@ import { PropertyControlComponent } from './property-control.component'
             }
           </div>
         }
-        @if (view.facts.length && !view.direct.length) {
+        @if (card.facts().length && !view.direct.length) {
           <dl class="flex flex-wrap justify-between gap-x-3 gap-y-1">
-            @for (fact of view.facts; track fact.key) {
+            @for (fact of card.facts(); track fact.key) {
               <div class="min-w-0">
                 <dt class="secondary">{{ shortcutLabel(fact) }}</dt>
                 @let hex = fact.row.state.kind === 'Value' ? rgbHex(fact.row.state.value) : '';

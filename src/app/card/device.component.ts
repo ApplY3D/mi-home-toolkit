@@ -71,7 +71,10 @@ export class DeviceComponent {
   reviewing = input(false)
   manual = computed(() => this.setupOpen() || this.commandPending() || this.reviewing())
   currentDevice = linkedSignal(() => this.device())
-  refreshFailed = linkedSignal({ source: this.device, computation: () => false })
+  refreshFailed = linkedSignal({
+    source: () => [this.device(), this.controls()?.reported()],
+    computation: () => false,
+  })
   // A renewed client can replace every row, even when the sign-in, region
   // and device are unchanged. Only presentation survives that replacement.
   private presentation = computed(() => {
@@ -227,9 +230,9 @@ export class DeviceComponent {
         target === 'raw'
           ? sheet?.querySelector<HTMLButtonElement>('app-device-details [aria-haspopup="dialog"]')
           : target === 'edit'
-            ? this.editLink()?.nativeElement
+            ? untracked(this.editLink)?.nativeElement
             : target === 'info'
-              ? this.infoLink()?.nativeElement
+              ? untracked(this.infoLink)?.nativeElement
               : null
       if (sheet)
         sheet.scrollTop = link ? (target === 'raw' ? this.infoScroll : this.panelScroll) : 0
@@ -417,10 +420,11 @@ export class DeviceComponent {
     const card = this.controls()
     if (!card || card.working() || card.pending() || (this.manual() && !afterCommand)) return
     // Retry the known local address directly, even without internet access.
-    if (card.lanOnly || (!afterCommand && (card.local() === 'Active' || card.missedOffline()))) {
+    if (card.lanOnly || (!afterCommand && card.local() === 'Active')) {
       this.refreshFailed.set(false)
       return card.refresh('manual')
     }
+    const retryLocal = !!card.missedOffline()
     card.cancelEdit()
     card.refreshingDevice.set(true)
     const notice = card.message()
@@ -447,9 +451,15 @@ export class DeviceComponent {
       }
       const next = this.controls()
       checkStatus =
-        sameNotice && !!updated && next?.device === updated && next.message === card.message
+        (sameNotice || retryLocal) &&
+        !!updated &&
+        next?.device === updated &&
+        next.message === card.message
     } catch {
-      if (!this.destroy.destroyed && this.controls() === card) this.refreshFailed.set(true)
+      if (!this.destroy.destroyed && this.controls() === card) {
+        this.refreshFailed.set(true)
+        checkStatus = retryLocal
+      }
     } finally {
       card.refreshingDevice.set(false)
       if (checkStatus || this.controls() === card) this.resume(checkStatus)
