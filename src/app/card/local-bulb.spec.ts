@@ -416,6 +416,42 @@ describe('a bulb that answers at home', () => {
     if (!home) expect(card().message()).toContain('Last change not sent')
   })
 
+  it('waits for the fresh mode after a lagging readback before restoring white', async () => {
+    house.set({ white: true })
+    const { write, advance, card } = await render()
+    const lag = structuredClone(card().readings() as Extract<Readings, { kind: 'Available' }>)
+    const send = house.setLight.getMockImplementation()!
+    house.setLight.mockImplementationOnce(async (...args) => {
+      // The first status response still shows white.
+      const result = await send(...args)
+      return result.kind === 'Acknowledged'
+        ? ({
+            ...result,
+            check: { kind: 'Different', state: lag.lights![3].state },
+            view: lag,
+          } as WriteResult)
+        : result
+    })
+    house.during = () => write('Temperature', 4000)
+    write('Rgb', 0xffac44)
+    await advance(5000)
+    expect(house.sent).toEqual(['local Rgb 16755780', 'local Temperature 4000'])
+  })
+
+  it('checks a lagging report after uncertain delivery exactly once more', async () => {
+    const { write, advance, field, card } = await render()
+    const lag = structuredClone(card().readings()!)
+    house.getReadings.mockResolvedValueOnce(lag)
+    house.fail = 'Unknown'
+    write('Brightness', 35)
+    await advance(2000)
+    expect(field('Brightness').row.state).toMatchObject({ value: 35 })
+    await advance(30_000)
+    expect(house.getReadings).toHaveBeenCalledTimes(3)
+    expect(house.setLight).toHaveBeenCalledOnce()
+    expect(card().message()).toContain('Delivery uncertain')
+  })
+
   it('does not send a later Off after uncertain delivery', async () => {
     const { write, advance, card } = await render()
     house.fail = 'Unknown'
@@ -471,6 +507,10 @@ describe('a bulb that answers at home', () => {
     await advance(300)
     expect(button('Use white')).toBeUndefined()
     expect(button('Use previous color')).toBeUndefined()
+    button('4000 K')!.click()
+    await advance()
+    expect(house.setLight).not.toHaveBeenCalled()
+    expect(button('4000 K')!.closest('dialog')!.textContent).toContain('Already stored')
     // In a scene, one of the two inactive values may be missing.
     const partial = house.local()
     const rgb = partial.lights!.find((row) => row.field === 'Rgb')!

@@ -249,7 +249,7 @@ it('retires an open draft on sibling renewal, ignores a late list and reveals th
   dialog.close()
   await fixture.whenStable()
   expect(raw).not.toHaveBeenCalled()
-  expect(cards().length).toBe(1)
+  await expect.poll(() => cards().length).toBe(1)
   reveal.mockReturnValueOnce('synthetic')
   await info()
   await click('Reveal')

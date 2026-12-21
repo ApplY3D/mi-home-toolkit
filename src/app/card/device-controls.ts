@@ -20,7 +20,6 @@ import { writeMessage } from './write-message'
 import {
   answersAtHome,
   type Field,
-  format,
   granted,
   isGroup,
   localBulb,
@@ -176,6 +175,26 @@ function sameSettings(
     only(field.hint) === field.reported
   const power = only('Power')?.state
   const on = power?.kind === 'Value' && power.value === true
+  // Off only needs the same unambiguous power switch and a fresh grant.
+  if (
+    field.hint === 'Power' &&
+    choices.get(field.key)?.value === false &&
+    only('Power') === field.reported &&
+    on &&
+    !after.verifySpec
+  ) {
+    const prior = old.find(([key]) => key === field.key)?.[1]
+    const next = current.get(field.key)
+    return (
+      prior?.label === next?.label &&
+      prior?.row.hint === 'Power' &&
+      prior.row.label === next?.row.label &&
+      prior.row.state.kind === 'Value' &&
+      prior.row.state.value === true &&
+      prior.row.control?.domain.kind === 'Toggle' &&
+      next.row.control?.domain.kind === 'Toggle'
+    )
+  }
   const mode = only('Mode')
   let switchedToWhite = false
   let warmthConfirmed = false
@@ -231,8 +250,7 @@ function sameSettings(
       next.row === mode &&
       typeof row.state.value === 'number' &&
       typeof state.value === 'number' &&
-      !row.control &&
-      !next.row.control &&
+      !choices.has(key) &&
       (row.state.choice === 'Color' || row.state.choice === 'Night') &&
       (state.choice === 'Day' || state.choice === 'White')
     )
@@ -304,7 +322,7 @@ function offlineRow(data: Snapshot) {
 
 export type DeviceNotice = {
   message: WritableSignal<string>
-  target?: { text: string; key: string }
+  target?: { key: string; base: string; text: string }
 }
 
 export type OfflineCheck = { reason?: 'Standby' | 'Cooldown'; retries: number; retryAt?: number }
@@ -337,6 +355,7 @@ export class DeviceControls {
       this.manual() ||
       this.refreshingDevice() ||
       this.exclusive() ||
+      (this.sending() && !this.pending()) ||
       this.checking() ||
       this.readings()?.kind !== 'Available'
   )
@@ -567,6 +586,7 @@ export class DeviceControls {
   // Keep a refused follow-up visible while an earlier choice settles.
   private droppedNotice = ''
   private waits: number[] = []
+  private recheck?: ReturnType<typeof setTimeout>
   private timer?: ReturnType<typeof setTimeout>
   private limit?: ReturnType<typeof setTimeout>
   private cancel?: () => void
@@ -615,6 +635,7 @@ export class DeviceControls {
   }
 
   private stop() {
+    clearTimeout(this.recheck)
     this.generation++
     if (this.pending()) this.choices.set(new Map())
     this.dropEdit()
@@ -731,7 +752,7 @@ export class DeviceControls {
   // visible moment reads again, even if a confirmation already renewed grants.
   hidden() {
     if (this.pending() || this.operating() || this.held) this.unread = true
-    if (this.checking()) this.giveUp(true)
+    if (this.checking() || (this.pending() && !this.sending())) this.giveUp(true)
     const unsent = [...this.choices().values()].filter((c) => c.value !== c.sent)
     if (unsent.length) this.message.set(this.unsent(unsent))
     if (this.pending() && this.operating())
@@ -742,7 +763,7 @@ export class DeviceControls {
 
   private reportChange(text: string, key?: string) {
     const notice = [text, this.droppedNotice].filter(Boolean).join(' ')
-    this.notice.target = key ? { text: notice, key } : undefined
+    this.notice.target = key ? { key, base: notice, text: notice } : undefined
     this.message.set(notice)
     return notice
   }
@@ -860,6 +881,7 @@ export class DeviceControls {
 
   refresh(mode: 'auto' | 'manual' | 'renew' | 'confirm' = 'auto') {
     const manual = mode === 'manual'
+    if (manual) clearTimeout(this.recheck)
     // A lost IPC reply must not queue another request in front of a user retry.
     if (!manual && this.commandUnconfirmed()) return
     const background = mode === 'renew'
@@ -969,7 +991,7 @@ export class DeviceControls {
         this.message() === notice &&
         result?.kind === 'Available' &&
         !result.verifySpec &&
-        this.answered() &&
+        (this.answered() || this.reported()?.actions.length) &&
         !this.incomplete() &&
         this.coversNotice(result, notice)
       )
@@ -1156,7 +1178,17 @@ export class DeviceControls {
   // Compare every choice with the actual reported rows. Nothing is resent.
   private reconcile(previous: Readings | null | undefined) {
     const view = this.reported()
-    if (!view) return this.giveUp()
+    if (!view) {
+      // A lost read is not evidence about delivery. Spend only an existing
+      // confirmation slot, and only when there is nothing left to send.
+      if (
+        this.readings() === null &&
+        this.waits.length &&
+        [...this.choices().values()].every((c) => c.sent === c.value)
+      )
+        return
+      return this.giveUp()
+    }
     const fields = new Map(view.sections.flatMap((s) => s.fields).map((f) => [f.key, f]))
     const stillApplies = (field: Field) => {
       if (
@@ -1184,6 +1216,17 @@ export class DeviceControls {
       // choice, with the requested value now stored in the opposite mode.
       const prior = choice.recall === 'preset' ? choice.requires[0] : undefined
       const peer = prior && fields.get(prior.key)
+      if (
+        prior &&
+        previous?.kind === 'Available' &&
+        previous.local === 'Active' &&
+        view.snapshot.local === 'Active' &&
+        next.get(prior.key)?.sent === prior.value &&
+        peer?.reported.state.kind === 'Value' &&
+        peer.reported.state.value !== prior.value &&
+        this.waits.length
+      )
+        continue
       const confirmed =
         !prior ||
         (previous?.kind === 'Available' &&
@@ -1209,6 +1252,14 @@ export class DeviceControls {
       const sent = shown ? undefined : choice.sent
       if (sent === undefined && state.value === choice.value && !stored) {
         next.delete(key)
+        // A lagging cloud report can echo an unsent return to the old
+        // value just after a local write. It cannot confirm that choice.
+        if (
+          choice.sent === undefined &&
+          previous?.local === 'Active' &&
+          view.snapshot.local !== 'Active'
+        )
+          dropped.push(choice)
         if (choice.checking) this.reportChange(choice.checking.later ? droppedLater : '')
       } else if (
         sent !== choice.value &&
@@ -1246,8 +1297,8 @@ export class DeviceControls {
       const text = !known
         ? 'Change unconfirmed. Check the device.'
         : field.idle
-          ? 'Device reports white light.'
-          : 'Device reports ' + format(field.reported) + '.'
+          ? 'Device reported white light at the last check.'
+          : 'Device reported a different value after the change.'
       return [
         choice.label +
           ' · ' +
@@ -1354,6 +1405,7 @@ export class DeviceControls {
 
   private dispatch(choice: Choice, grant: Grant) {
     const { key, value, label } = choice
+    clearTimeout(this.recheck)
     this.interrupted = undefined
     const generation = this.generation
     const live = () => generation === this.generation
@@ -1388,7 +1440,7 @@ export class DeviceControls {
         this.interrupted = undefined
         if (
           interrupted?.notice === this.message() &&
-          (result?.kind === 'Unsent' || (interrupted.hidden && result?.kind === 'Unknown'))
+          (result?.kind === 'Unsent' || (interrupted.hidden && result && writeMessage(result)))
         ) {
           this.retire()
           const text =
@@ -1421,6 +1473,14 @@ export class DeviceControls {
           return
         }
         if (this.message() === progress) this.message.set('')
+        if (result?.kind === 'Unsent' && choice.setting && this.choices().size > 1) {
+          const next = new Map(this.choices())
+          next.delete(key)
+          this.choices.set(next)
+          this.droppedNotice = this.unsent([choice])
+          this.message.set(this.droppedNotice)
+          return this.retire()
+        }
         if (result?.kind === 'Unsent' && !choice.setting) {
           const now = this.choices().get(key)
           if (now?.superseded) {
@@ -1477,6 +1537,14 @@ export class DeviceControls {
   private settle({ key, label }: Choice, value: Value, result: WriteResult, stamp: GrantStamp) {
     const later = [...this.choices().values()].some((c) => c.value !== c.sent)
     if (result.kind !== 'Acknowledged' || result.check.kind === 'Renewed') {
+      if (result.kind === 'Unknown' && this.local() === 'Active') {
+        // The immediate read can race delivery. Verify once more without
+        // replaying the write or treating a matching value as proof.
+        this.recheck = setTimeout(() => {
+          if (!this.busy() && !this.edit && this.local() === 'Active' && this.inView())
+            this.refresh('renew')
+        }, confirmations[0])
+      }
       this.choices.set(new Map())
       this.retire()
       this.unread = true
@@ -1500,7 +1568,7 @@ export class DeviceControls {
         label + ' · ' + writeMessage(result) + (later ? ' ' + droppedLater : ''),
         key
       )
-    } else if (result.view && stamp.current()) {
+    } else if (result.view && result.check.kind === 'Matched' && stamp.current()) {
       // The bulb answered with its whole state. Nothing is left to confirm.
       const generation = this.generation
       this.grants.clear()
@@ -1540,7 +1608,8 @@ export class DeviceControls {
         this.exclusive.set(true)
         this.sending.set(true)
         this.changingLan.set(lan)
-        const previous = lan && this.notice.target?.text === this.message() ? this.message() : ''
+        const target = this.notice.target
+        const previous = target?.text === this.message() ? target : undefined
         this.message.set(label + ' · Sending…')
         const stamp = new GrantStamp(this.mi)
         const result = await operation().catch((): WriteResult => ({ kind: 'Unknown' }))
@@ -1551,7 +1620,8 @@ export class DeviceControls {
         // The outcome belongs to this sign-in and device, even if the
         // inventory changed during the request. Grants belong to this row.
         const text = writeMessage(result)
-        this.message.set([previous, text && label + ' · ' + text].filter(Boolean).join(' '))
+        this.message.set([previous?.base, text && label + ' · ' + text].filter(Boolean).join(' '))
+        if (previous) previous.text = this.message()
         if (!this.current()) return
         // LAN consumes only its own grant and alone receives a rotated view on
         // the original deadline. Property grants stay valid beside it.
@@ -1643,6 +1713,7 @@ export class DeviceControls {
       snapshot?.kind !== 'Available' ||
       this.field(key)?.reported !== field.reported ||
       field.passive ||
+      (field.scene && state.kind === 'Value' && value === state.value) ||
       !granted(field) ||
       state.kind !== 'Value' ||
       (current
