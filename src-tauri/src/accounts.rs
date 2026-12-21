@@ -182,7 +182,7 @@ impl Storage {
     pub async fn prepare(&self, session: SavedSession, accounts: Vec<Account>) -> Option<Prepared> {
         // A mask only avoids needless keyring prompts. Records are replaced and
         // preferences kept only for the same verified user.
-        let mut previous = None;
+        let mut previous = Vec::new();
         for candidate in accounts {
             if candidate.status != Status::Removing && session.fits(&candidate.mask) {
                 let found = (candidate.id, candidate.profile);
@@ -191,12 +191,13 @@ impl Storage {
                     .await
                     .is_ok_and(|saved| saved.same_user(&session))
                 {
-                    previous = Some(found);
-                    break;
+                    previous.push(found);
                 }
             }
         }
-        self.replace(session, previous).await
+        let mut save = self.replace(session, previous.first().copied()).await?;
+        save.previous = previous.into_iter().map(|(id, _)| id).collect();
+        Some(save)
     }
 
     // Renewals already know which record issued the credential. Never scan
@@ -214,7 +215,7 @@ impl Storage {
                 status: Status::Ready,
                 profile: previous.map_or_else(Uuid::new_v4, |(_, profile)| profile),
             },
-            previous: previous.map(|(id, _)| id),
+            previous: previous.into_iter().map(|(id, _)| id).collect(),
             secrets: Some(self.secrets.clone()),
         };
         if self.save(pending.account.id, session).await.is_err() {
@@ -290,7 +291,7 @@ impl AccountStore for Storage {
 // command or losing the publication race also schedules its removal.
 pub struct Prepared {
     account: Account,
-    previous: Option<Uuid>,
+    previous: Vec<Uuid>,
     secrets: Option<Queue>,
 }
 
@@ -299,8 +300,15 @@ impl Prepared {
         self.account.id
     }
 
-    pub fn previous(&self) -> Option<Uuid> {
-        self.previous
+    pub fn previous(&self) -> &[Uuid] {
+        &self.previous
+    }
+
+    pub fn include_current(&mut self, id: Uuid, profile: Uuid) {
+        if !self.previous.contains(&id) {
+            self.previous.push(id);
+            self.account.profile = profile;
+        }
     }
 
     pub fn profile(&self) -> Uuid {
@@ -308,10 +316,10 @@ impl Prepared {
     }
 
     pub fn stage(&self, index: &mut Index) {
-        if let Some(old) = index
+        for old in index
             .accounts
             .iter_mut()
-            .find(|a| Some(a.id) == self.previous)
+            .filter(|a| self.previous.contains(&a.id))
         {
             old.status = Status::Removing;
         }

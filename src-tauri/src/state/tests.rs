@@ -1386,3 +1386,33 @@ async fn public_spec_is_unsigned_and_a_region_change_rejects_its_late_reply() {
 mod local;
 mod qr;
 mod renewal;
+
+#[tokio::test]
+async fn a_verified_save_prepared_before_a_region_rotation_retires_the_rotated_key() {
+    let mut app = TestApp::new().await;
+    let first = app.remember(1, 123456789).await;
+    let client = app
+        .state
+        .inner
+        .lock()
+        .unwrap()
+        .session(first.id)
+        .unwrap()
+        .client
+        .clone();
+    let prepared = app.state.prepare(&client, "de").await.unwrap();
+    let changed = app.state.set_country(first.id, "us".into()).await.unwrap();
+    assert_ne!(changed.account, first.account);
+    let change = app.state.publish(
+        &mut app.state.inner.lock().unwrap(),
+        client,
+        "de".into(),
+        Some(prepared),
+        None,
+        false,
+    );
+    let latest = app.state.persist(change).await.unwrap();
+    app.check_records(&[latest.account.unwrap()]).await;
+    assert_eq!(app.state.saved_accounts().len(), 1);
+    assert_eq!(latest.profile, first.profile);
+}
