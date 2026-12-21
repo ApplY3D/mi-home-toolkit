@@ -5490,11 +5490,68 @@ describe('device cards', () => {
       expect(mi.setLight).not.toHaveBeenCalled()
     })
 
-    it('keeps partial results, stops on failure and refreshes once on request, never on polls', async () => {
+    it('dispatches a power tap after Back when an extra page releases the device', async () => {
+      const late = pending()
+      mi.readOmitted.mockReturnValueOnce(late.promise)
+      mi.setProperty.mockResolvedValue({ kind: 'Rejected' })
+      const { toggle, button, settle, fixture } = await info()
+      await toggle()
+      button('Back').click()
+      await settle()
+      const card = fixture.componentInstance.controls()!
+      const power = card.view()!.shortcuts.find((f) => f.hint === 'Power')!
+      card.write(power, false)
+      expect(mi.setProperty).not.toHaveBeenCalled()
+      late.resolve(first)
+      await settle()
+      await settle()
+      expect(mi.setProperty).toHaveBeenCalledTimes(1)
+      expect(mi.readOmitted).toHaveBeenCalledTimes(1)
+    })
+
+    it('loads more fields after a verified local reply even if listed offline', async () => {
+      mi.readOmitted.mockResolvedValueOnce(first).mockResolvedValueOnce(last)
+      const { toggle, panel, settle } = await info({ ...device, isOnline: false })
+      expect(panel.textContent).toContain('7 more fields')
+      await toggle()
+      await settle()
+      expect(panel.textContent).toContain('Duration')
+      expect(mi.readOmitted).toHaveBeenCalledTimes(2)
+    })
+
+    it('stops a long run of failed pages and keeps the missing count', async () => {
+      mi.getReadings.mockResolvedValueOnce({ ...report, omitted: 61 })
+      mi.readOmitted.mockResolvedValue(null)
+      const { toggle, panel, details, settle } = await info()
+      await toggle()
+      await settle()
+      expect(mi.readOmitted).toHaveBeenCalledTimes(2)
+      expect(panel.textContent).toContain('60 more fields')
+      expect(details.textContent).toContain('Refresh to try again')
+      expect(details.textContent).not.toContain('Loading more')
+    })
+
+    it('resets the failure run on a reply and retains earlier values when stopping', async () => {
+      mi.getReadings.mockResolvedValueOnce({ ...report, omitted: 61 })
+      mi.readOmitted
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce(first)
+        .mockRejectedValue(Error())
+      const { toggle, panel, details, settle } = await info()
+      await toggle()
+      await settle()
+      expect(mi.readOmitted).toHaveBeenCalledTimes(4)
+      expect(panel.textContent).toContain('54 more fields')
+      expect(details.textContent).toContain('Device Fault')
+      expect(details.textContent).toContain('Refresh to try again')
+    })
+
+    it('keeps partial results, skips a lost page and refreshes once on request, never on polls', async () => {
       mi.getReadings.mockResolvedValueOnce({ ...report, omitted: 14 })
       mi.readOmitted
         .mockResolvedValueOnce(first)
         .mockRejectedValueOnce(Error())
+        .mockResolvedValueOnce(last)
         .mockResolvedValueOnce(first)
         .mockResolvedValueOnce(last)
       const { toggle, details, settle, refresh, fixture } = await info()
@@ -5502,26 +5559,28 @@ describe('device cards', () => {
       await settle()
       expect(details.textContent).toContain('Device Fault')
       expect(details.textContent).toContain('Refresh to try again')
-      expect(mi.readOmitted).toHaveBeenCalledTimes(2)
+      expect(mi.readOmitted).toHaveBeenCalledTimes(3)
+      expect(details.textContent).toContain('Duration')
       refresh()
       await settle()
       await settle()
       expect(details.textContent).toContain('Duration')
-      expect(mi.readOmitted.mock.calls.map(([, page]) => page)).toEqual([0, 1, 0, 1])
+      expect(mi.readOmitted.mock.calls.map(([, page]) => page)).toEqual([0, 1, 2, 0, 1])
       fixture.componentInstance.controls()!.refresh('renew')
       await settle()
-      expect(details.textContent).not.toContain('Duration')
-      expect(mi.readOmitted).toHaveBeenCalledTimes(4)
+      expect(details.textContent).toContain('Duration')
+      expect(details.textContent).toContain('Additional values checked')
+      expect(mi.readOmitted).toHaveBeenCalledTimes(5)
       expect(mi.getReadings).toHaveBeenCalledTimes(3)
       await toggle(false)
       refresh()
       await settle()
-      expect(mi.readOmitted).toHaveBeenCalledTimes(4)
+      expect(mi.readOmitted).toHaveBeenCalledTimes(5)
     })
 
     it('replaces an in-flight pass with one fresh read on manual refresh', async () => {
       const late = pending()
-      mi.readOmitted.mockReturnValueOnce(late.promise).mockResolvedValueOnce(null)
+      mi.readOmitted.mockReturnValueOnce(late.promise).mockResolvedValue(null)
       const { toggle, details, refresh, settle } = await info()
       await toggle()
       refresh()
@@ -5534,7 +5593,7 @@ describe('device cards', () => {
       await settle()
       await settle()
       expect(mi.getReadings).toHaveBeenCalledTimes(2)
-      expect(mi.readOmitted.mock.calls.map(([, page]) => page)).toEqual([0, 0])
+      expect(mi.readOmitted.mock.calls.map(([, page]) => page)).toEqual([0, 0, 1])
       expect(details.textContent).not.toContain('Device Fault')
     })
 
@@ -5577,7 +5636,7 @@ describe('device cards', () => {
 
     it('waits for the in-flight request when reopening and ignores its result', async () => {
       const next = pending()
-      mi.readOmitted.mockReturnValueOnce(next.promise).mockResolvedValueOnce(null)
+      mi.readOmitted.mockReturnValueOnce(next.promise).mockResolvedValue(null)
       const { toggle, details, settle } = await info()
       await toggle()
       await toggle(false)
@@ -5588,20 +5647,12 @@ describe('device cards', () => {
       await Promise.resolve()
       await settle()
       await settle()
-      expect(mi.readOmitted.mock.calls.map(([, page]) => page)).toEqual([0, 0])
+      expect(mi.readOmitted.mock.calls.map(([, page]) => page)).toEqual([0, 0, 1])
       expect(details.textContent).not.toContain('Device Fault')
       expect(details.textContent).toContain('Refresh to try again')
     })
 
-    for (const reason of [
-      'browser',
-      'offline',
-      'auto',
-      'text',
-      'missing row',
-      'standby',
-      'unverified',
-    ]) {
+    for (const reason of ['browser', 'auto', 'text', 'missing row', 'standby', 'unverified']) {
       it('skips supplemental reads for ' + reason, async () => {
         if (reason === 'browser') platform.supportsLocalLights = false
         if (reason === 'auto') mi.auth.lanOnly.set(false)
@@ -5611,7 +5662,6 @@ describe('device cards', () => {
         if (reason === 'standby') mi.getReadings.mockResolvedValue({ ...report, local: 'Standby' })
         const { toggle } = await info({
           ...device,
-          isOnline: reason !== 'offline',
           rowRef: reason === 'missing row' ? '' : 'row',
         })
         await toggle()

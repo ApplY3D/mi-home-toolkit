@@ -840,6 +840,20 @@ async fn omitted_pages_are_one_read_each_and_never_replace_the_control_snapshot(
     assert_eq!(&bulb.calls[..3], &bulb.calls[9..12]);
 }
 
+// The app counts only a missing page as failed. An answered page is never empty.
+#[tokio::test(start_paused = true)]
+async fn an_answered_omitted_page_lists_every_field_even_without_values() {
+    let (rig, listed) = listed_fan(true).await;
+    rig.script(automatic(1));
+    rig.status().await;
+    rig.script([json!([])]);
+    let page = rig.state.omitted(rig.info.id, &listed, 0).await.unwrap();
+    let page = serde_json::to_value(page).unwrap();
+    let props = page[0]["properties"].as_array().unwrap();
+    assert_eq!(props.len(), 6);
+    assert!(props.iter().all(|p| p["state"]["kind"] == "Unavailable"));
+}
+
 #[tokio::test(start_paused = true)]
 async fn omitted_pages_reject_foreign_duplicate_and_late_replies_and_allow_explicit_retry() {
     let (rig, listed) = listed_fan(true).await;
@@ -870,7 +884,7 @@ async fn omitted_pages_reject_foreign_duplicate_and_late_replies_and_allow_expli
 }
 
 #[tokio::test(start_paused = true)]
-async fn omitted_pages_require_the_online_row_session_spec_and_original_home_interface() {
+async fn omitted_pages_require_the_current_row_session_spec_and_original_home_interface() {
     for online in [false, true] {
         let (rig, mut listed) = listed_fan(online).await;
         rig.script(automatic(1));
@@ -885,11 +899,6 @@ async fn omitted_pages_require_the_online_row_session_spec_and_original_home_int
         listed.target = fan();
         assert_eq!(rig.home.connects(), 1);
         let read = || rig.state.omitted(id, &listed, 1);
-        if !online {
-            assert!(read().await.is_none());
-            assert_eq!(rig.home.connects(), 1);
-            continue;
-        }
         *rig.home.reachable.lock().unwrap() = false;
         assert!(read().await.is_none());
         *rig.home.reachable.lock().unwrap() = true;

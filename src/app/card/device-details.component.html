@@ -83,7 +83,7 @@
     <dt>Local access</dt>
     <dd role="status">{{ note }}</dd>
   }
-  @if (omittedText() || skipped() || unavailable()) {
+  @if (omittedText() || remaining() || unavailable()) {
     <dt>Coverage</dt>
     <dd>
       @if (omittedText()) {
@@ -96,6 +96,12 @@
         <span
           >{{ skipped() }} {{ skipped() === 1 ? 'field' : 'fields' }} omitted at the
           {{ card().local() === 'Active' ? 18 : 70 }}-field limit.</span
+        >
+      }
+      @if (!skipped() && remaining()) {
+        <span
+          >{{ remaining() }} more {{ remaining() === 1 ? 'field' : 'fields' }} in Reported
+          values.</span
         >
       }
       @if (unavailable()) {
@@ -238,10 +244,13 @@
           }
         </section>
       }
+      @if (values.added && extraTime()) {
+        <p class="secondary">Additional values checked at {{ extraTime() }}.</p>
+      }
       @if (loading()) {
         <p role="status">Loading more values…</p>
       } @else if (remaining() && !skipped() && !card().busy()) {
-        <p role="status">Some values are missing. Refresh to try again.</p>
+        <p role="status">Some additional values are unavailable. Refresh to try again.</p>
       } @else if (!values.lights.length && !values.services.length) {
         <p>No values reported.</p>
       }
