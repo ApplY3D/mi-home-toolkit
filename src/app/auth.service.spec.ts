@@ -144,6 +144,12 @@ describe('desktop sign-in and devices', () => {
     input.dispatchEvent(new Event('input'))
     await fixture.whenStable()
     expect(submit.disabled).toBe(false)
+    const backdrop = page.querySelector('dialog')!
+    backdrop.dispatchEvent(new Event('pointerdown'))
+    backdrop.click()
+    await fixture.whenStable()
+    expect(page.querySelector('dialog input')).toBe(input)
+    expect(input.value).toBe('  abc ')
     input.form!.requestSubmit()
     input.form!.requestSubmit()
     expect(ipc).toHaveBeenCalledTimes(3)
@@ -167,6 +173,11 @@ describe('desktop sign-in and devices', () => {
     verification.dispatchEvent(new Event('input'))
     await fixture.whenStable()
     expect(page.querySelector<HTMLButtonElement>('dialog [type=submit]')!.disabled).toBe(true)
+    const sms = page.querySelector('dialog')!
+    sms.dispatchEvent(new Event('pointerdown'))
+    sms.click()
+    await fixture.whenStable()
+    expect(page.querySelector('dialog input')).toBe(verification)
     verification.form!.requestSubmit()
     expect(ipc).toHaveBeenCalledTimes(3)
     page.querySelector('dialog')!.dispatchEvent(new Event('cancel', { cancelable: true }))
@@ -463,6 +474,8 @@ describe('desktop sign-in and devices', () => {
     open.click()
     await fixture.whenStable()
     const dialog = page.querySelector<HTMLDialogElement>('app-set-country-dialog dialog')!
+    await auth.setCountry(first.id, first.country)
+    expect(ipc).not.toHaveBeenCalledWith('set_country', expect.anything())
     dialog.querySelector('select')!.value = 'us'
     dialog.querySelector('form')!.requestSubmit()
     const submit = dialog.querySelector<HTMLButtonElement>('[type=submit]')!
@@ -597,6 +610,15 @@ describe('desktop sign-in and devices', () => {
     await fixture.whenStable()
     const method = dialog.querySelector('input')!
     const params = dialog.querySelector('textarea')!
+    method.dispatchEvent(new Event('pointerdown', { bubbles: true }))
+    dialog.click()
+    await fixture.whenStable()
+    expect(dialog.open).toBe(true)
+    dialog.dispatchEvent(new Event('pointerdown'))
+    method.dispatchEvent(new Event('pointerup', { bubbles: true }))
+    dialog.click()
+    await fixture.whenStable()
+    expect(dialog.open).toBe(true)
     expect(method.value).toBe('get_properties')
     expect(JSON.parse(params.value)).toEqual([{did:lamp.did,siid:2,piid:1}])
     params.value = '[bad'
@@ -2239,7 +2261,9 @@ describe('desktop sign-in and devices', () => {
       )
     }
     checkSetup()
+    auth.notice.set('Old password error')
     button(page, 'Sign in with QR code').click()
+    expect(auth.notice()).toBe('')
     await fixture.whenStable()
     checkSetup()
     expect(ipc).not.toHaveBeenCalled()

@@ -269,7 +269,7 @@ import { IconComponent } from '../icon/icon.component'
         aria-labelledby="challenge-title"
         app-dialog
         [visible]="true"
-        (onClose)="auth.cancel(prompt)"
+        (onEscapeClick)="auth.cancel(prompt)"
         (close)="auth.cancel(prompt)"
       >
         <div class="modal-box">
@@ -460,6 +460,7 @@ export class LoginPageComponent implements OnDestroy {
     this.form.controls.password.reset()
     // Desktop commits Remember me when requesting the code. Choose it first,
     // then lock it for that ticket, even if phone approval races cancellation.
+    this.auth.notice.set('')
     this.auth.qr.set({ kind: 'Ready' })
   }
 

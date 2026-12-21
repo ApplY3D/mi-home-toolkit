@@ -34,9 +34,13 @@ export class DialogDirective {
   )
 
   constructor() {
+    // Drags across the box boundary in either direction can click the dialog.
+    // Only a primary press on the backdrop in this opening can close it.
+    let outside = false
     effect(() => {
       const isVisible = this.visible()
       const dialog = this.elementRef.nativeElement
+      outside = false
       if (isVisible) {
         // A pinned tip may never get a focusout event in WebKit.
         HelpTipComponent.dismissActive()
@@ -44,12 +48,24 @@ export class DialogDirective {
       } else dialog.close()
     })
 
+    fromEvent<PointerEvent>(this.elementRef.nativeElement, 'pointerdown')
+      .pipe(takeUntilDestroyed(this.dr))
+      .subscribe((event) => (outside = !event.button && event.target === event.currentTarget))
+
+    merge(
+      fromEvent(this.elementRef.nativeElement, 'pointerup'),
+      fromEvent(this.elementRef.nativeElement, 'pointercancel')
+    )
+      .pipe(takeUntilDestroyed(this.dr))
+      .subscribe((event) => {
+        if (event.type === 'pointercancel' || event.target !== event.currentTarget) outside = false
+      })
+
     fromEvent(this.elementRef.nativeElement, 'click')
       .pipe(takeUntilDestroyed(this.dr))
       .subscribe((e) => {
-        const dialogElement = e.currentTarget
-        const isClickedOnBackDrop = e.target === dialogElement
-        if (isClickedOnBackDrop) this.onBackdropClick.next()
+        if (outside && e.target === e.currentTarget) this.onBackdropClick.next()
+        outside = false
       })
 
     fromEvent(this.elementRef.nativeElement, 'cancel')
