@@ -143,7 +143,7 @@ struct Inner<T: HttpTransport> {
     index: Index,
     startup_restore: Option<Uuid>,
     // New key -> old key until the index write and cleanup have both settled.
-    replacements: HashMap<Uuid, Uuid>,
+    replacements: HashMap<Uuid, Vec<Uuid>>,
     writable: bool,
     // Ends local access in the same critical section as the session.
     lan: Arc<Hub>,
@@ -614,7 +614,11 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
             let mut state = self.inner.lock().unwrap();
             state.advance(id)?;
             // A stale picker cannot forget a replacement by deleting its old key.
-            if state.replacements.values().any(|&old| old == account_id) {
+            if state
+                .replacements
+                .values()
+                .any(|old| old.contains(&account_id))
+            {
                 return Err(CommandError::StorageUnavailable);
             }
             let account = state
@@ -738,6 +742,21 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
         restored: Option<Uuid>,
         warning: bool,
     ) -> Change {
+        // A region change may have rotated the key while this sign-in was
+        // waiting for protected storage. Compare authenticated identities,
+        // never masks, profiles or device-list contents.
+        let mut prepared = prepared;
+        if let (Some(save), Some(current)) = (&mut prepared, &state.session) {
+            if let Some((id, profile)) = current.info.account.zip(current.info.profile) {
+                if client
+                    .saved_session(&country)
+                    .zip(current.client.saved_session(&current.info.country))
+                    .is_some_and(|(a, b)| a.same_user(&b))
+                {
+                    save.include_current(id, profile);
+                }
+            }
+        }
         let profile = prepared.as_ref().map(Prepared::profile).or_else(|| {
             let restored = state.index.find(restored?)?;
             Some(restored.profile)
@@ -756,13 +775,16 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
         state: &mut Inner<T>,
         prepared: Option<Prepared>,
         restored: Option<Uuid>,
-    ) -> (Option<Write>, Option<Uuid>) {
+    ) -> (Option<Write>, bool) {
         let previous = state.index.selected;
         state.index.selected = prepared.as_ref().map(Prepared::id).or(restored);
-        let obsolete = prepared.as_ref().and_then(Prepared::previous);
-        if let (Some(save), Some(old)) = (&prepared, obsolete) {
-            state.replacements.insert(save.id(), old);
+        let obsolete = prepared.as_ref().filter(|save| !save.previous().is_empty());
+        if let Some(save) = obsolete {
+            state
+                .replacements
+                .insert(save.id(), save.previous().to_vec());
         }
+        let obsolete = obsolete.is_some();
         let write =
             (previous.is_some() || state.index.selected.is_some()).then(|| self.commit(prepared));
         (write, obsolete)
@@ -773,7 +795,26 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
         self.storage.commit(move |store| {
             // Only this write sees its staged credential. A later queued
             // logout or login can never copy a failed addition into its list.
-            let mut index = inner.lock().unwrap().index.clone();
+            let mut index = {
+                let mut state = inner.lock().unwrap();
+                if let Some(save) = &prepared {
+                    // Another queued save may have failed, or already taken
+                    // responsibility for retiring one of these keys.
+                    let Inner {
+                        index,
+                        replacements,
+                        ..
+                    } = &mut *state;
+                    if let Some(keys) = replacements.get_mut(&save.id()) {
+                        keys.retain(|id| {
+                            index
+                                .find(*id)
+                                .is_some_and(|a| a.status != Status::Removing)
+                        });
+                    }
+                }
+                state.index.clone()
+            };
             if let Some(save) = &prepared {
                 save.stage(&mut index);
             }
@@ -803,9 +844,15 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
         })
     }
 
-    async fn finish_replacement(self, write: Write, old: Uuid, new: Uuid) {
+    async fn finish_replacement(self, write: Write, new: Uuid) {
         let installed = written(write).await.is_ok();
-        let failed = installed && self.remove(old).await.is_err();
+        let mut failed = false;
+        if installed {
+            let old = self.inner.lock().unwrap().replacements[&new].clone();
+            for id in old {
+                failed |= self.remove(id).await.is_err();
+            }
+        }
         let mut state = self.inner.lock().unwrap();
         state.replacements.remove(&new);
         if let Some(current) = &mut state.session {
@@ -822,10 +869,10 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
             return Ok(change.info);
         };
         let info = change.info;
-        if let (Some(old), Some(new)) = (change.obsolete, info.account) {
+        if let (true, Some(new)) = (change.obsolete, info.account) {
             // Publication has committed. Dropping the IPC future must not
             // strand a key in Removing or suppress a late storage warning.
-            tokio::spawn(self.clone().finish_replacement(write, old, new))
+            tokio::spawn(self.clone().finish_replacement(write, new))
                 .await
                 .map_err(|_| CommandError::StorageUnavailable)?;
         } else if written(write).await.is_err() {
@@ -1252,7 +1299,7 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
 struct Change {
     info: SessionInfo,
     write: Option<Write>,
-    obsolete: Option<Uuid>,
+    obsolete: bool,
 }
 
 async fn written(write: Write) -> Result<()> {
