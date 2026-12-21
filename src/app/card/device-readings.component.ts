@@ -155,6 +155,8 @@ import { PropertyControlComponent } from './property-control.component'
     }
     @if (card.incomplete()) {
       <p role="status">{{ card.incomplete() }}</p>
+    } @else if (card.missingRows()) {
+      <p role="status">Some values are unavailable.</p>
     } @else if (
       data?.kind === 'LanOnly' || data?.kind === 'Offline' || data?.kind === 'ReadFailed'
     ) {

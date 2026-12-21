@@ -223,8 +223,7 @@ function sameSettings(
         !row.control &&
         !next.row.control &&
         !choices.has(key) &&
-        ((field.hint === 'Relay' && row.hint === 'Relay') ||
-          (field.hint === 'Speed' && row.hint === 'Indicator' && on && mode))
+        !choices.get(field.key)?.requires.some((peer) => peer.key === key)
       )
         continue
       return false
@@ -544,6 +543,15 @@ export class DeviceControls {
       this.view()?.facts.filter((fact) => !pinned.some(({ field }) => field.key === fact.key)) ?? []
     )
   })
+  missingRows = computed(() => {
+    const view = this.reported()?.snapshot
+    return (
+      view &&
+      view.local !== 'Active' &&
+      !this.incomplete() &&
+      view.services.some((s) => s.properties.some((p) => p.state.kind === 'Unavailable'))
+    )
+  })
   retry = computed(() => {
     if (this.missedOffline()) return false
     const data = this.readings()
@@ -551,6 +559,7 @@ export class DeviceControls {
     return (
       this.stale() ||
       data === null ||
+      this.missingRows() ||
       (data?.kind === 'Available' && (data.verifySpec || !!this.incomplete())) ||
       (data?.kind === 'Offline' && this.device.isOnline) ||
       ['Busy', 'Renewed', 'SpecUnavailable', 'Stale', 'ReadFailed'].includes(data?.kind ?? '') ||

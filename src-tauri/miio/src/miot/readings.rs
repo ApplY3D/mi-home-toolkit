@@ -618,7 +618,12 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
 
         let mut plan = spec.map(|s| read_plan(s, group)).unwrap_or_default();
         let omitted = plan.len().saturating_sub(MAX_PROPERTIES);
-        plan.truncate(MAX_PROPERTIES);
+        if let Some(spec) = spec.filter(|_| omitted != 0 && !group) {
+            let selected = bounded_keys(spec, target, &mut plan.clone(), MAX_PROPERTIES, false);
+            plan.retain(|(s, p)| selected.contains(&(s.iid, p.iid)));
+        } else {
+            plan.truncate(MAX_PROPERTIES);
+        }
         let mut services: Vec<ReadingService> = Vec::new();
         let mut batch_failed = false;
         let mut complete = true;
@@ -890,7 +895,7 @@ impl Row {
             && self.value.is_null()
             && (self.message.is_null() || self.message.is_string())
             && match self.code.as_i64() {
-                Some(-4001 | -4003) => true,
+                Some(-4001 | -4003 | -4004) => true,
                 Some(code @ -709_999_999..=-700_000_000) => matches!(-code % 1000, 2 | 3 | 13 | 43),
                 _ => false,
             }
@@ -968,6 +973,84 @@ fn group_hint(
         (("speaker", "0000781C"), ("volume", "00000013")) => "Volume",
         _ => return None,
     })
+}
+
+// Reserve settings together with the fields that can authorize them.
+// Keep physical request order within each service after choosing keys.
+fn bounded_keys(
+    spec: &super::Specification,
+    target: &ReadTarget,
+    plan: &mut [(&super::Service, &Property)],
+    limit: usize,
+    local: bool,
+) -> BTreeSet<(u32, u32)> {
+    type Key = (u32, u32);
+    fn reserve(limit: usize, selected: &mut BTreeSet<Key>, mut group: Vec<Key>) {
+        group.retain(|key| !selected.contains(key));
+        if selected.len() + group.len() <= limit {
+            selected.extend(group);
+        }
+    }
+
+    let mut selected = BTreeSet::new();
+    if plan.len() > limit {
+        let mut settings = Vec::new();
+        // Reserve a whole setting and its trusted evidence together.
+        // An incomplete group may still supply read-only values below.
+        for &(s, p) in plan.iter() {
+            if selected.len() == limit {
+                break;
+            }
+            let Some(cap) = policy::domain(spec, target, s.iid, p.iid) else {
+                continue;
+            };
+            let Some(peers) = cap.prerequisites(spec, s, local) else {
+                continue;
+            };
+            let mut group = vec![(s.iid, p.iid)];
+            group.extend(peers.iter().map(|peer| (s.iid, peer.property.iid)));
+            if local && cap.role == policy::Role::Setting {
+                settings.push(group);
+                continue;
+            }
+            reserve(limit, &mut selected, group);
+        }
+        // Stable sort retains the IID order within each priority.
+        plan.sort_by_cached_key(|(s, p)| match display_hint(spec, s, p) {
+            Some("AirTemperature" | "Humidity" | "Battery" | "Measurement") => 0,
+            Some(_) => 1,
+            None => 2,
+        });
+
+        // Keep existing hints, potential detail rows and complete settings.
+        // Only replace unclassified slots in the original bounded plan.
+        let mut original = selected.clone();
+        for &(s, p) in plan.iter() {
+            if original.len() == limit {
+                break;
+            }
+            let key = (s.iid, p.iid);
+            original.insert(key);
+            if display_hint(spec, s, p).is_some()
+                || p.format == "bool"
+                || !p.values.is_empty()
+                || p.unit.as_deref().is_some_and(|unit| unit != "none")
+            {
+                selected.insert(key);
+            }
+        }
+        settings.sort_by_key(|group| !group.iter().all(|key| original.contains(key)));
+        for group in settings {
+            reserve(limit, &mut selected, group);
+        }
+    }
+    for (s, p) in plan {
+        if selected.len() == limit {
+            break;
+        }
+        selected.insert((s.iid, p.iid));
+    }
+    selected
 }
 
 fn read_plan(spec: &super::Specification, group: bool) -> Vec<(&super::Service, &Property)> {
@@ -1073,6 +1156,29 @@ fn decode(p: &Property, row: Row) -> ReadingState {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cloud_budget_reserves_a_late_setting_and_its_mute_peer() {
+        let mut doc: Value =
+            serde_json::from_str(include_str!("../tests/e2e_miot/readings/settings.json")).unwrap();
+        doc["services"].as_array_mut().unwrap().insert(0,json!({
+            "iid":1,"type":"urn:example-spec:service:extra:000000AB",
+            "properties":(1..=70).map(|i| json!({"iid":i,"format":"bool","access":["read"],
+                "type":format!("urn:example-spec:property:flag-{i}:000000AB")})).collect::<Vec<_>>()
+        }));
+        let urn = doc["type"].as_str().unwrap();
+        let spec = super::super::parse_spec(doc.to_string().as_bytes(), urn).unwrap();
+        let target = ReadTarget {
+            did: "1".into(),
+            model: "example.station.test".into(),
+            spec_type: Some(urn.into()),
+        };
+        let mut plan = read_plan(&spec, false);
+        assert_eq!(plan.len(), 76);
+        let keys = bounded_keys(&spec, &target, &mut plan, MAX_PROPERTIES, false);
+        assert_eq!(keys.len(), 70);
+        assert!(keys.contains(&(19, 4)) && keys.contains(&(19, 17)));
+    }
 
     #[test]
     fn absences_expire_with_the_last_older_request() {
