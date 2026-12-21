@@ -2,6 +2,8 @@ import { platform } from './platform/platform'
 import type { Prompt } from './platform/types'
 
 const messages = {
+  AlreadyRunning: 'Mi Home Toolkit is already running. Close this window and use the first copy.',
+  DataUnavailable: 'Cannot open the app data folder. Check its permissions, then restart Mi Home Toolkit.',
   Cancelled: 'Sign-in cancelled.',
   StaleChallenge: 'This prompt has expired. Sign in again.',
   StaleSession: 'This session has changed. Refresh the device list.',
