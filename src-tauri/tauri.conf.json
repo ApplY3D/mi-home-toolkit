@@ -21,6 +21,11 @@
     }
   },
   "bundle": {
+    "linux": {
+      "pacman": {
+        "depends": ["libssl.so=3-64", "libcrypto.so=3-64", "dbus"]
+      }
+    },
     "macOS": {
       "signingIdentity": "-"
     },
