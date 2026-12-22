@@ -211,6 +211,7 @@ test('direct login, scoped cookies, signed inventory, individual refresh and RPC
   const [{rowRef, ...row}] = await invoke('get_devices', { sessionId: 1 })
   const { bssid, ssid, rssi, latitude, longitude, p2p_id, ...expected } = bulb
   expected.extra = { fw_version: '1.2.3' }
+  expected.lanControl = true
   assert.deepEqual(row, expected)
   const [current] = await invoke('get_device', {sessionId: session.id, did: bulb.did})
   assert.notEqual(current.rowRef, rowRef)
@@ -2486,9 +2487,10 @@ test('group identity from inventory blocks direct commands and strips private da
 })
 
 test('LAN inventory ignores lookalikes and injected flags before any RPC', async (t) => {
-  const devices = ['color50', 'ceiling22', 'virtual', 'mono4.extra', 'mesh1'].map((suffix, i) => ({
+  const devices = ['', 'virtual', 'mono4.extra', 'mb1grp'].map((suffix, i) => ({
     ...color5, did: 'd' + i, model: 'yeelink.light.' + suffix, lanControl: true,
   }))
+  devices.push({ ...color5, did: 'mesh', pid: 6, lanControl: true })
   const { invoke, login } = await fixture(t, sign(), direct(), token(), inventory(...devices))
   const { id: sessionId } = await login().result
   const cards = await invoke('get_devices', { sessionId })
@@ -2498,6 +2500,20 @@ test('LAN inventory ignores lookalikes and injected flags before any RPC', async
     assert.deepEqual(await invoke('read_lan_control', { sessionId, target: { did, model } }),
       { kind: 'Unavailable' })
   }
+})
+
+test('an unfamiliar Wi-Fi light needs a valid LAN report, even after a previous grant', async (t) => {
+  const device = { ...color5, model: 'yeelink.light.future', pid: 8 }
+  const { read, write, calls } = await yeelight(t, device,
+    lightReply(''), lightReply('1'), response({ code: -1, result: ['0'] }), lightReply('0')
+  )
+  assert.deepEqual(await read(), { kind: 'Unavailable' })
+  const { enabled, ticket } = await read()
+  assert.equal(enabled, true)
+  assert.deepEqual(await read(), { kind: 'Unavailable' })
+  assert.deepEqual(await write(ticket, false), { kind: 'Stale' })
+  assert.equal((await read()).enabled, false)
+  assert.deepEqual(rpcData(calls), Array(4).fill({ method: 'get_prop', params: ['lan_ctrl'] }))
 })
 
 test('LAN settings use a single signed write, fresh grant and bounded verification', async (t) => {

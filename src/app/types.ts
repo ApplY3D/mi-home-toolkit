@@ -5,6 +5,7 @@ export type Device = {
   extra: { fw_version?: unknown }
   family_id: number
   isOnline: boolean
+  // Eligible for a Yeelight check. Only the reply can grant a switch.
   lanControl?: boolean
   localControl?: boolean
   localip: string

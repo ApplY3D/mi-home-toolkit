@@ -1,5 +1,5 @@
 import { DestroyRef, Injectable, inject, signal } from '@angular/core'
-import type { Device, Readings } from '../types'
+import type { Device, LanControl, Readings } from '../types'
 import { answersAtHome, localBulb } from './device-view'
 
 // User confirmations first, then first reads of visible cards, then renewals
@@ -41,6 +41,23 @@ export class ReadQueue {
   private destroy = inject(DestroyRef)
   private last = new Map<string, { device: string; scope: string; readings: Readings }>()
 
+  // A silent light waits for manual refresh, Device info or setup.
+  // Never cache a switch value or a ticket here.
+  private lanMisses = new Map<string, string>()
+
+  missedLan(device: Device) {
+    return this.lanMisses.get(device.did) === identity(device)
+  }
+
+  clearLanMiss(device: Device) {
+    if (this.missedLan(device)) this.lanMisses.delete(device.did)
+  }
+
+  rememberLan(device: Device, reply: LanControl) {
+    if (reply.kind === 'Unavailable') this.lanMisses.set(device.did, identity(device))
+    if (reply.kind === 'Available') this.clearLanMiss(device)
+  }
+
   // A replacement card keeps the last layout while it reads. Presentation
   // only: its tickets are placeholders that no control or backend accepts.
   // The scope names the account, server and client revision.
@@ -64,7 +81,8 @@ export class ReadQueue {
   prune(devices: Device[]) {
     const current = new Map<string, Device | null>()
     for (const device of devices) current.set(device.did, current.has(device.did) ? null : device)
-    for (const did of this.last.keys()) this.replace(did, current.get(did))
+    for (const did of new Set([...this.last.keys(), ...this.lanMisses.keys()]))
+      this.replace(did, current.get(did))
     this.local.clear()
     for (const device of current.values()) {
       if (!device || !answersAtHome(device)) continue
@@ -76,6 +94,7 @@ export class ReadQueue {
   }
 
   replace(did: string, device?: Device | null) {
+    if (!device || !this.missedLan(device)) this.lanMisses.delete(did)
     const last = this.last.get(did)
     if (
       !device ||

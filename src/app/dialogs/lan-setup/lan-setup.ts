@@ -185,6 +185,7 @@ export class LanSetup {
           this.refreshStale()
           continue
         }
+        this.queue.rememberLan(light.device, reply)
         if (
           reply.kind !== 'Available' ||
           typeof reply.ticket !== 'string' ||

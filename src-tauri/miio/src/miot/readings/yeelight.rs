@@ -68,63 +68,15 @@ fn rpc_did(did: &str) -> bool {
     valid_did(did) && identifier(did)
 }
 
-// Exact Wi-Fi models eligible for a user-requested read. Firmware may
-// omit lan_ctrl (known for ceiling22). Only a valid reply grants a change.
-pub(crate) fn supports_lan(model: &str, did: &str) -> bool {
-    rpc_did(did)
-        && matches!(
-            model,
-            "yeelink.light.bslamp1"
-                | "yeelink.light.bslamp2"
-                | "yeelink.light.bslamp3"
-                | "yeelink.light.ceil26"
-                | "yeelink.light.ceila"
-                | "yeelink.light.ceiling1"
-                | "yeelink.light.ceiling2"
-                | "yeelink.light.ceiling3"
-                | "yeelink.light.ceiling4"
-                | "yeelink.light.ceiling5"
-                | "yeelink.light.ceiling6"
-                | "yeelink.light.ceiling7"
-                | "yeelink.light.ceiling8"
-                | "yeelink.light.ceiling9"
-                | "yeelink.light.ceiling10"
-                | "yeelink.light.ceiling11"
-                | "yeelink.light.ceiling12"
-                | "yeelink.light.ceiling13"
-                | "yeelink.light.ceiling14"
-                | "yeelink.light.ceiling15"
-                | "yeelink.light.ceiling16"
-                | "yeelink.light.ceiling17"
-                | "yeelink.light.ceiling18"
-                | "yeelink.light.ceiling19"
-                | "yeelink.light.ceiling20"
-                | "yeelink.light.ceiling24"
-                | "yeelink.light.color1"
-                | "yeelink.light.color2"
-                | "yeelink.light.color3"
-                | "yeelink.light.color4"
-                | "yeelink.light.color5"
-                | "yeelink.light.color7"
-                | "yeelink.light.colora"
-                | "yeelink.light.colorb"
-                | "yeelink.light.colorc"
-                | "yeelink.light.ct2"
-                | "yeelink.light.lamp1"
-                | "yeelink.light.lamp2"
-                | "yeelink.light.lamp4"
-                | LAMP
-                | "yeelink.light.lamp22"
-                | "yeelink.light.mono1"
-                | "yeelink.light.mono4"
-                | "yeelink.light.mono5"
-                | "yeelink.light.mono6"
-                | "yeelink.light.monob"
-                | "yeelink.light.strip1"
-                | "yeelink.light.strip2"
-                | "yeelink.light.strip4"
-                | "yeelink.light.strip6"
-        )
+// Only individual Wi-Fi or Wi-Fi + Bluetooth lights can be queried.
+// Even within the family, only a current lan_ctrl reply proves support.
+pub(super) fn lan_candidate(device: &crate::Device) -> bool {
+    matches!(device.pid.as_str(), "0" | "8")
+        && rpc_did(&device.did)
+        && device
+            .model
+            .strip_prefix("yeelink.light.")
+            .is_some_and(|name| identifier(name) && name != "virtual" && !name.ends_with("grp"))
 }
 
 pub(super) fn color_bulb(model: &str) -> bool {
@@ -326,21 +278,19 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
         if !current() {
             return Ok(Stale);
         }
-        if !supports_lan(&target.model, &target.did) {
-            return Ok(Unavailable);
-        }
         let Ok(_permit) = self.inventory.permits.try_acquire() else {
             return Ok(Busy);
         };
         let Some(_op) = Operation::begin(&self.inventory, &target.did) else {
             return Ok(Busy);
         };
-        if self
-            .inventory
-            .update(target, order, |m| m.lan = None)
-            .is_none()
-        {
-            return Ok(Stale);
+        match self.inventory.update(target, order, |m| {
+            m.lan = None;
+            m.lan_candidate
+        }) {
+            None => return Ok(Stale),
+            Some(false) => return Ok(Unavailable),
+            Some(true) => (),
         }
         let Some(now) = catalog.wall_time() else {
             return Ok(Stale);

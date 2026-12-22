@@ -24,6 +24,19 @@ describe('read queue', () => {
   const read = (name: string, priority: Priority = 'visible', ms = 1000) =>
     queue.enqueue(name, task(name, ms), { priority })
 
+  it('retains a failed Yeelight check only for the same listed light', () => {
+    const light = { did: '1', model: 'yeelink.light.future', pid: '8' } as Device
+    queue.rememberLan(light, { kind: 'Unavailable' })
+    queue.prune([{ ...light, rowRef: 'fresh' }])
+    expect(queue.missedLan(light)).toBe(true)
+    expect(queue.missedLan({ ...light, did: '2' })).toBe(false)
+    queue.replace(light.did, { ...light, model: 'yeelink.light.other' })
+    expect(queue.missedLan(light)).toBe(false)
+    queue.rememberLan(light, { kind: 'Unavailable' })
+    queue.prune([])
+    expect(queue.missedLan(light)).toBe(false)
+  })
+
   it('lets a visible local bulb finish beside a slow catalog read on startup', async () => {
     queue.prune([
       { did: 'cloud1', model: 'example.fan.wifi', localControl: true } as Device,

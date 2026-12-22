@@ -446,6 +446,8 @@ export class DeviceComponent {
       // the accepted inventory, never a superseded card response.
       if (current === card || (sameNotice && updated && this.mi.currentRow(updated))) {
         this.refreshFailed.set(false)
+        // The replacement card starts with an automatic read.
+        if (!afterCommand) this.queue.clearLanMiss(card.device)
         this.queue.replace(card.device.did, updated)
         this.currentDevice.set(updated)
       }

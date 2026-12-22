@@ -74,7 +74,11 @@ result as soon as the device acknowledges the change.
 Support varies by model and firmware. Only enable the Yeelight protocol
 if another app needs password-free access to the light on your network.
 
-In **Auto**, you can turn it on or off in **Device info** through Xiaomi Cloud.
+The toolkit checks individual Wi-Fi Yeelight lights through Xiaomi Cloud.
+A switch appears only when the light reports On or Off. If a check fails,
+refresh the card, open **Device info** or run setup to check again.
+**LAN only** skips these checks.
+
 **Settings → Show Yeelight LAN control on cards** applies to all cards.
 
 - **Always** shows the switch in either state.
