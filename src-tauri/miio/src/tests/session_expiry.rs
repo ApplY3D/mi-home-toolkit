@@ -33,6 +33,42 @@ async fn exact_marker_expires_list_refresh_and_write_without_replay() {
 }
 
 #[tokio::test]
+async fn expiry_precedes_command_error_validation() {
+    for body in [
+        r#"{"code":"0","message":"SERVICETOKEN_EXPIRED"}"#,
+        r#"{"code":2147483648,"message":"SERVICETOKEN_EXPIRED"}"#,
+        r#"{"error":{},"message":"SERVICETOKEN_EXPIRED"}"#,
+        r#"{"error":"x","message":"SERVICETOKEN_EXPIRED"}"#,
+    ] {
+        let mi = authenticated(vec![response(426, body)]);
+        assert!(mi
+            .get_devices(None, None)
+            .await
+            .unwrap_err()
+            .is::<SessionExpired>());
+        assert_eq!(mi.transport.finish().len(), 1);
+
+        let mi = authenticated(vec![response(200, body)]);
+        let err = mi.call_device("1", "set_ps", None, None).await.unwrap_err();
+        assert!(err.is::<SessionExpired>());
+        assert_eq!(mi.transport.finish().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_device_list_tolerates_non_numeric_error_metadata() {
+    for body in [
+        r#"{"code":"0","result":{"list":[]}}"#,
+        r#"{"error":{},"result":{"list":[]}}"#,
+        r#"{"error":"","result":{"list":[]}}"#,
+    ] {
+        let mi = authenticated(vec![response(200, body)]);
+        assert!(mi.get_devices(None, None).await.unwrap().is_empty());
+        assert_eq!(mi.transport.finish().len(), 1);
+    }
+}
+
+#[tokio::test]
 async fn status_numeric_code_or_similar_message_alone_does_not_expire() {
     for (reply, detail) in [
         (response(426, ""), "426"),

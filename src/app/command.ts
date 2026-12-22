@@ -35,7 +35,10 @@ const messages = {
 }
 
 export class CommandError extends Error {
-  constructor(readonly kind: keyof typeof messages) {
+  constructor(
+    readonly kind: keyof typeof messages,
+    readonly xiaomiCode?: number
+  ) {
     super(messages[kind])
   }
 }
@@ -47,14 +50,22 @@ export function command<T, Event = Prompt>(
   prompts?: (prompt: Event) => void
 ): Promise<T> {
   return platform.dispatch<T, Event>(name, args, prompts).catch((error: unknown) => {
-    if (
-      error &&
-      typeof error === 'object' &&
-      'kind' in error &&
-      typeof error.kind === 'string' &&
-      Object.hasOwn(messages, error.kind)
-    ) {
-      throw new CommandError(error.kind as keyof typeof messages)
+    if (error && typeof error === 'object' && 'kind' in error && typeof error.kind === 'string') {
+      if (error.kind === 'RawCloudError') {
+        const code = 'code' in error && error.code
+        if (
+          typeof code === 'number' &&
+          Number.isInteger(code) &&
+          code !== 0 &&
+          code >= -2147483648 &&
+          code <= 2147483647 &&
+          'rejected' in error &&
+          typeof error.rejected === 'boolean'
+        )
+          throw new CommandError(error.rejected ? 'RawRejected' : 'RequestFailed', code)
+      }
+      if (Object.hasOwn(messages, error.kind))
+        throw new CommandError(error.kind as keyof typeof messages)
     }
     throw new CommandError('RequestFailed')
   })

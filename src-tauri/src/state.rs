@@ -39,6 +39,10 @@ pub enum CommandError {
     RawUnavailable,
     RawUnsent,
     RawRejected,
+    RawCloudError {
+        code: i32,
+        rejected: bool,
+    },
     RawTooLarge,
     RawBusy,
     StorageUnavailable,
@@ -1273,7 +1277,10 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
                 return Err(match outcome {
                     miio::RawFailure::Busy => CommandError::RawBusy,
                     miio::RawFailure::Unavailable => CommandError::RawUnavailable,
-                    miio::RawFailure::Rejected => CommandError::RawRejected,
+                    miio::RawFailure::Cloud { code, rejected } => CommandError::RawCloudError {
+                        code: *code,
+                        rejected: *rejected,
+                    },
                 });
             }
             let expired = error

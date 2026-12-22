@@ -30,21 +30,21 @@ pub mod reqwest_transport;
 #[cfg(not(target_arch = "wasm32"))]
 pub use reqwest_transport::ReqwestTransport;
 
-/// Definite raw command outcomes. All other failures can mean lost replies.
+/// Only explicit RPC refusals establish non-execution after dispatch.
 #[derive(Debug)]
 pub enum RawFailure {
     Busy,
     Unavailable,
-    Rejected,
+    Cloud { code: i32, rejected: bool },
 }
 
 impl std::fmt::Display for RawFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Busy => "Device busy",
-            Self::Unavailable => "Device unavailable",
-            Self::Rejected => "Command rejected",
-        })
+        match self {
+            Self::Busy => f.write_str("Device busy"),
+            Self::Unavailable => f.write_str("Device unavailable"),
+            Self::Cloud { code, .. } => write!(f, "Xiaomi error {code}"),
+        }
     }
 }
 impl std::error::Error for RawFailure {}
@@ -550,7 +550,7 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
     ) -> Result<Value> {
         let req = self.signed_post(path, data, country)?;
         let res = self.send(req, stage).await?;
-        Ok(Self::response(res, stage)?["result"].take())
+        Self::response(res, stage)
     }
 
     fn signed_post(&self, path: &str, data: Value, country: Option<&str>) -> Result<HttpRequest> {
@@ -585,12 +585,25 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
     }
 
     fn response(res: HttpResponse, stage: &'static str) -> Result<Value> {
-        let parsed = serde_json::from_slice::<Value>(&res.body);
-        // Xiaomi also sends this marker with HTTP 426 and code 0.
-        // A generic upgrade response must leave the current session alone.
+        // Reject duplicate envelope fields, but read the expiry marker
+        // independently of the error format, even on HTTP 426.
+        #[derive(Deserialize)]
+        struct Envelope {
+            #[serde(flatten)]
+            _extra: serde::de::IgnoredAny,
+            #[serde(default)]
+            code: Value,
+            #[serde(default)]
+            error: Value,
+            #[serde(default)]
+            message: Value,
+            #[serde(default)]
+            result: Value,
+        }
+        let parsed = serde_json::from_slice::<Envelope>(&res.body);
         if parsed
             .as_ref()
-            .is_ok_and(|v| v["message"] == "SERVICETOKEN_EXPIRED")
+            .is_ok_and(|v| v.message == "SERVICETOKEN_EXPIRED")
         {
             return Err(SessionExpired.into());
         }
@@ -599,28 +612,53 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
             return Err(anyhow!("{stage}: HTTP {status}"));
         }
         let response = parsed.map_err(|_| anyhow!("{stage}: invalid JSON (HTTP {status})"))?;
-        if let Some(code) = response["code"]
+        if stage == "Device command" {
+            // Value collapses duplicate nested codes. Check the original
+            // bytes before treating any command reply as a refusal.
+            #[derive(Deserialize)]
+            struct RpcError {
+                #[serde(flatten)]
+                _extra: serde::de::IgnoredAny,
+                code: i32,
+            }
+            #[derive(Deserialize)]
+            struct Command {
+                code: Option<i32>,
+                error: Option<RpcError>,
+            }
+            let command: Command =
+                serde_json::from_slice(&res.body).map_err(|_| anyhow!("Invalid command reply"))?;
+            let top = command.code.filter(|&c| c != 0);
+            let nested = command.error.map(|e| e.code);
+            if let Some(code) = top.or(nested) {
+                anyhow::ensure!(
+                    code != 0 && response.result.is_null() && (top.is_none() || nested.is_none()),
+                    "Ambiguous command reply"
+                );
+                return Err(RawFailure::Cloud {
+                    code,
+                    rejected: matches!(code, -32700 | -32600 | -32601 | -32602),
+                }
+                .into());
+            }
+        } else if let Some(code) = response
+            .code
             .as_i64()
             .filter(|&code| code != 0)
-            .or_else(|| response["error"]["code"].as_i64())
+            .or_else(|| response.error["code"].as_i64())
         {
-            // Only explicit JSON-RPC syntax, method or parameter rejections
-            // establish non-execution. A gateway timeout is still uncertain.
-            if stage == "Device command" && matches!(code, -32700 | -32600 | -32601 | -32602) {
-                return Err(RawFailure::Rejected.into());
-            }
             return Err(anyhow!("{stage}: Xiaomi error {code} (HTTP {status})"));
         }
         if matches!(
-            response["message"].as_str(),
+            response.message.as_str(),
             Some("INVALID_SIGNATURE" | "invalid signature")
         ) {
             return Err(anyhow!("{stage}: invalid signature (HTTP {status})"));
         }
-        if response["result"].is_null() {
+        if response.result.is_null() {
             return Err(anyhow!("{stage}: missing result (HTTP {status})"));
         }
-        Ok(response)
+        Ok(response.result)
     }
 
     fn generate_nonce(&self) -> Result<String> {

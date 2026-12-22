@@ -1182,16 +1182,37 @@ async fn only_explicit_rpc_rejections_are_definite() {
     let mut app = TestApp::new().await;
     let id = app.renewable(false).await.id;
     let raw = app.list_raw_target(id).await;
+    let cloud =
+        |code: i32, rejected: bool| json!({"kind":"RawCloudError","code":code,"rejected":rejected});
+    let unknown = json!({"kind":"RequestFailed"});
     for (body, expected) in [
-        (r#"{"error":{"code":-32601}}"#, RawRejected),
-        (r#"{"code":-32602}"#, RawRejected),
-        (r#"{"code":-9999}"#, RequestFailed),
-        ("{}", RequestFailed),
+        (
+            r#"{"error":{"code":-5001,"message":"private"}}"#,
+            cloud(-5001, false),
+        ),
+        (r#"{"code":-9999}"#, cloud(-9999, false)),
+        (r#"{"code":0,"error":{"code":-32601}}"#, cloud(-32601, true)),
+        (r#"{"code":-32602}"#, cloud(-32602, true)),
+        (r#"{"code":"0","result":["ok"]}"#, unknown.clone()),
+        (r#"{"error":{},"result":["ok"]}"#, unknown.clone()),
+        (r#"{"error":"","result":["ok"]}"#, unknown.clone()),
+        (r#"{"error":{"code":0}}"#, unknown.clone()),
+        (r#"{"error":{"code":"-32601"}}"#, unknown.clone()),
+        (
+            r#"{"error":{"code":-32601},"result":["ok"]}"#,
+            unknown.clone(),
+        ),
+        (r#"{"error":{"code":-5001,"code":-32601}}"#, unknown.clone()),
+        (r#"{"error":{"message":"private"}}"#, unknown.clone()),
+        (r#"{"error":[-32601]}"#, unknown.clone()),
+        (r#"{"code":-32601,"error":{"code":-9999}}"#, unknown.clone()),
+        ("invalid", unknown.clone()),
+        ("{}", unknown),
     ] {
         let state = app.state.clone();
         let request = state.run_command(id, &raw, "custom", None);
         let (result, ()) = tokio::join!(request, app.respond(response(body)));
-        assert_eq!(result, Err(expected));
+        assert_eq!(serde_json::to_value(result.unwrap_err()).unwrap(), expected);
         assert!(app.requests.try_recv().is_err());
     }
 }

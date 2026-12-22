@@ -428,6 +428,8 @@ test('only explicit expiry clears the session and failed writes are never replay
     inventory(lamp),
     response({ error: { code: -32601, message: 'dummy-secret' } }),
     response({ code: -9999 }),
+    response({ error: { code: -5001, message: 'private' } }),
+    response({ error: { code: '-32601' } }),
     new Response('{"result":"dummy-secret"}', {
       status: 503,
       headers: { 'x-uproxy-status': 'invalid' },
@@ -443,7 +445,12 @@ test('only explicit expiry clears the session and failed writes are never replay
   await rejects(write('{'), 'InvalidParams')
   await rejects(invoke('call_device', { sessionId, raw, method: '  ' }), 'InvalidParams')
   await rejects(invoke('call_device', { sessionId, raw, method: 'write', commandId: '' }), 'InvalidParams')
-  await rejects(write(), 'RawRejected')
+  for (const [code, rejected] of [[-32601, true], [-9999, false], [-5001, false]]) {
+    await assert.rejects(write(), (error) => {
+      assert.deepEqual(error, { kind: 'RawCloudError', code, rejected })
+      return true
+    })
+  }
   await rejects(write(), 'RequestFailed')
   await rejects(write(), 'RequestFailed')
   await rejects(write(), 'RequestFailed')

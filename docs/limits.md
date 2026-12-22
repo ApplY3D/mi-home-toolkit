@@ -167,6 +167,10 @@ socket, using classic status or one batch of up to six published properties.
 The complete local packet must fit in 2,048 bytes. The app never retries or
 changes transport on its own. The browser supports cloud commands only.
 
+Cloud errors show Xiaomi’s numeric code when available. Only explicit
+syntax, method or parameter refusals establish that the command did not run.
+For other errors, check the device before retrying.
+
 A raw command takes precedence over an ordinary status read. Status checks
 resume after the dialog closes. **Stop waiting** or the 35-second dialog
 timeout releases the current wait and leaves delivery unconfirmed.
