@@ -1323,7 +1323,7 @@ describe('a bulb that answers at home', () => {
       ...bulb,
       pid: '0',
       rssi: -54,
-      extra: { fw_version: '2.0.8_0022', private: 'never-display' },
+      extra: { fw_version: '2.0.8_0022', private: 'never-display' } as Device['extra'],
     })
     await open()
     button('Device info')!.click()
