@@ -488,9 +488,14 @@ export class ExecuteCommandDialogComponent {
       if (!definite || error.kind === 'CommandInterrupted') warning.set(true)
       if (this.reply() !== pending) return
       if (route === 'Cloud' && !definite) this.sentCloud = true
+      const code = error instanceof CommandError ? error.xiaomiCode : undefined
       const text = definite
-        ? error.message
-        : 'Request failed. Delivery unknown. Check the device before retrying.'
+        ? code === undefined
+          ? error.message
+          : `Xiaomi rejected the command (error ${code}).`
+        : code === undefined
+          ? 'Request failed. Delivery unknown. Check the device before retrying.'
+          : `Xiaomi returned error ${code}. The command may have run. Check the device before retrying.`
       if (error instanceof CommandError && error.kind === 'RawUnsent') this.unavailable.emit()
       this.reply.set({ route, status: 'error', text })
     } finally {

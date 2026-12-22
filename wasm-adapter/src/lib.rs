@@ -38,7 +38,7 @@ pub enum Failure {
     CommandInterrupted,
     RawUnavailable,
     RawBusy,
-    RawRejected,
+    RawCloudError { code: i32, rejected: bool },
 }
 
 impl From<Failure> for JsValue {
@@ -717,7 +717,10 @@ impl Browser {
                 return Err(match outcome {
                     miio::RawFailure::Busy => RawBusy,
                     miio::RawFailure::Unavailable => RawUnavailable,
-                    miio::RawFailure::Rejected => RawRejected,
+                    miio::RawFailure::Cloud { code, rejected } => RawCloudError {
+                        code: *code,
+                        rejected: *rejected,
+                    },
                 });
             }
             let expired = error

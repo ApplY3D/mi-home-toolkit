@@ -489,6 +489,32 @@ it.each([true, false])(
   }
 )
 
+it.each([
+  [-5001, false, 'Xiaomi returned error -5001.'],
+  [-9999, false, 'Xiaomi returned error -9999.'],
+  [-32601, true, 'Xiaomi rejected the command (error -32601).'],
+  ['-32601', true, 'Delivery unknown'],
+] as const)(
+  'shows only a validated Xiaomi code (%s) and preserves delivery status',
+  async (code, rejected, text) => {
+    const { dialog, method, fixture, raw, page } = await draft()
+    raw.mockRejectedValueOnce({ kind: 'RawCloudError', code, rejected, message: 'private' })
+    method.form!.requestSubmit()
+    await fixture.whenStable()
+    const result = dialog.querySelectorAll('textarea')[1].value
+    expect(result).toContain(text)
+    expect(result).not.toContain('private')
+    dialog.close()
+    await fixture.whenStable()
+    const uncertain = !rejected || typeof code !== 'number'
+    expect(result.includes('Check the device')).toBe(uncertain)
+    expect(page.querySelector('article')?.textContent?.includes('Command unconfirmed')).toBe(
+      uncertain
+    )
+    expect(raw).toHaveBeenCalledOnce()
+  }
+)
+
 it('keeps an uncertain reply after dismissal and inventory replacement', async () => {
   const { dialog, method, fixture, raw, full, page } = await draft()
   let reject!: (error: unknown) => void
