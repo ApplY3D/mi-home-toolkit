@@ -86,7 +86,7 @@ export class DeviceDetailsComponent {
   raw = output()
   device = computed(() => this.card().device)
   firmware = computed(() => {
-    const version = this.device().extra?.['fw_version']
+    const version = this.device().extra?.fw_version
     return typeof version === 'string' && /^v?\d[\w.+-]{0,47}$/.test(version) ? version : null
   })
   signalStrength = computed(() => {

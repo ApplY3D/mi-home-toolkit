@@ -182,24 +182,25 @@ pub struct InventorySnapshot {
 pub struct Device {
     #[serde(rename = "adminFlag")]
     admin_flag: Number,
-    // Consume the optional network identifier without retaining it or shifting
-    // the remaining fields in Serde's positional representation.
+    // Consume network and location identifiers without retaining them or
+    // shifting the remaining fields in Serde's positional representation.
     #[serde(default, rename = "bssid", skip_serializing)]
     _bssid: serde::de::IgnoredAny,
     #[serde(default, deserialize_with = "optional_text")]
     desc: String,
     #[serde(deserialize_with = "inventory_id")]
     did: String,
+    #[serde(deserialize_with = "firmware_only")]
     extra: Value,
     family_id: Number,
     #[serde(rename = "isOnline")]
     is_online: bool,
-    #[serde(default, deserialize_with = "optional_text")]
-    latitude: String,
+    #[serde(default, rename = "latitude", skip_serializing)]
+    _latitude: serde::de::IgnoredAny,
     #[serde(default, deserialize_with = "optional_text")]
     localip: String,
-    #[serde(default, deserialize_with = "optional_text")]
-    longitude: String,
+    #[serde(default, rename = "longitude", skip_serializing)]
+    _longitude: serde::de::IgnoredAny,
     mac: String,
     model: String,
     #[serde(
@@ -221,8 +222,8 @@ pub struct Device {
     )]
     spec_type: Option<String>,
     name: String,
-    #[serde(default, deserialize_with = "optional_text")]
-    p2p_id: String,
+    #[serde(default, rename = "p2p_id", skip_serializing)]
+    _p2p_id: serde::de::IgnoredAny,
     parent_id: String,
     parent_model: String,
     pd_id: Number,
@@ -301,6 +302,15 @@ fn local_token(text: &str) -> Option<[u8; 16]> {
 
 fn optional_text<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
     Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+// Device info shows the firmware version. Drop all other private metadata.
+fn firmware_only<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Value, D::Error> {
+    let extra = Value::deserialize(deserializer)?;
+    Ok(match extra.get("fw_version") {
+        Some(Value::String(version)) => json!({ "fw_version": version }),
+        _ => json!({}),
+    })
 }
 
 // Keep identifiers as exact strings across both IPC boundaries.

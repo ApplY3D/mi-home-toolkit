@@ -136,13 +136,13 @@ test('direct login, scoped cookies, signed inventory, individual refresh and RPC
     adminFlag: 1,
     bssid: '',
     desc: '',
-    extra: { nested: true },
+    extra: { fw_version: '1.2.3', nested: 'private-extra' },
     family_id: 0,
-    latitude: '',
-    longitude: '',
+    latitude: '12.3456',
+    longitude: '78.9012',
     localip: '192.0.2.9',
     mac: '',
-    p2p_id: '',
+    p2p_id: 'private-p2p',
     parent_id: '',
     parent_model: '',
     pd_id: 0,
@@ -209,7 +209,8 @@ test('direct login, scoped cookies, signed inventory, individual refresh and RPC
   assert.equal(exchange.overrides.Cookie, undefined)
 
   const [{rowRef, ...row}] = await invoke('get_devices', { sessionId: 1 })
-  const { bssid, ssid, rssi, ...expected } = bulb
+  const { bssid, ssid, rssi, latitude, longitude, p2p_id, ...expected } = bulb
+  expected.extra = { fw_version: '1.2.3' }
   assert.deepEqual(row, expected)
   const [current] = await invoke('get_device', {sessionId: session.id, did: bulb.did})
   assert.notEqual(current.rowRef, rowRef)

@@ -215,6 +215,10 @@ async fn optional_wifi_telemetry_never_replaces_identity_or_owner_checks() {
     first["desc"] = Value::Null;
     first["localip"] = Value::Null;
     first["bssid"] = json!("02:00:00:00:00:01");
+    first["latitude"] = json!("12.3456");
+    first["longitude"] = json!("78.9012");
+    first["p2p_id"] = json!("not for the webview");
+    first["extra"] = json!({"fw_version":"2.0.8_0022","private":"not for the webview"});
     let mut other = device("2", "Bulb", "yeelink.light.color5", false);
     other["localip"] = json!("192.168.1.20");
     other["token"] = json!("11".repeat(16));
@@ -231,6 +235,7 @@ async fn optional_wifi_telemetry_never_replaces_identity_or_owner_checks() {
         row["did"] = json!(index + 3);
         row["rssi"] = value;
         row["bssid"] = json!([]);
+        row["extra"] = [json!(null), json!([]), json!({"fw_version":7})][index % 3].take();
         row["uid"] = json!(7);
         rows.push(row);
     }
@@ -243,12 +248,18 @@ async fn optional_wifi_telemetry_never_replaces_identity_or_owner_checks() {
             assert_eq!(device.local_control, index == 1);
             assert!(device.token.is_empty());
             let row = serde_json::to_value(device).unwrap();
-            assert!(row.get("ssid").is_none());
-            assert!(row.get("bssid").is_none());
+            for key in ["ssid", "bssid", "latitude", "longitude", "p2p_id"] {
+                assert!(row.get(key).is_none(), "{key}");
+            }
+            let extra = match index {
+                0 => json!({"fw_version":"2.0.8_0022"}),
+                _ => json!({}),
+            };
+            assert_eq!(row["extra"], extra);
             assert_eq!(row.get("rssi"), (index == 0).then_some(&json!(-60)));
         }
     }
-    for field in ["did", "model", "uid", "shareFlag", "isOnline"] {
+    for field in ["did", "model", "uid", "extra", "shareFlag", "isOnline"] {
         let mut bad = other.clone();
         bad.as_object_mut().unwrap().remove(field);
         let mi = authenticated(vec![inventory(vec![other.clone(), bad])]);

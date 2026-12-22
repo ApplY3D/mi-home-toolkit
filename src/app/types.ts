@@ -2,19 +2,16 @@ export type Device = {
   adminFlag: number
   desc: string
   did: string
-  extra: Record<string, any>
+  extra: { fw_version?: unknown }
   family_id: number
   isOnline: boolean
   lanControl?: boolean
   localControl?: boolean
-  latitude: string
   localip: string
-  longitude: string
   mac: string
   model: string
   spec_type?: string
   name: string
-  p2p_id: string
   parent_id: string
   parent_model: string
   pd_id: number
