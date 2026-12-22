@@ -19,7 +19,7 @@ import { YeelightCards } from '../../card/yeelight-cards'
 import { command } from '../../command'
 import { ChevronComponent, IconComponent } from '../../icon/icon.component'
 import { platform } from '../../platform/platform'
-import { checkRelease, type ReleaseResult } from '../../platform/release'
+import { ReleaseChecks } from '../../platform/release-checks'
 import { DialogDirective } from '../dialog.directive'
 
 export function formatBytes(bytes: number) {
@@ -173,55 +173,52 @@ export function formatBytes(bytes: number) {
             <p role="alert" class="mt-1.5">Could not clear the cache. Try again.</p>
           }
         </div>
-        @let result = release();
-        <div #status role="status" tabindex="-1" class="secondary">
-          <div class="flex items-center justify-between gap-x-2">
+        @let result = updates.feedback();
+        @let update = updates.available();
+        <div role="status" class="secondary">
+          <div class="flex flex-wrap items-center justify-between gap-x-2">
             <span>Mi Home Toolkit v{{ version }}</span>
-            @if (result === 'current' || result === 'ahead') {
-              <span class="flex min-h-11 w-28 items-center justify-end text-end">
-                {{ result === 'current' ? 'Latest' : 'Ahead of stable' }}
-              </span>
-            } @else if (!result || result === 'checking' || result === 'unavailable') {
-              <button
-                #checkButton
-                type="button"
-                class="link min-h-11 w-28 text-end text-primary"
-                title="Check GitHub for a new stable release"
-                [attr.aria-disabled]="result === 'checking'"
-                (click)="check(checkButton, status)"
-              >
-                {{ result === 'checking' ? 'Checking GitHub…' : 'Check for updates' }}
-              </button>
-            }
+            <button
+              type="button"
+              class="link min-h-11 text-primary"
+              title="Check GitHub for a new stable release"
+              [attr.aria-disabled]="result === 'checking'"
+              (click)="check()"
+            >
+              {{ result === 'checking' ? 'Checking GitHub…' : 'Check for updates' }}
+            </button>
           </div>
-          <div>
-            @if (result === 'unavailable') {
-              Couldn’t check GitHub. Try again later.
-            } @else if (result && typeof result === 'object') {
-              {{ result.tag }} is available.
+          @if (result === 'unavailable') {
+            <p>Couldn’t check GitHub. Try again later.</p>
+          } @else if (!update && (result === 'current' || result === 'ahead')) {
+            <p>{{ result === 'current' ? 'Latest' : 'Ahead of stable' }}</p>
+          }
+          @if (update) {
+            <div class="flex flex-wrap items-center justify-between gap-x-2">
+              <span class="wrap-anywhere text-base-content">{{ update.tag }} is available.</span>
               @if (openRelease) {
                 <button
                   type="button"
                   class="link min-h-11 text-primary"
-                  (click)="showRelease(result.tag)"
+                  (click)="showRelease(update.tag)"
                 >
                   View on GitHub ↗
                 </button>
-                @if (openFailed()) {
-                  Couldn’t open GitHub.
-                }
               } @else {
                 <a
                   class="link inline-flex min-h-11 items-center text-primary"
-                  [href]="result.url"
+                  [href]="update.url"
                   target="_blank"
                   rel="noopener noreferrer"
                 >
                   View on GitHub ↗
                 </a>
               }
+            </div>
+            @if (openFailed()) {
+              <p>Couldn’t open GitHub.</p>
             }
-          </div>
+          }
         </div>
       </div>
     </dialog>
@@ -231,9 +228,10 @@ export function formatBytes(bytes: number) {
 })
 export class SettingsDialogComponent {
   readonly version = version
-  release = signal<ReleaseResult | 'checking' | null>(null)
+  updates = inject(ReleaseChecks)
   openRelease = platform.openRelease
   openFailed = signal(false)
+  private opening = 0
 
   auth = inject(AuthService)
   yeelight = inject(YeelightCards)
@@ -274,9 +272,9 @@ export class SettingsDialogComponent {
     effect(() => {
       if (this.setupOpen()) return
       if (!this.visible()) {
-        if (typeof this.release() === 'string' && this.release() !== 'checking')
-          this.release.set(null)
+        if (this.updates.feedback() !== 'checking') this.updates.feedback.set(null)
         this.openFailed.set(false)
+        this.opening++
         this.measurement++
         this.failed.set(false)
         this.size.set(undefined)
@@ -289,17 +287,19 @@ export class SettingsDialogComponent {
     })
   }
 
-  async check(button: HTMLButtonElement, status: HTMLElement) {
-    if (this.release() && this.release() !== 'unavailable') return
-    this.release.set('checking')
-    const result = await checkRelease(this.version)
-    if (result !== 'unavailable' && document.activeElement === button) status.focus()
-    this.release.set(result)
+  check() {
+    if (this.updates.feedback() === 'checking') return
+    this.openFailed.set(false)
+    void this.updates.check()
   }
 
   async showRelease(tag: string) {
     this.openFailed.set(false)
-    await this.openRelease?.(tag).catch(() => this.openFailed.set(true))
+    // Ignore a failure from an earlier click or an earlier visit to Settings.
+    const opening = ++this.opening
+    await this.openRelease?.(tag).catch(() => {
+      if (opening === this.opening) this.openFailed.set(true)
+    })
   }
 
   private async measure(reads: number) {

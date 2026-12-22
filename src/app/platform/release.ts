@@ -8,7 +8,18 @@ export function releaseUrl(tag: string) {
   return stableTag.test(tag) ? `https://github.com/${project}/releases/tag/${tag}` : null
 }
 
-export type ReleaseResult = { tag: string; url: string } | 'current' | 'ahead' | 'unavailable'
+export type Release = { tag: string; url: string }
+export type ReleaseResult = Release | 'current' | 'ahead' | 'unavailable'
+
+export function compareRelease(installed: string, tag: string): ReleaseResult {
+  const url = releaseUrl(tag)
+  if (!url || !stableTag.test('v' + installed)) return 'unavailable'
+  const current = installed.split('.').map(Number)
+  const latest = tag.slice(1).split('.').map(Number)
+  const i = latest.findIndex((n, index) => n !== current[index])
+  if (i < 0) return 'current'
+  return latest[i] > current[i] ? { tag, url } : 'ahead'
+}
 
 export async function checkRelease(installed: string): Promise<ReleaseResult> {
   if (!stableTag.test('v' + installed)) return 'unavailable'
@@ -30,13 +41,7 @@ export async function checkRelease(installed: string): Promise<ReleaseResult> {
       typeof tag !== 'string'
     )
       return 'unavailable'
-    const url = releaseUrl(tag)
-    if (!url) return 'unavailable'
-    const current = installed.split('.').map(Number)
-    const latest = tag.slice(1).split('.').map(Number)
-    const i = latest.findIndex((n, index) => n !== current[index])
-    if (i < 0) return 'current'
-    return latest[i] > current[i] ? { tag, url } : 'ahead'
+    return compareRelease(installed, tag)
   } catch {
     return 'unavailable'
   }

@@ -7,6 +7,7 @@ import { specUrl } from './spec-url'
 import type { Platform } from './types'
 
 export const platform: Platform = {
+  automaticUpdateChecks: true,
   supportsSavedAccounts: true,
   supportsLocalLights: true,
 
