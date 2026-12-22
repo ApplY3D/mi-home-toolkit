@@ -24,22 +24,24 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # macOS ARM
           - platform: 'macos-latest'
+            assetTarget: macos-arm64
             args: '--target aarch64-apple-darwin'
             target: ''
 
-          # macOS Intel
           - platform: 'macos-latest'
+            assetTarget: macos-x64
             args: '--target x86_64-apple-darwin'
             target: x86_64-apple-darwin
 
           # Keep the Linux bundles compatible with Ubuntu 22.04's glibc.
           - platform: 'ubuntu-22.04'
+            assetTarget: linux-x64
             args: ''
             target: ''
 
           - platform: 'windows-latest'
+            assetTarget: windows-x64
             args: ''
             target: ''
 
@@ -101,4 +103,5 @@ jobs:
           tagName: ${{ steps.version.outputs.tag }}
           releaseName: ${{ steps.version.outputs.tag }}
           releaseDraft: true
+          assetNamePattern: 'MiHomeToolkit-[version]-${{ matrix.assetTarget }}[setup][ext]'
           args: ${{ matrix.args }} -- --locked

@@ -72,7 +72,10 @@ Windows, macOS and Linux bundles with locked dependencies.
 Manual runs attach bundles to the workflow run, including when started from
 a tag. Only pushing a new `v<version>` tag builds a release draft. Use a fresh
 version with no existing draft or release. Check the source commit and all
-four sets of assets before publishing.
+four sets of assets before publishing. The release action names downloads
+`MiHomeToolkit-<version>-<os>-<arch>` with their installer or archive
+suffix. Expect two files per Mac architecture, two for Windows and three
+for Linux. Manual runs keep Tauri’s original filenames.
 
 ## Generate icons
 
