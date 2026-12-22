@@ -1,6 +1,6 @@
 {
   "name": "mi-home-toolkit",
-  "version": "1.4.2",
+  "version": "2.0.0",
   "scripts": {
     "ng": "ng",
     "start": "ng serve",
