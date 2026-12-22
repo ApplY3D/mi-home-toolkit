@@ -21,7 +21,6 @@ use std::{
     sync::{Arc, Mutex},
 };
 use tokio::sync::Semaphore;
-pub(crate) use yeelight::supports_lan;
 pub use yeelight::{LanControl, LightChange, LightField, LightReading};
 
 // Local budgets, not claims about a server limit. Send at most five
@@ -48,6 +47,7 @@ struct Member {
     spec_type: Option<String>,
     online: bool,
     group: bool,
+    lan_candidate: bool,
     controls: Option<Box<Snapshot>>,
     lan: Option<Box<Snapshot>>,
 }
@@ -170,6 +170,7 @@ impl PendingInventory<'_> {
                 let member = device.map(|d| {
                     let row_ref = uuid::Uuid::new_v4();
                     d.row_ref = Some(row_ref);
+                    d.lan_control = !group && yeelight::lan_candidate(d);
                     Member {
                         row_ref,
                         #[cfg(not(target_arch = "wasm32"))]
@@ -178,6 +179,7 @@ impl PendingInventory<'_> {
                         spec_type: d.spec_type.clone(),
                         online: d.is_online,
                         group,
+                        lan_candidate: d.lan_control,
                         controls: None,
                         lan: None,
                     }

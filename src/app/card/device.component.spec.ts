@@ -3319,6 +3319,56 @@ describe('device cards', () => {
     expect(mi.setLight).not.toHaveBeenCalled()
   })
 
+  it('retries a missed Yeelight check on card refresh but not inventory refresh', async () => {
+    mi.getDevice.mockResolvedValueOnce({ ...bulb })
+    mi.readLanControl.mockRejectedValueOnce(Error('timeout'))
+    const { find, replace } = await render()
+    await replace({ ...bulb })
+    expect(mi.readLanControl).toHaveBeenCalledOnce()
+    expect(find('article app-lan-control')).toBeNull()
+    find('article [aria-label="Refresh device"]').click()
+    await expect.poll(() => find('article app-lan-control [role=switch]')).not.toBeNull()
+    expect(mi.readLanControl).toHaveBeenCalledTimes(2)
+    expect(mi.setLight).not.toHaveBeenCalled()
+  })
+
+  it('keeps a successful retry when Device info closes before the light answers', async () => {
+    const late = pending()
+    mi.readLanControl
+      .mockResolvedValueOnce({ kind: 'Unavailable' })
+      .mockReturnValueOnce(late.promise)
+    const { find, open, button, settle } = await render()
+    await open()
+    button('Device info').click()
+    await settle()
+    expect(mi.readLanControl).toHaveBeenCalledTimes(2)
+    button('Back').click()
+    await settle()
+    late.resolve(lan)
+    await expect.poll(() => find('article app-lan-control [role=switch]')).not.toBeNull()
+    expect(mi.readLanControl).toHaveBeenCalledTimes(2)
+    expect(mi.setLight).not.toHaveBeenCalled()
+  })
+
+  it('waits for Device info after a failed check on an unfamiliar light', async () => {
+    const device = { ...bulb, model: 'yeelink.light.future' }
+    mi.getReadings.mockResolvedValue({ kind: 'NoSpec' })
+    mi.readLanControl.mockResolvedValueOnce({ kind: 'Unavailable' })
+    const { find, replace, open, button, settle } = await render(device)
+    await replace({ ...device })
+    expect(mi.readLanControl).toHaveBeenCalledOnce()
+    expect(find('article app-lan-control')).toBeNull()
+    await open()
+    button('Device info').click()
+    await settle()
+    await expect
+      .poll(() => find('dialog app-lan-control [role=switch]')?.getAttribute('aria-checked'))
+      .toBe('false')
+    expect(mi.readLanControl).toHaveBeenCalledTimes(2)
+    expect(find('article app-lan-control [role=switch]')).not.toBeNull()
+    expect(mi.setLight).not.toHaveBeenCalled()
+  })
+
   it('never assumes LAN from a model, invents Off or exposes a raw error', async () => {
     mi.readLanControl.mockResolvedValueOnce({ kind: 'Busy' }).mockRejectedValueOnce('private')
     mi.getReadings.mockResolvedValue({ kind: 'Unsupported' })

@@ -452,8 +452,6 @@ impl<T: HttpTransport> MiCloudProtocol<T> {
             if device.is_group() {
                 device.token.clear();
                 device.extra = json!({});
-            } else {
-                device.lan_control = miot::supports_lan(&device.model, &device.did);
             }
         }
         inventory.apply(country, device_ids, &mut devices.list);

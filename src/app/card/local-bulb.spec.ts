@@ -1242,6 +1242,21 @@ describe('a bulb that answers at home', () => {
     }
   )
 
+  it('retries the Yeelight check on a manual local refresh', async () => {
+    house.wan = false
+    const { host, advance } = await render()
+    await advance(1500)
+    expect(house.readLanControl).toHaveBeenCalledOnce()
+    house.wan = true
+    house.lanSetting = false
+    host.querySelector<HTMLButtonElement>('article [aria-label="Refresh device"]')!.click()
+    await advance()
+    await advance(1500)
+    expect(house.readLanControl).toHaveBeenCalledTimes(2)
+    expect(host.querySelector('article app-lan-control [role=switch]')).not.toBeNull()
+    expect(house.sent).toEqual([])
+  })
+
   it('keeps a late Yeelight setting error off the card after leaving Device info', async () => {
     house.readLanControl.mockImplementationOnce(async () => {
       await new Promise((resolve) => setTimeout(resolve, 500))

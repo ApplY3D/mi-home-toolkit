@@ -89,6 +89,22 @@ describe('LAN setup', () => {
     expect(write).not.toHaveBeenCalled()
   })
 
+  it('offers only confirmed Off lights across unfamiliar models and silent firmware', async () => {
+    read.mockResolvedValueOnce({ kind: 'Unavailable' }).mockResolvedValueOnce(on)
+    const future = lamp('3', { model: 'yeelink.light.future' })
+    const silent = lamp('1', { model: 'yeelink.light.ceiling22' })
+    queue.rememberLan(future, { kind: 'Unavailable' })
+    open([silent, lamp('2'), future])
+    await settle()
+    expect(queue.missedLan(silent)).toBe(true)
+    expect(queue.missedLan(future)).toBe(false)
+    expect(setup.unknown()).toHaveLength(1)
+    expect(setup.selected().map((light) => light.device)).toEqual([future])
+    setup.start()
+    await settle()
+    expect(write).toHaveBeenCalledExactlyOnceWith(future, 'Lan', 'off', true)
+  })
+
   it('checks two at a time, honors edits during slow checks, and retries only busy reads', async () => {
     const delayed = deferred<unknown>()
     read

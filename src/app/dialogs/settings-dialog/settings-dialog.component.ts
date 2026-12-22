@@ -237,7 +237,7 @@ export class SettingsDialogComponent {
   yeelight = inject(YeelightCards)
   desktop = platform.supportsLocalLights
   visible = model(false)
-  // Some listed light has the setting that the batch setup turns on.
+  // At least one listed light can be checked for Yeelight LAN control.
   offersSetup = input(false)
   // Read again at the click, which can come before the next render.
   setupBlocked = input<() => boolean>(() => false)

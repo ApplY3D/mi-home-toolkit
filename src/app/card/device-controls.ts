@@ -518,7 +518,10 @@ export class DeviceControls {
     return this.hasLan && this.device.isOnline && !this.offline() && !this.cloudOffline()
   }
   private get wantsLan() {
-    return this.canCheckLan && (this.info || this.yeelight.value() !== 'Never')
+    return (
+      this.canCheckLan &&
+      (this.info || (this.yeelight.value() !== 'Never' && !this.queue.missedLan(this.device)))
+    )
   }
   get showLanOnCard() {
     const lan = this.lan()
@@ -841,6 +844,7 @@ export class DeviceControls {
 
   showInfo(open: boolean) {
     this.info = open
+    if (open && this.queue.missedLan(this.device)) this.lanWanted = true
     this.updateLanVisibility()
   }
 
@@ -921,8 +925,11 @@ export class DeviceControls {
             (previous.local === 'Standby' || previous.local === 'Cooldown')) ||
           (previous?.kind === 'Available' && previous.verifySpec)))
     const notice = manual && this.message()
-    // Failed LAN checks wait for Retry status. Nothing polls them.
-    if (manual || (mode === 'auto' && this.lan()?.kind !== 'Available')) this.lanWanted = true
+    // Only an explicit refresh retries a missed setting check on the card.
+    if (manual) this.queue.clearLanMiss(this.device)
+    const lan = this.lan()?.kind
+    if (manual || (mode === 'auto' && lan !== 'Available' && lan !== 'Unavailable'))
+      this.lanWanted = true
     // Keep fresh controls interactive while a pre-expiry read waits for a slot.
     if (!background) this.operating.set(true)
     this.exclusive.set(manual || mode === 'auto')
@@ -1168,11 +1175,15 @@ export class DeviceControls {
           }
           return
         }
+        // Device info may have closed during a retry. A current answer
+        // clears the miss before we decide whether the card wants the switch.
+        if (result.kind === 'Available') this.queue.clearLanMiss(this.device)
         if (!this.wantsLan) return
         this.renewals = 0
         this.lanWanted = false
         this.lanRechecked = lan?.kind === 'Busy'
         this.lanStamp = stamp
+        if (result.kind === 'Unavailable') this.queue.rememberLan(this.device, result)
         this.lan.set(result)
       },
       { priority: 'background', dropped: settle, after: () => this.afterLan() }

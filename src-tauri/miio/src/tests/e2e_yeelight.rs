@@ -9,16 +9,10 @@
 //! https://github.com/rytilahti/python-miio/blob/9a00e0888ef85f8d8d84888cabd9e46d1b0a18df/miio/integrations/yeelight/light/yeelight.py#L113-L120
 //! https://github.com/rytilahti/python-miio/blob/9a00e0888ef85f8d8d84888cabd9e46d1b0a18df/miio/integrations/yeelight/light/yeelight.py#L344-L441
 //! https://github.com/rytilahti/python-miio/blob/9a00e0888ef85f8d8d84888cabd9e46d1b0a18df/miio/integrations/yeelight/light/specs.yaml
-//! LAN read candidates are exact Wi-Fi lights from that table, cross-checked
-//! against openHAB and mi-zoo (pid 0 Wi-Fi or 8 Wi-Fi + Bluetooth, including
-//! ceiling24, color7 and lamp22). Additional openHAB models mapped by hass-xiaomi-miot:
-//! mono4 to mono1, ceiling7–9/11/12/14 to ceiling6 and ceiling16/17 to
-//! ceiling2. Exclude generic aliases, groups, the heater and ceiling22
-//! (empty lan_ctrl above) including its 21/23 variants. These mappings
-//! establish read candidates only. The python-miio driver reads lan_ctrl
-//! via get_prop and sets developer mode via set_ps. Require a fresh
-//! per-device answer before offering either change.
-//! https://github.com/openhab/openhab-addons/blob/b5fbf5d3e4d23b2b386ab0af4ff031f6b8e244e4/bundles/org.openhab.binding.miio/README.md#L868-L937
+//! Inventory pid 0 is Wi-Fi and 8 is Wi-Fi + Bluetooth. Model mappings
+//! cannot establish firmware support (ceiling22 can return an empty string).
+//! The python-miio driver reads lan_ctrl via get_prop and sets developer
+//! mode via set_ps. Require a fresh per-device answer before either change.
 //! https://github.com/lucidyan/mi-zoo/blob/b5deaae3d846c0625f99943022729a77a30456f0/data/processed/devices.csv
 //! https://github.com/MiEcosystem/miot-plugin-sdk/blob/a48234baf2f3e7faba09c6c7bd18efe7197841bf/miot-sdk/device/BasicDevice.js#L532-L554
 //! https://github.com/al-one/hass-xiaomi-miot/blob/131d63da98435f9af95c117d61165db2a7c3097a/custom_components/xiaomi_miot/core/miio2miot_specs.py#L2404-L2412
@@ -257,12 +251,12 @@ async fn unsupported_offline_unsafe_or_mismatched_inventory_cannot_issue_lan_tic
     for (did, model, online) in [
         ("../bad", BULB, true),
         (&too_long, BULB, true),
-        ("100000001", "yeelink.light.color50", true),
-        ("100000001", "yeelink.light.ceiling22", true),
+        ("100000001", "other.light.color5", true),
+        ("100000001", "yeelink.switch.color5", true),
+        ("100000001", "yeelink.light.", true),
+        ("100000001", "yeelink.light.mb1grp", true),
         ("100000001", "yeelink.light.virtual", true),
         ("100000001", "yeelink.light.ceiling4.ambi", true),
-        ("100000001", "yeelink.light.mesh1", true),
-        ("100000001", "yeelink.light.color", true),
         ("100000001", BULB, false),
         ("100000001", BULB, true),
     ] {
@@ -297,6 +291,35 @@ async fn unsupported_offline_unsafe_or_mismatched_inventory_cannot_issue_lan_tic
 }
 
 #[tokio::test]
+async fn lan_discovery_follows_the_signed_wifi_row_and_retires_old_grants() {
+    let model = "yeelink.light.future";
+    let t = target(model);
+    let row = |pid| {
+        let mut d = device(&t.did, "Test", model, true);
+        d["pid"] = json!(pid);
+        d["lanControl"] = json!(true);
+        inventory(vec![d])
+    };
+    let mi = authenticated(vec![row(8), response(200, ON), row(6)]);
+    let catalog = Catalog::default();
+    let list = || mi.get_devices(None, Some("ru"));
+    let read = || mi.read_lan_control(&catalog, "ru", &t, || true);
+    assert!(list().await.unwrap()[0].lan_control);
+    let LanControl::Available {
+        enabled: true,
+        ticket,
+    } = read().await.unwrap()
+    else {
+        panic!("missing on report");
+    };
+    let disable = change(model, "Lan", &json!(ticket), json!(false));
+    assert!(!list().await.unwrap()[0].lan_control);
+    assert!(matches!(read().await, Ok(LanControl::Unavailable)));
+    assert_eq!(write(&mi, &catalog, &disable).await["kind"], "Stale");
+    assert_eq!(mi.transport.finish().len(), 3);
+}
+
+#[tokio::test]
 async fn stale_session_or_expired_lan_read_takes_precedence_over_value_errors() {
     let (mi, mut catalog) = setup(BULB).await;
     assert!(matches!(
@@ -320,8 +343,18 @@ async fn stale_session_or_expired_lan_read_takes_precedence_over_value_errors() 
 async fn no_falsy_off_no_ambiguous_ack_and_no_replay_after_a_lost_reply() {
     let (mi, catalog) = setup(BULB).await;
     let old = lan(&mi, &catalog, OFF).await;
+    mi.transport.append_failure(TransportError::Timeout);
+    assert!(matches!(
+        mi.read_lan_control(&catalog, "ru", &target(BULB), || true)
+            .await,
+        Ok(LanControl::Unavailable)
+    ));
+    let enable = |view: &Value| change(BULB, "Lan", &view["ticket"], json!(true));
+    assert_eq!(write(&mi, &catalog, &enable(&old)).await["kind"], "Stale");
     for body in [
         r#"{"code":0,"result":[]}"#,
+        r#"{"code":0,"result":["0"],"error":{"code":-5001}}"#,
+        r#"{"code":-1,"result":["1"]}"#,
         r#"{"code":0,"result":[0]}"#,
         r#"{"code":0,"result":[""]}"#,
         r#"{"code":0,"result":["1","0"]}"#,
@@ -338,8 +371,6 @@ async fn no_falsy_off_no_ambiguous_ack_and_no_replay_after_a_lost_reply() {
             json!({"kind":"Unavailable"})
         );
     }
-    let enable = |view: &Value| change(BULB, "Lan", &view["ticket"], json!(true));
-    assert_eq!(write(&mi, &catalog, &enable(&old)).await["kind"], "Stale");
     for body in [
         AMBIGUOUS,
         r#"{"result":["ok"]}"#,
@@ -859,8 +890,10 @@ async fn color5_repeated_miot_adjustments_keep_sibling_grants_and_original_deadl
 }
 
 #[tokio::test(start_paused = true)]
-async fn classic_wifi_lights_require_an_exact_lan_read_before_a_change() {
+async fn wifi_lights_require_an_exact_lan_read_before_a_change() {
     for suffix in [
+        "future",
+        "ceiling22",
         "color1",
         "color2",
         "mono1",
