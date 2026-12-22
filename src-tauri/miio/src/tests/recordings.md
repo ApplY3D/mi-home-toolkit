@@ -1,6 +1,6 @@
 # Offline scenario provenance
 
-The eight original HARs remain on `wasm-version` at `e7aa98c`. The six end-to-end test files adapt the April 2026 tests from `3762e49` and `3b4344a`. The examples preserve the exchange order and protocol fields from real sessions with dummy account, device and session values. The tests use synthetic image bytes and never read recordings or contact Xiaomi. Browser preflights and proxy behavior have no direct desktop equivalent.
+The six end-to-end test files adapt the April 2026 tests from `3762e49` and `3b4344a`. The examples preserve the exchange order and protocol fields from real sessions with dummy account, device and session values. The tests use synthetic image bytes and never read recordings or contact Xiaomi. Browser preflights and proxy behavior have no direct desktop equivalent.
 
 The original HTTP examples are beside the tests for [login through both bulb reads](e2e_happy_path.rs), [email verification](e2e_login_2fa_happy_path.rs), [delivery errors](e2e_login_2fa_send_ticket_error.rs), [direct login](e2e_login_no_2fa.rs) and wrong passwords [with a CAPTCHA](e2e_login_wrong_password_captcha.rs) or [without one](e2e_login_wrong_password_no_captcha.rs).
 
