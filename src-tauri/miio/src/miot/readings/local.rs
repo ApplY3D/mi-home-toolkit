@@ -71,13 +71,17 @@ struct Fields {
 impl Fields {
     fn select(spec: &Specification, target: &ReadTarget, only: bool) -> Result<Self, Skip> {
         const LIMIT: usize = MAX_BATCHES * BATCH_SIZE;
+        // Withheld text still counts, so hiding a name cannot move Auto to LAN.
+        let text = readable_properties(spec, false)
+            .iter()
+            .filter(|(_, p)| p.format == "string")
+            .count();
         let mut plan = read_plan(spec, false);
-        let total = plan.len();
+        plan.retain(|(_, p)| p.format != "string");
+        let total = plan.len() + text;
         if total == 0 {
             return Err(Skip::NoProperties);
         }
-        plan.retain(|(_, p)| p.format != "string");
-        let text = total - plan.len();
         // Auto keeps the full cloud report, including raw diagnostics.
         if plan.is_empty() || (!only && text > 0) {
             return Err(Skip::Text);

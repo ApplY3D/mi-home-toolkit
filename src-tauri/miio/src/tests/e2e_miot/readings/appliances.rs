@@ -820,6 +820,111 @@ async fn text_in_any_position_is_counted_and_auto_preserves_the_cloud_read() {
     }
 }
 
+fn named(iid: u32, name: &str, format: &str) -> Value {
+    let mut property = diagnostic(iid, format);
+    property["type"] = json!(format!("urn:example-spec:property:{name}:000000AB"));
+    property
+}
+
+#[tokio::test]
+async fn location_and_network_identifiers_are_never_requested_automatically() {
+    // Invented values in the shapes of a camera Wi-Fi service and a location
+    // service. Similar technical names must stay in the report.
+    let withheld = [
+        ("wifi-name", "string"),
+        ("latitude", "float"),
+        ("Longitude", "float"),
+        ("longitude-latitude", "string"),
+        ("current-address", "string"),
+        ("city-name", "string"),
+        ("city", "string"),
+        ("province", "string"),
+        ("location-province", "string"),
+        ("location-city", "string"),
+        ("location-district", "string"),
+        ("uid", "string"),
+        ("sim1-iccid", "string"),
+        ("sim_imei", "string"),
+        ("macaddr", "string"),
+        ("ppp-username", "string"),
+        ("two-g-pwd", "string"),
+    ];
+    let kept = [
+        ("wifi-channel", "string"),
+        ("coordinates", "string"),
+        ("dev-name-change-sn", "string"),
+        ("bath-uid", "bool"),
+        ("city", "bool"),
+        ("robot-location", "int32"),
+        ("location", "string"),
+        ("name", "string"),
+    ];
+    let properties: Vec<_> = (1..)
+        .zip(withheld.iter().chain(&kept))
+        .map(|(iid, (name, format))| named(iid, name, format))
+        .collect();
+    let spec = json!({"type":"urn:miot-spec-v2:device:camera:0000ABCD:example-north:3","services":[
+        {"iid":6,"type":"urn:example-spec:service:extra:000000AB","properties":properties}
+    ]});
+    let (mi, catalog, t) = fixture(&spec).await;
+    let first = withheld.len() as u32 + 1;
+    let rows: Vec<_> = (first..)
+        .zip(&kept)
+        .map(|(iid, (_, format))| {
+            let value = match *format {
+                "bool" => json!(true),
+                "int32" => json!(3),
+                _ => json!("invented"),
+            };
+            row(6, iid, value)
+        })
+        .collect();
+    let output = report(&mi, &catalog, &t, &rows).await;
+    let shown = output[0]["properties"].as_array().unwrap();
+    assert_eq!(shown.len(), kept.len());
+    let calls = mi.transport.finish();
+    let params: Vec<_> = (first..)
+        .take(kept.len())
+        .map(|iid| json!({"did":t.did,"siid":6,"piid":iid}))
+        .collect();
+    assert_request(
+        &mi,
+        calls.last().unwrap(),
+        "/miotspec/prop/get",
+        json!({"datasource":1,"params":params}),
+    );
+}
+
+#[tokio::test]
+async fn withheld_text_does_not_move_auto_from_cloud_to_lan() {
+    let mut spec = humidifier();
+    let properties = spec["services"][0]["properties"].as_array_mut().unwrap();
+    properties.push(named(90, "wifi-name", "string"));
+    properties.push(named(91, "latitude", "float"));
+    properties.push(named(92, "province", "string"));
+    let (mi, catalog, t) = fixture(&spec).await;
+    assert_eq!(
+        catalog
+            .check_local_plan(&mi.transport, &t, false, false)
+            .await
+            .err(),
+        Some(crate::miot::local::Skip::Text)
+    );
+    // LAN only never asks for the coordinates either.
+    let plan = catalog
+        .check_local_plan(&mi.transport, &t, false, true)
+        .await
+        .unwrap();
+    let fresh = plan
+        .decode(&t, vec![serde_json::from_value(json!(reports())).unwrap()])
+        .unwrap();
+    let (local, _) = plan.issue(&catalog, &t, fresh).unwrap();
+    let local = serde_json::to_value(local).unwrap();
+    assert_eq!(local["omitted"], 2);
+    assert_eq!(local["omittedText"], 2);
+    mi.transport.finish();
+}
+
 #[tokio::test]
 async fn unhinted_values_are_only_readings_and_unsupported_only_stays_closed() {
     for format in ["string", "bytes", "uint8"] {

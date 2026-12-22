@@ -74,6 +74,9 @@ defaults to 15 per request.
   select up to 70 eligible fields and request them in specification order,
   in up to five sequential batches of 14 per device. On larger individual
   devices the plan prioritizes controls together with their prerequisites.
+  `readable` and `withheld` match released property names to leave out
+  recognized secrets and identifiers for locations, accounts and networks.
+  A raw command can still request them.
   An explicit property error can leave independent settings available.
   Missing rows and malformed replies cannot grant generic controls.
   The 256 KiB response cap and 56-row

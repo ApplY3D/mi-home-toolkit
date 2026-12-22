@@ -1091,8 +1091,8 @@ fn known_unit(unit: &str) -> bool {
     .contains(&unit)
 }
 
-// Apply to machine names as well as visible captions. Numeric fields
-// with identifier-like names stay in the existing diagnostic view.
+// Apply to machine names as well as visible captions. Other numeric
+// fields with identifier-like names stay in the existing diagnostic view.
 fn caption(text: &str) -> bool {
     const PRIVATE: &[&str] = &[
         "id",
