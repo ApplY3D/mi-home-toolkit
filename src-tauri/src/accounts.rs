@@ -157,6 +157,8 @@ pub struct Storage {
 }
 
 pub type Write = oneshot::Receiver<Result<(), ()>>;
+/// Lists a key that could not be deleted, so that Forget can retry.
+pub type Undeleted = Box<dyn FnOnce(Account) + Send>;
 
 impl Storage {
     pub fn new(store: Arc<dyn Backend>) -> Self {
@@ -179,7 +181,12 @@ impl Storage {
         let _ = self.metadata.run(|_| ()).await;
     }
 
-    pub async fn prepare(&self, session: SavedSession, accounts: Vec<Account>) -> Option<Prepared> {
+    pub async fn prepare(
+        &self,
+        session: SavedSession,
+        accounts: Vec<Account>,
+        undeleted: Undeleted,
+    ) -> Option<Prepared> {
         // A mask only avoids needless keyring prompts. Records are replaced and
         // preferences kept only for the same verified user.
         let mut previous = Vec::new();
@@ -195,7 +202,9 @@ impl Storage {
                 }
             }
         }
-        let mut save = self.replace(session, previous.first().copied()).await?;
+        let mut save = self
+            .replace(session, previous.first().copied(), undeleted)
+            .await?;
         save.previous = previous.into_iter().map(|(id, _)| id).collect();
         Some(save)
     }
@@ -206,6 +215,7 @@ impl Storage {
         &self,
         session: SavedSession,
         previous: Option<(Uuid, Uuid)>,
+        undeleted: Undeleted,
     ) -> Option<Prepared> {
         let mut pending = Prepared {
             account: Account {
@@ -216,10 +226,10 @@ impl Storage {
                 profile: previous.map_or_else(Uuid::new_v4, |(_, profile)| profile),
             },
             previous: previous.into_iter().map(|(id, _)| id).collect(),
-            secrets: Some(self.secrets.clone()),
+            cleanup: Some((self.secrets.clone(), undeleted)),
         };
         if self.save(pending.account.id, session).await.is_err() {
-            pending.secrets = None;
+            pending.cleanup = None;
             return None;
         }
         Some(pending)
@@ -292,7 +302,7 @@ impl AccountStore for Storage {
 pub struct Prepared {
     account: Account,
     previous: Vec<Uuid>,
-    secrets: Option<Queue>,
+    cleanup: Option<(Queue, Undeleted)>,
 }
 
 impl Prepared {
@@ -328,15 +338,20 @@ impl Prepared {
 
     pub fn install(mut self, index: &mut Index) {
         self.stage(index);
-        self.secrets = None;
+        self.cleanup = None;
     }
 }
 
 impl Drop for Prepared {
     fn drop(&mut self) {
-        if let Some(queue) = &self.secrets {
-            let id = self.account.id;
-            queue.run(move |store| store.delete(id));
+        if let Some((queue, undeleted)) = self.cleanup.take() {
+            let mut account = self.account.clone();
+            queue.run(move |store| {
+                if store.delete(account.id).is_err() {
+                    account.status = Status::Removing;
+                    undeleted(account);
+                }
+            });
         }
     }
 }

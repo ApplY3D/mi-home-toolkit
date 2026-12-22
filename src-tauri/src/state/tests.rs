@@ -1086,6 +1086,57 @@ async fn blocked_keyring_read_or_write_cannot_prevent_logout_or_publish_late() {
 }
 
 #[tokio::test]
+async fn a_discarded_session_that_cannot_be_deleted_stays_listed_until_forgotten() {
+    for cancelled in [true, false] {
+        let mut app = TestApp::new().await;
+        let kept = app.remember(1, 123456789).await.account.unwrap();
+        app.store.fail_delete.store(true, Ordering::Relaxed);
+        let (started, release) = FakeStore::block_next(if cancelled {
+            &app.store.block
+        } else {
+            &app.store.failing_index
+        });
+        let task = app.sign_in(attempt(2), "cn", true);
+        app.respond_login(987654321, "SENTINEL").await;
+        bounded(started).await.unwrap();
+        if cancelled {
+            app.state.cancel_login(attempt(2), None).await.unwrap();
+        }
+        release.send(()).unwrap();
+        let result = bounded(task).await.unwrap();
+        if cancelled {
+            assert_eq!(result, Err(Cancelled));
+        } else {
+            assert!(result.unwrap().account.is_none());
+        }
+        // Drain the late write, its failed cleanup and the index update.
+        for _ in 0..2 {
+            let _ = app.state.storage.delete(Uuid::new_v4()).await;
+        }
+        app.state.storage.flush_index().await;
+        let left: Vec<_> = app.store.records.lock().unwrap().keys().copied().collect();
+        assert_eq!(left.len(), 2);
+
+        let (app, startup) = TestApp::start(app.store.clone()).await;
+        assert_eq!(startup.accounts.len(), 2, "cancelled: {cancelled}");
+        for account in &startup.accounts {
+            let expected = if account.id == kept {
+                Status::Ready
+            } else {
+                Status::Removing
+            };
+            assert!(left.contains(&account.id));
+            assert_eq!(account.status, expected);
+        }
+        let orphan = left.into_iter().find(|id| *id != kept).unwrap();
+        app.store.fail_delete.store(false, Ordering::Relaxed);
+        let accounts = app.state.forget(attempt(1), orphan).await.unwrap();
+        assert_eq!(accounts.len(), 1);
+        app.check_records(&[kept]).await;
+    }
+}
+
+#[tokio::test]
 async fn invalid_public_metadata_is_not_displayed_or_trusted() {
     let mut app = TestApp::new().await;
     app.remember(1, 123456789).await;

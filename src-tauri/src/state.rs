@@ -1,4 +1,4 @@
-use crate::accounts::{Backend, Prepared, Storage, Write};
+use crate::accounts::{Backend, Prepared, Storage, Undeleted, Write};
 use crate::lan::{Hub, Network};
 use miio::accounts::{Account, AccountStore, Index, Status};
 use miio::miot::{Catalog, FileStore, ReadTarget, Readings, Specification};
@@ -508,8 +508,17 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
             state.index.accounts.clone()
         };
         self.storage
-            .prepare(client.saved_session(country)?, accounts)
+            .prepare(client.saved_session(country)?, accounts, self.undeleted())
             .await
+    }
+
+    fn undeleted(&self) -> Undeleted {
+        let state = self.clone();
+        Box::new(move |account| {
+            let mut inner = state.inner.lock().unwrap();
+            inner.index.accounts.push(account);
+            state.commit(None);
+        })
     }
 
     pub async fn restore(&self, id: AttemptId, account_id: Uuid) -> Result<SessionInfo> {
@@ -607,7 +616,11 @@ impl<T: HttpTransport + Clone + 'static> AppState<T> {
         previous: (Uuid, Uuid),
     ) -> Option<Prepared> {
         self.storage
-            .replace(client.saved_session(country)?, Some(previous))
+            .replace(
+                client.saved_session(country)?,
+                Some(previous),
+                self.undeleted(),
+            )
             .await
     }
 
