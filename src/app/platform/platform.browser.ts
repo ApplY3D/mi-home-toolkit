@@ -30,6 +30,7 @@ async function load(startup: boolean): Promise<Browser> {
 }
 
 export const platform: Platform = {
+  automaticUpdateChecks: false,
   supportsSavedAccounts: false,
   supportsLocalLights: false,
 

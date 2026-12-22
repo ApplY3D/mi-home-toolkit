@@ -111,5 +111,11 @@ or at sign-in. Select the lights and confirm.
 
 ## Updates
 
-**Settings → Check for updates** checks GitHub on request.
-Use **View on GitHub** to download an available update.
+On desktop, the device list checks GitHub for a newer stable release at
+most once every 24 hours, including in **LAN only** mode.
+A download arrow on **Settings** means an update
+is available. Open **Settings → View on GitHub** to download it.
+The app never downloads or installs updates automatically.
+
+Use **Settings → Check for updates** at any time. The browser build only
+checks on request. Neither check sends your Xiaomi account or device data.

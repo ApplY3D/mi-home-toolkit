@@ -1,7 +1,9 @@
 import {
+  afterNextRender,
   ChangeDetectionStrategy,
   Component,
   computed,
+  DestroyRef,
   ElementRef,
   inject,
   linkedSignal,
@@ -23,6 +25,7 @@ import { ExecuteCommandDialogComponent } from '../dialogs/execute-command-dialog
 import { Device } from '../types'
 import { LanSetupDialogComponent } from '../dialogs/lan-setup/lan-setup-dialog.component'
 import { supportsLan } from '../card/device-view'
+import { ReleaseChecks } from '../platform/release-checks'
 
 @Component({
   selector: 'app-device-list',
@@ -40,16 +43,31 @@ import { supportsLan } from '../card/device-view'
           Server · {{ country() }}
           <app-chevron />
         </button>
+        @let settingsLabel = updates.available() ? 'Settings · Update available' : 'Settings';
         <button
           #settingsButton
           type="button"
-          class="icon-button ml-auto sm:ml-0"
-          aria-label="Settings"
-          title="Settings"
+          class="icon-button relative ml-auto sm:ml-0"
+          [attr.aria-label]="settingsLabel"
+          [title]="settingsLabel"
           aria-haspopup="dialog"
           (click)="settingsVisible.set(true)"
         >
           <app-icon icon="settings" class="size-[18px]" />
+          @if (updates.available()) {
+            <svg
+              aria-hidden="true"
+              class="absolute right-0 top-0 max-h-3.5 max-w-3.5 text-primary"
+              viewBox="0 0 16 16"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.75"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <path d="M8 2v8m-3-3 3 3 3-3M2 11v2h12v-2" />
+            </svg>
+          }
         </button>
         <nav aria-label="Account" class="flex max-w-full flex-wrap items-center gap-1 sm:ml-auto">
           <a routerLink="/login" class="btn btn-ghost flex-wrap">
@@ -246,6 +264,13 @@ import { supportsLan } from '../card/device-view'
   ],
 })
 class DeviceListComponent {
+  updates = inject(ReleaseChecks)
+
+  constructor() {
+    const destroy = inject(DestroyRef)
+    afterNextRender(() => this.updates.watch(destroy))
+  }
+
   server = signal<'header' | 'setup' | null>(null)
   settingsVisible = signal(false)
 

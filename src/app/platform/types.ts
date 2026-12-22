@@ -15,6 +15,7 @@ export type Answer =
   | { kind: 'Submit'; code: string }
 
 export interface Platform {
+  automaticUpdateChecks: boolean
   supportsSavedAccounts: boolean
   supportsLocalLights: boolean
   openRelease?(tag: string): Promise<void>

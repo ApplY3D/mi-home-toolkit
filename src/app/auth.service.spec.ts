@@ -95,6 +95,7 @@ describe('desktop sign-in and devices', () => {
     TestBed.resetTestingModule()
     queries.clear()
     clearMocks()
+    localStorage.removeItem('release-check-v1')
     vi.restoreAllMocks()
   })
 
@@ -1504,7 +1505,7 @@ describe('desktop sign-in and devices', () => {
 
   // The setup row lives in Settings. Opening Settings itself asks nothing of a light.
   const gear = (page: HTMLElement) =>
-    page.querySelector<HTMLButtonElement>('header [aria-label=Settings]')!
+    page.querySelector<HTMLButtonElement>('header [aria-label^="Settings"]')!
   const settings = (page: HTMLElement) =>
     page.querySelector<HTMLDialogElement>('app-settings-dialog dialog')!
   async function openSettings(page: HTMLElement, fixture: { whenStable(): Promise<unknown> }) {
@@ -2428,7 +2429,7 @@ describe('desktop sign-in and devices', () => {
       await expect.poll(() => page.textContent).toContain('Desk lamp')
       const calls = (name: string) => ipc.mock.calls.filter(([c]) => c === name).length
       expect(calls('cache_size')).toBe(0)
-      page.querySelector<HTMLButtonElement>('header [aria-label=Settings]')!.click()
+      gear(page).click()
       await fixture.whenStable()
       const dialog = page.querySelector<HTMLDialogElement>('app-settings-dialog dialog')!
       expect(dialog.open).toBe(true)
@@ -2447,13 +2448,50 @@ describe('desktop sign-in and devices', () => {
       }
     }
 
+    it('badges Settings after a background check without opening it or repeating on navigation', async () => {
+      const endpoint = 'https://api.github.com/repos/ApplY3D/mi-home-toolkit/releases/latest'
+      const requests = () => vi.mocked(fetch).mock.calls.filter(([url]) => url === endpoint)
+      vi.mocked(fetch).mockImplementation(async (url) =>
+        url === endpoint
+          ? Response.json({
+              tag_name: 'v99.0.0',
+              draft: false,
+              prerelease: false,
+              published_at: '2026-12-01T12:00:00Z',
+            })
+          : new Response('<svg></svg>')
+      )
+      ipc.mockImplementation((name) => (name === 'get_devices' ? [] : 0))
+      const fixture = TestBed.createComponent(DevicesPageComponent)
+      await fixture.whenStable()
+      expect(requests()).toHaveLength(0)
+      auth.session.set({ ...first, account: null, warning: false })
+      const page = fixture.nativeElement
+      await expect.poll(() => gear(page)?.title).toBe('Settings · Update available')
+      expect(gear(page).getAttribute('aria-label')).toBe('Settings · Update available')
+      expect(gear(page).querySelector(':scope > svg[aria-hidden=true]')).not.toBeNull()
+      expect(page.querySelector('dialog[open]')).toBeNull()
+      fixture.destroy()
+
+      auth.session.set({ ...first, id: first.id + 1, account: 'another', warning: false })
+      const next = TestBed.createComponent(DevicesPageComponent)
+      await next.whenStable()
+      gear(next.nativeElement).click()
+      await next.whenStable()
+      const dialog = next.nativeElement.querySelector('app-settings-dialog dialog')
+      expect(dialog.textContent).toContain('v99.0.0 is available')
+      expect(button(dialog, 'View on GitHub')).toBeDefined()
+      expect(requests()).toHaveLength(1)
+    })
+
     it.each([
       ['v' + version, 'Latest'],
       ['v0.0.0', 'Ahead of stable'],
     ])('shows %s inline and allows another check on reopen', async (tag, label) => {
       const { fixture, dialog } = await setup()
       const check = button(dialog, 'Check for updates')
-      const row = check.parentElement!
+      const row = check.closest('[role=status]')!
+      expect(dialog.textContent).not.toContain('Couldn’t check GitHub')
       const reply = (tag_name: string) =>
         Response.json({
           tag_name,
@@ -2469,9 +2507,9 @@ describe('desktop sign-in and devices', () => {
       check.click()
       await expect.poll(() => row.textContent).toContain(label)
       expect(row.textContent).toContain('Mi Home Toolkit v' + version)
-      expect(button(dialog, 'Check for updates')).toBeUndefined()
+      expect(button(dialog, 'Check for updates')).toBe(check)
       expect(dialog.textContent).not.toMatch(/No newer stable release|Couldn’t check GitHub/)
-      expect(document.activeElement).toBe(row.closest('[role=status]'))
+      expect(document.activeElement).toBe(check)
       button(dialog, '✕').click()
       await fixture.whenStable()
       gear(fixture.nativeElement).click()
@@ -2481,18 +2519,23 @@ describe('desktop sign-in and devices', () => {
     })
 
     it.each(['desktop', 'browser'])(
-      'checks once on request and links to GitHub on %s',
+      'shares a pending check and keeps the release link on %s',
       async (kind) => {
         const original = platform.openRelease
         const open = vi.fn().mockRejectedValue(new Error('offline'))
+        platform.automaticUpdateChecks = kind === 'desktop'
         platform.openRelease = kind === 'desktop' ? open : undefined
         try {
-          const { fixture, dialog } = await setup()
           const endpoint = 'https://api.github.com/repos/ApplY3D/mi-home-toolkit/releases/latest'
           const requests = () => vi.mocked(fetch).mock.calls.filter(([url]) => url === endpoint)
-          expect(requests()).toHaveLength(0)
           const response = pending<Response>()
-          vi.mocked(fetch).mockReturnValueOnce(response.promise)
+          vi.mocked(fetch).mockImplementation(async (url) =>
+            url === endpoint ? response.promise : new Response('<svg></svg>')
+          )
+          expect(requests()).toHaveLength(0)
+          const { fixture, dialog } = await setup()
+          expect(requests()).toHaveLength(kind === 'desktop' ? 1 : 0)
+          expect(dialog.textContent).not.toContain('Checking GitHub')
           const check = button(dialog, 'Check for updates')
           check.click()
           check.click()
@@ -2515,11 +2558,13 @@ describe('desktop sign-in and devices', () => {
           gear(fixture.nativeElement).click()
           await fixture.whenStable()
           expect(requests()).toHaveLength(1)
-          expect(button(dialog, 'Check for updates')).toBeUndefined()
+          expect(button(dialog, 'Check for updates')).toBeDefined()
           if (kind === 'desktop') {
             button(dialog, 'View on GitHub').click()
             expect(open).toHaveBeenCalledExactlyOnceWith('v99.0.0')
             await expect.poll(() => dialog.textContent).toContain('Couldn’t open GitHub')
+            const row = button(dialog, 'View on GitHub').parentElement!
+            expect(row.nextElementSibling?.textContent).toContain('Couldn’t open GitHub')
           } else {
             const link = dialog.querySelector('a')!
             expect(link.href).toBe(
@@ -2529,10 +2574,45 @@ describe('desktop sign-in and devices', () => {
             expect(link.rel).toBe('noopener noreferrer')
           }
         } finally {
+          platform.automaticUpdateChecks = true
           platform.openRelease = original
         }
       }
     )
+
+    it('ignores a GitHub failure from an earlier click or visit to Settings', async () => {
+      const original = platform.openRelease
+      const attempts = [pending<void>(), pending<void>(), pending<void>()]
+      const open = vi.fn()
+      for (const { promise } of attempts) open.mockReturnValueOnce(promise)
+      platform.openRelease = open
+      localStorage.setItem('release-check-v1', JSON.stringify({ at: Date.now(), tag: 'v99.0.0' }))
+      try {
+        const { fixture, dialog } = await setup()
+        const view = () => button(dialog, 'View on GitHub').click()
+        const reject = async (index: number) => {
+          attempts[index].reject(new Error('offline'))
+          await new Promise((resolve) => setTimeout(resolve))
+          await fixture.whenStable()
+        }
+        view()
+        button(dialog, '✕').click()
+        await fixture.whenStable()
+        gear(fixture.nativeElement).click()
+        await fixture.whenStable()
+        await reject(0)
+        expect(dialog.textContent).not.toContain('Couldn’t open GitHub')
+        view()
+        view()
+        await reject(1)
+        expect(dialog.textContent).not.toContain('Couldn’t open GitHub')
+        await reject(2)
+        expect(dialog.textContent).toContain('Couldn’t open GitHub')
+      } finally {
+        platform.openRelease = original
+        localStorage.removeItem('release-check-v1')
+      }
+    })
 
     it('shows the measured size and clears only after a click, then reads visible cards again', async () => {
       const { fixture, session, dialog, calls, clear, reply } = await setup()
@@ -2608,7 +2688,7 @@ describe('desktop sign-in and devices', () => {
       await fixture.whenStable()
       expect(calls('cache_size')).toBe(4)
       reply({ size: 3200 })
-      fixture.nativeElement.querySelector('header [aria-label=Settings]').click()
+      gear(fixture.nativeElement).click()
       await expect.poll(() => dialog.textContent).toContain('3 KB')
       late.resolve(0)
       await fixture.whenStable()
@@ -2669,7 +2749,7 @@ describe('desktop sign-in and devices', () => {
       await fixture.whenStable()
       button(dialog, '✕').click()
       await fixture.whenStable()
-      fixture.nativeElement.querySelector('header [aria-label=Settings]').click()
+      gear(fixture.nativeElement).click()
       await fixture.whenStable()
       expect(dialog.textContent).toContain('It applies until the app closes')
       reply({ route: true })
