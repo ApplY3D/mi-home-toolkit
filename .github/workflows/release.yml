@@ -135,4 +135,6 @@ jobs:
         run: |
           draft=$(gh release view "$GITHUB_REF_NAME" --json databaseId,isDraft --jq 'select(.isDraft) | .databaseId')
           test "$draft" = "${{ steps.draft.outputs.releaseId }}"
-          gh release upload "$GITHUB_REF_NAME" src-tauri/target/release/bundle/pacman/*.pkg.tar.zst --clobber
+          asset="$RUNNER_TEMP/MiHomeToolkit-${GITHUB_REF_NAME#v}-${{ matrix.assetTarget }}.pkg.tar.zst"
+          mv src-tauri/target/release/bundle/pacman/*.pkg.tar.zst "$asset"
+          gh release upload "$GITHUB_REF_NAME" "$asset" --clobber
