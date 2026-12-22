@@ -1054,6 +1054,15 @@ fn bounded_keys(
 }
 
 fn read_plan(spec: &super::Specification, group: bool) -> Vec<(&super::Service, &Property)> {
+    let mut plan = readable_properties(spec, group);
+    plan.retain(|(_, p)| !withheld(p));
+    plan
+}
+
+fn readable_properties(
+    spec: &super::Specification,
+    group: bool,
+) -> Vec<(&super::Service, &Property)> {
     let mut plan = Vec::new();
     for service in &spec.services {
         if service
@@ -1079,14 +1088,55 @@ fn read_plan(spec: &super::Specification, group: bool) -> Vec<(&super::Service, 
     plan
 }
 
-fn readable(p: &Property) -> bool {
-    // Keep technical identifiers and secrets out of the ordinary card.
-    let name = p
-        .urn
+fn machine_name(p: &Property) -> String {
+    p.urn
         .split(':')
         .nth(3)
         .unwrap_or_default()
-        .to_ascii_lowercase();
+        .to_ascii_lowercase()
+}
+
+// Location, account and network identifiers have no use on the card or in the
+// report. Keep similar names readable: "coordinates" is a chart, for example.
+fn withheld(p: &Property) -> bool {
+    let name = machine_name(p);
+    // Some devices use "city" for a boolean setting.
+    if p.format == "string" && matches!(name.as_str(), "city" | "province") {
+        return true;
+    }
+    matches!(
+        name.as_str(),
+        "current-address"
+            | "city-name"
+            | "location-province"
+            | "location-city"
+            | "location-district"
+            | "uid"
+            | "device-owner-uid"
+            | "wifi-name"
+            | "wifiname"
+            | "hotspot-name"
+            | "router-name"
+            | "ap-name"
+    ) || name.split(['-', '_', '.']).any(|part| {
+        matches!(
+            part,
+            "latitude"
+                | "longitude"
+                | "imei"
+                | "iccid"
+                | "pwd"
+                | "ipaddr"
+                | "macaddr"
+                | "username"
+                | "userid"
+        )
+    })
+}
+
+fn readable(p: &Property) -> bool {
+    // Keep technical identifiers and secrets out of the ordinary card.
+    let name = machine_name(p);
     p.access.iter().any(|a| a == "read")
         && p.supported()
         && !name.split(['-', '_', '.']).any(|part| {
