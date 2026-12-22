@@ -12,5 +12,7 @@ import images from './device-images.json'
 const imagesByModel: Readonly<Record<string, string>> = images
 
 export function deviceImageUrl(model: string): string | undefined {
-  return Object.hasOwn(imagesByModel, model) ? imagesByModel[model] : undefined
+  if (!Object.hasOwn(imagesByModel, model)) return undefined
+  // A few old entries use plain HTTP. A failed upgrade falls back to the icon.
+  return imagesByModel[model].replace(/^http:/, 'https:')
 }
