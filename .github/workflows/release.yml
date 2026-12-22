@@ -16,6 +16,7 @@ jobs:
     uses: ./.github/workflows/ci.yml
 
   release:
+    name: release (${{ matrix.assetTarget }})
     needs: checks
     timeout-minutes: 60
     permissions:
@@ -37,6 +38,10 @@ jobs:
           # Keep the Linux bundles compatible with Ubuntu 22.04's glibc.
           - platform: 'ubuntu-22.04'
             assetTarget: linux-x64
+            manualFiles: |
+              src-tauri/target/release/bundle/appimage/*.AppImage
+              src-tauri/target/release/bundle/deb/*.deb
+              src-tauri/target/release/bundle/rpm/*.rpm
             args: ''
             target: ''
 
@@ -91,10 +96,11 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ matrix.platform }}-${{ matrix.target || 'native' }}-${{ github.sha }}
-          path: src-tauri/target/**/release/bundle/
+          path: ${{ matrix.manualFiles || 'src-tauri/target/**/release/bundle/' }}
           if-no-files-found: error
 
       - name: Build a draft for a new tag
+        id: draft
         if: github.event_name == 'push' && github.event.created
         uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0.6.2
         env:
@@ -105,3 +111,28 @@ jobs:
           releaseDraft: true
           assetNamePattern: 'MiHomeToolkit-[version]-${{ matrix.assetTarget }}[setup][ext]'
           args: ${{ matrix.args }} -- --locked
+
+      - name: Package for Arch Linux
+        if: matrix.assetTarget == 'linux-x64' && (github.event_name == 'workflow_dispatch' || steps.draft.outputs.releaseId)
+        working-directory: src-tauri/target/release/bundle/pacman
+        run: |
+          docker run --rm --network none --cap-drop ALL --user "$(id -u):$(id -g)" \
+            -v "$PWD:/build" -w /build archlinux:base-devel@sha256:754e5935939a70ad97ee24578ecab61bd0d04575d9d6ad0a4063bda57c825d36 \
+            makepkg --nodeps
+
+      - name: Save manual Arch Linux package
+        if: github.event_name == 'workflow_dispatch' && matrix.assetTarget == 'linux-x64'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: linux-x64-pacman-${{ github.sha }}
+          path: src-tauri/target/release/bundle/pacman/*.pkg.tar.zst
+          if-no-files-found: error
+
+      - name: Attach Arch Linux package to the draft
+        if: matrix.assetTarget == 'linux-x64' && steps.draft.outputs.releaseId
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          draft=$(gh release view "$GITHUB_REF_NAME" --json databaseId,isDraft --jq 'select(.isDraft) | .databaseId')
+          test "$draft" = "${{ steps.draft.outputs.releaseId }}"
+          gh release upload "$GITHUB_REF_NAME" src-tauri/target/release/bundle/pacman/*.pkg.tar.zst --clobber

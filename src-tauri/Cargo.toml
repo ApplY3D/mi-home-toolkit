@@ -1,7 +1,7 @@
 workspace = {members = ["miio"] }
 [package]
 authors = ["Dmitrii Kuzmin"]
-description = "A Tauri App"
+description = "Control Mi Home devices over LAN or Xiaomi Cloud"
 edition = "2021"
 name = "mi-home-toolkit"
 version = "1.4.2"
