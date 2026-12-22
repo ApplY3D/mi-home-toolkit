@@ -88,7 +88,7 @@ defaults to 15 per request.
   per cloud pass and [reschedules remaining work](https://github.com/XiaoMi/ha_xiaomi_home/blob/75b3acb6325a3a8d295688b13904737d6738a6a5/custom_components/xiaomi_home/miot/miot_client.py#L1793-L1809).
   That queue can span devices.
 - [ReadQueue.drain](../src/app/card/read-queue.ts) shares two slots across
-  reads and allows a third for interactive work. After three priority
+  reads and allows a third for interactive work. After four priority
   overtakes, the next shared slot goes to the oldest ready task. The
   [inventory semaphore](../src-tauri/miio/src/miot/readings.rs) separately
   admits four concurrent cloud property reads per inventory. Extra calls
